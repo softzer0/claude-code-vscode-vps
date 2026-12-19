@@ -312,7 +312,8 @@ class Worker(unittest.TestCase):
                 '\x1b[31msrc/sample.test.ts(33,5): error TS2741: Property \'edge\' is missing in type.\x1b[0m\n'+
                 ('filler\n'*12000))
             raise subprocess.CalledProcessError(1,'typecheck')
-        with patch.object(runner,'grab'),patch.object(job,'node',side_effect=fail), \
+        with patch.dict(runner.projects,demo={'profile':'auto'}),patch.object(runner,'grab'), \
+             patch('auto_runtime.execute',side_effect=lambda job,a,r:fail(a)), \
              patch.object(job,'clean'),patch.object(runner,'rpc') as send,patch.object(runner,'log'):
             result=job.execute()
             self.assertEqual(result['status'],'failed')
@@ -490,7 +491,8 @@ class Worker(unittest.TestCase):
         def timeout(_):
             x.stage='unit'
             raise runner.CheckLimit('idle_timeout',900,960)
-        with patch.object(runner,'grab'),patch.object(x,'node',side_effect=timeout), \
+        with patch.dict(runner.projects,demo={'profile':'auto'}),patch.object(runner,'grab'), \
+             patch('auto_runtime.execute',side_effect=lambda job,a,r:timeout(a)), \
              patch.object(x,'clean') as clean,patch.object(runner,'rpc') as report:
             result=x.execute()
             clean.assert_called_once()

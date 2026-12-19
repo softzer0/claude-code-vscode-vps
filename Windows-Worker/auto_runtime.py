@@ -1,0 +1,389 @@
+"""Detect supported project roots and prepare dependency layers on the selected worker."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import tarfile
+import time
+import tomllib
+
+# Bump when changing the preparation environment or installer policy.
+VERSION = 'v1'
+LANGUAGES = ('node', 'python', 'go', 'rust')
+ROOTS = {
+    'node': {'package.json'},
+    'python': {'pyproject.toml', 'requirements.txt', 'requirements-dev.txt', 'setup.py', 'setup.cfg'},
+    'go': {'go.mod'},
+    'rust': {'Cargo.toml'},
+}
+EXTRA = {'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock',
+         'bun.lock', 'bun.lockb', '.npmrc', '.nvmrc', '.node-version', 'npm-shrinkwrap.json',
+         'go.sum', 'go.work', 'Cargo.lock', '.python-version', 'Pipfile', 'poetry.lock',
+         'uv.lock', 'pdm.lock', 'pytest.ini', 'requirements-test.txt'}
+ENV = ['CI=1', 'HOME=/tmp/runner', 'GIT_TERMINAL_PROMPT=0',
+       'GOMAXPROCS=1', 'RAYON_NUM_THREADS=1', 'CARGO_BUILD_JOBS=1',
+       'VITEST_MAX_WORKERS=1', 'TURBO_CONCURRENCY=1', 'ASTRO_TELEMETRY_DISABLED=1',
+       'TURBO_TELEMETRY_DISABLED=1', 'npm_config_audit=false', 'npm_config_fund=false',
+       'npm_config_update_notifier=false', 'PYTHONNOUSERSITE=1', 'PIP_DISABLE_PIP_VERSION_CHECK=1']
+NODE_PATH = 'PATH=/tmp/tools/bin:/usr/local/bin:/usr/bin:/bin'
+
+
+class Unsupported(ValueError):
+    """Only static, safe messages from the worker are returned to the client."""
+
+
+@dataclass
+class Plan:
+    language: str
+    image: str
+    files: dict
+    install: str
+    command: str
+    env: list
+    manager: str = ''
+
+
+def inventory(archive):
+    names, files = set(), {}
+    remaining = 24 * 1024 * 1024
+    interesting = EXTRA.union(*ROOTS.values())
+    with tarfile.open(archive, 'r:') as tf:
+        for item in tf:
+            p = item.name
+            if len(names) >= 100000 or p in names or p.startswith('/') or '\\' in p or any(
+                    x in ('', '.', '..', '.git', 'node_modules') for x in p.split('/')):
+                raise Unsupported('Invalid or oversized archive. Check tracked paths.')
+            names.add(p)
+            if p not in interesting and not p.endswith('/package.json'):
+                continue
+            remaining -= item.size
+            if not item.isfile() or remaining < 0 or len(files) >= 512:
+                raise Unsupported('Expected regular, size-limited dependency manifests.')
+            files[p] = tf.extractfile(item).read()
+    return names, files
+
+
+def node(files, suite, explicit):
+    pkg = json.loads(files['package.json'])
+    locks = set(files) & {'pnpm-lock.yaml','package-lock.json','yarn.lock','bun.lock','bun.lockb','npm-shrinkwrap.json'}
+    if len(locks) > 1 or locks - {'pnpm-lock.yaml', 'package-lock.json'}:
+        raise Unsupported('Select one supported root lockfile, package-lock.json or pnpm-lock.yaml.')
+    pn = 'pnpm-lock.yaml' in files
+    pm = 'pnpm' if pn else 'npm'
+    if not locks and (any(pkg.get(x) for x in ('dependencies','devDependencies','optionalDependencies','workspaces'))
+                      or 'pnpm-workspace.yaml' in files):
+        raise Unsupported('Commit the npm or pnpm lockfile before requesting a check.')
+    manager = pkg.get('packageManager', pm)
+    if manager.split('@')[0] != pm:
+        raise Unsupported('The package manager and lockfile disagree. Check packageManager.')
+    if explicit == 'auto' and not pkg.get('scripts', {}).get(suite):
+        raise Unsupported('Missing root package script for this suite. Select an existing script or a registered runtime.')
+    inputs = {'package.json': files['package.json']}
+    if '.npmrc' in files:
+        # Never copy registry credentials or package-manager hooks into an image.
+        for line in files['.npmrc'].decode().splitlines():
+            if line.strip() and not line.strip().startswith(('#',';')) and not re.fullmatch(
+                    r'(?:shell-emulator|strict-peer-dependencies|auto-install-peers|legacy-peer-deps|shamefully-hoist)=(?:true|false)',line.strip()):
+                raise Unsupported('Custom npm configuration needs a registered runtime.')
+        inputs['.npmrc'] = files['.npmrc']
+    if pkg.get('workspaces') or 'pnpm-workspace.yaml' in files:
+        for path, data in files.items():
+            if path.endswith('/package.json'):
+                if not re.fullmatch(r'[\w@./+-]+', path, re.ASCII):
+                    raise Unsupported('Unsupported workspace manifest path.')
+                inputs[path] = data
+    if 'pnpm-workspace.yaml' in files:
+        workspace = files['pnpm-workspace.yaml']
+        if not pn or any(not re.fullmatch(rb"""(?:packages:|[ \t]*-[ \t]+['"]?[\w!@*/.-]+['"]?)""", line.rstrip())
+                         for line in workspace.splitlines() if line.strip() and not line.lstrip().startswith(b'#')):
+            raise Unsupported('Custom workspace configuration needs a registered runtime.')
+        inputs['pnpm-workspace.yaml'] = workspace
+    inputs.update({k: files[k] for k in locks})
+    if any(re.search(rb'(?:git\+|git://|git@|file:|https?://(?!registry\.npmjs\.org/))', line)
+           for k in locks for line in files[k].splitlines() if b'resolved' in line or b'tarball' in line):
+        raise Unsupported('A lockfile uses a nonstandard dependency source. Use a registered runtime.')
+    if pn:
+        version = '10.29.1'
+        if manager != pm:
+            match = re.fullmatch(r'pnpm@(10\.\d{1,3}\.\d{1,3})(?:\+sha\d+\.[a-f0-9]+)?', manager)
+            if not match:
+                raise Unsupported('Automatic preparation supports pnpm 10. Use a registered runtime for other releases.')
+            version = match[1]
+        install = ('npm install -g --prefix /tmp/tools --ignore-scripts pnpm@' + version +
+                   ' && pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile'
+                   ' --child-concurrency=1 --network-concurrency=4 --reporter=append-only')
+    else:
+        install = 'npm ci --ignore-scripts --no-audit --no-fund' if locks else ''
+        if explicit == 'backend' and install:
+            install += ' --legacy-peer-deps'
+    major = '24'
+    for k in ('.nvmrc', '.node-version'):
+        if k in files:
+            wanted = files[k].decode().strip().lstrip('v').split('.')[0]
+            if wanted not in ('20','22','24'):
+                raise Unsupported('Unsupported Node version. Select a compatible runtime.')
+            major = wanted
+    return Plan('node', 'node:'+major+'-bookworm', inputs, install, '', [NODE_PATH], pm)
+
+
+def python_plan(names, files, suite):
+    if any(k in files for k in ('uv.lock','poetry.lock','Pipfile','pdm.lock')) or (
+            ('setup.py' in files or 'setup.cfg' in files) and 'requirements.txt' not in files):
+        raise Unsupported('Python needs exported pip requirements or a registered runtime for this package manager.')
+    py = tomllib.loads(files.get('pyproject.toml', b'').decode())
+    project = py.get('project', {})
+    if 'dependencies' in project.get('dynamic', []) or 'poetry' in py.get('tool', {}):
+        raise Unsupported('Dynamic Python metadata needs a registered runtime.')
+    lines = list(project.get('dependencies', []))
+    for group in ('test','tests','dev'):
+        lines.extend(project.get('optional-dependencies', {}).get(group, []))
+        lines.extend(py.get('dependency-groups', {}).get(group, []))
+    for path in ('requirements.txt','requirements-dev.txt','requirements-test.txt'):
+        for line in files.get(path,b'').decode().splitlines():
+            line = line.split('#')[0].strip()
+            if line and not (line in ('-r requirements.txt','-r ./requirements.txt') and 'requirements.txt' in files):
+                lines.append(line)
+    if any(not isinstance(s,str) or len(s)>512 or not re.fullmatch(
+            r"""[a-zA-Z0-9][\w.\[\], *<>=!~+;'"()-]*""", s, re.ASCII) for s in lines):
+        raise Unsupported('Use simple public Python packages and version constraints. Private sources need a registered runtime.')
+    if suite not in ('test','check'):
+        raise Unsupported('Python supports test and check. Select a registered runtime for this suite.')
+    minor = '3.12'
+    if '.python-version' in files:
+        minor = '.'.join(files['.python-version'].decode().strip().split('.')[:2])
+        if minor not in ('3.11','3.12','3.13','3.14'):
+            raise Unsupported('Unsupported Python version. Select a registered runtime.')
+    pytest = any(re.match(r'(?i)pytest\b',s) for s in lines)
+    if not pytest and ('pytest.ini' in files or 'pytest' in py.get('tool',{}) or 'conftest.py' in names or 'tests/conftest.py' in names):
+        raise Unsupported('Declare pytest in the test requirements to run this suite.')
+    command = 'python -m pytest -q' if pytest else (
+        """python -c 'import unittest,sys; s=unittest.defaultTestLoader.discover("TESTROOT"); """
+        """s.countTestCases() or sys.exit("Error: No unittest cases found. Check the test directory or declare pytest."); """
+        """r=unittest.TextTestRunner().run(s); sys.exit(not r.wasSuccessful() or r.testsRun==len(r.skipped))'"""
+        .replace('TESTROOT', 'tests' if any(k.startswith('tests/') for k in names) else '.'))
+    inputs = {'requirements.txt': ('\n'.join(lines)+'\n').encode()} if lines else {}
+    install = ('python -m pip --isolated install --no-input --no-cache-dir --only-binary=:all: '
+               '--target=/tmp/tools/python -r requirements.txt && rm requirements.txt') if lines else ''
+    return Plan('python','python:'+minor+'-slim',inputs,install,command,['PYTHONPATH=/tmp/tools/python:/tmp/project/src'])
+
+
+def compiled(files, suite, lang):
+    if lang == 'go':
+        if 'go.work' in files or re.search(rb'(?m)^\s*replace\b',files['go.mod']):
+            raise Unsupported('Go workspaces and replacements need a registered runtime.')
+        if b'require' in files['go.mod'] and 'go.sum' not in files:
+            raise Unsupported('Commit go.sum to prepare Go dependencies.')
+        commands={'test':'go test -mod=readonly -p 1 ./...', 'build':'go build -mod=readonly -p 1 ./...',
+                  'lint':'go vet -mod=readonly ./...', 'check':'go vet -mod=readonly ./... && go test -mod=readonly -p 1 ./...'}
+        image='golang:1.25-bookworm'
+        inputs={k:files[k] for k in ('go.mod','go.sum') if k in files}
+        install='GOPROXY=https://proxy.golang.org go mod download'
+        env=['GOTOOLCHAIN=local','GOPATH=/tmp/runner/go','GOCACHE=/tmp/runner/cache','GOPROXY=off']
+    else:
+        manifest=tomllib.loads(files['Cargo.toml'].decode())
+        if 'Cargo.lock' not in files or 'workspace' in manifest or b'git+' in files['Cargo.lock']:
+            raise Unsupported('Rust needs a single crate and a committed crates.io Cargo.lock.')
+        if any(p.get('source','') not in ('','registry+https://github.com/rust-lang/crates.io-index')
+               for p in tomllib.loads(files['Cargo.lock'].decode()).get('package',[])):
+            raise Unsupported('Custom Cargo registries need a registered runtime.')
+        commands={'test':'cargo test --offline --locked','build':'cargo build --offline --locked',
+                  'check':'cargo check --offline --locked'}
+        image='rust:1-bookworm'
+        inputs={k:files[k] for k in ('Cargo.toml','Cargo.lock')}
+        install='mkdir -p src && touch src/lib.rs && cargo fetch --locked && rm src/lib.rs'
+        env=['CARGO_HOME=/tmp/runner/cargo','PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin']
+    if suite not in commands:
+        raise Unsupported('This language does not support the requested suite. Select a registered runtime.')
+    return Plan(lang,image,inputs,install,commands[suite],env)
+
+
+def detect(archive, suite, profile='auto', choice=None):
+    names, files = inventory(archive)
+    matches = [k for k,markers in ROOTS.items() if names & markers]
+    if 'python' not in matches and any(re.search(r'(^|/)(?:test_.*|.*_test)\.py$',k) for k in names):
+        if not matches or choice=='python':
+            matches.append('python')
+    if profile!='auto':
+        choice='node'
+    if choice and choice in matches:
+        matches=[choice]
+    elif choice or not matches:
+        raise Unsupported('No matching root manifest. Check the project root or select a registered runtime with local-check run.')
+    if len(matches)>1:
+        raise Unsupported('Multiple roots. Inspect CI and choose a test with local-check run auto-LANGUAGE. Candidates: '+', '.join(matches))
+    try:
+        if matches[0]=='node':
+            return node(files,suite,profile)
+        if matches[0]=='python':
+            return python_plan(names,files,suite)
+        return compiled(files,suite,matches[0])
+    except Unsupported:
+        raise
+    except (ValueError,TypeError,AttributeError,KeyError,RecursionError) as exc:
+        raise Unsupported('Invalid or unsupported dependency metadata. Check the committed manifest.') from exc
+
+
+def cache_key(plan, base_id, project):
+    key = [VERSION, project, base_id, plan.language, plan.install, ENV, plan.env,
+           [(k,hashlib.sha256(v).hexdigest()) for k,v in sorted(plan.files.items())]]
+    return hashlib.sha256(json.dumps(key, separators=(',',':')).encode()).hexdigest()
+
+
+def payload(plan):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf,mode='w') as tf:
+        for path, data in sorted(plan.files.items()):
+            member = tarfile.TarInfo(path)
+            member.size = len(data)
+            tf.addfile(member,io.BytesIO(data))
+    return buf.getvalue()
+
+
+@contextmanager
+def lock(path, job):
+    # OS locks also cover separate one-shot Podman services. Never wait on a stale PID.
+    with path.open('a+b') as stream:
+        if os.name=='nt':
+            import msvcrt
+        else:
+            import fcntl
+        start=time.monotonic()
+        while True:
+            try:
+                if os.name=='nt':
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(),msvcrt.LK_NBLCK,1)
+                else:
+                    fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except (BlockingIOError,PermissionError):
+                elapsed=int(time.monotonic()-start)
+                if elapsed>=2100:
+                    raise Unsupported('Dependency preparation is still busy. Check worker status.')
+                job.stage='waiting-for-image'
+                job.progress(elapsed,0)
+                time.sleep(3)
+        yield
+
+
+def inspect(r, ref, expected=None):
+    try:
+        info = json.loads(r.dc('image','inspect',ref,timeout=30))[0]
+    except subprocess.CalledProcessError as err:
+        if b'no such' in (err.stderr or b'').lower() or b'not known' in (err.stderr or b'').lower():
+            return None
+        raise
+    ident=info.get('Id') or info.get('ID','')
+    if not re.fullmatch(r'(sha256:)?[0-9a-f]{64}',ident) or info.get('Os','linux')!='linux':
+        raise Unsupported('Unexpected local container image.')
+    labels=info.get('Config',{}).get('Labels') or info.get('Labels') or {}
+    if expected and labels.get('dev.claude.dependencies')!=expected:
+        raise Unsupported('Unexpected dependency image label. Check the local worker cache.')
+    return ident
+
+
+def start(job, r, plan, image, online, label):
+    name=job.name+'-js'
+    if name not in job.containers:
+        job.containers.append(name)
+    net=('bridge' if job.managed else 'slirp4netns:allow_host_loopback=false') if online else 'none'
+    # Retain the previous 5 GiB ceiling on specialized Windows registrations.
+    memory=getattr(job,'cost',None) or r.projects[job.j['project']].get('jobMiB',5120)
+    memory=max(512,min(5120,int(memory)))
+    env=ENV+plan.env+['NODE_OPTIONS=--max-old-space-size='+str(memory*3//4)]
+    job.stage='container'
+    r.dc('run','-d','--pull=never','--network='+net,'--user=1000:1000','--cap-drop=ALL',
+         '--security-opt=no-new-privileges','--name',name,'--label',job.label,
+         '--label','dev.claude.dependencies='+label,'--pids-limit=240','--cpus=1',
+         '--memory='+str(memory)+'m','--memory-swap='+str(memory)+'m','--entrypoint=sh',
+         *[v for s in env for v in ('-e',s)],image,'-ec',
+         'mkdir -p /tmp/runner /tmp/project && exec sleep 14400',timeout=60)
+    return name
+
+
+def keep_recent(r, scope, key):
+    # Only drop old worker-generated tags whose label still matches their recorded key.
+    path=r.state/('recent-'+scope+'.json')
+    try:
+        previous=json.loads(path.read_text()) if path.is_file() else []
+        keys=[key]+[v for v in previous if isinstance(v,str) and re.fullmatch('[0-9a-f]{64}',v) and v!=key]
+        for old in keys[3:]:
+            tag='localhost/claude-check-deps:'+old
+            if inspect(r,tag,old):
+                r.dc('image','rm',tag,timeout=60)
+        tmp=path.with_suffix('.new')
+        tmp.write_text(json.dumps(keys[:3]))
+        os.replace(tmp,path)
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        r.log('Worker cache maintenance deferred')
+
+
+def prepare(job,r,plan):
+    spec=job.j
+    project=[spec['host'],spec['project'],r.projects[spec['project']].get('slug','')]
+    scope=hashlib.sha256(json.dumps(project).encode()).hexdigest()[:24]
+    ref=plan.image if job.managed else 'docker.io/library/'+plan.image
+    job.runtime=plan.manager or plan.language
+    with lock(r.state/('prepare-'+scope+'.lock'),job):
+        job.stage='base-image'
+        base=inspect(r,ref)
+        if not base:
+            job.progress(0,0)
+            try:
+                r.dc('pull',ref,timeout=210)
+            except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
+                raise Unsupported('Could not pull '+plan.image+'. Check the worker registry connection and disk space.') from exc
+            base=inspect(r,ref)
+            if not base:
+                raise Unsupported('Base image unavailable. Check the worker registry connection.')
+        key=cache_key(plan,base,project)
+        if not plan.install:
+            job.cache='base'
+            return start(job,r,plan,base,False,key)
+        tag='localhost/claude-check-deps:'+key
+        cached=inspect(r,tag,key)
+        job.cache='hit' if cached else 'preparing'
+        if not cached:
+            name=start(job,r,plan,base,True,key)
+            try:
+                job.stage='dependency-input'
+                r.dc('exec','-i','-w','/tmp/project',name,'tar','--no-same-owner','--no-same-permissions',
+                     '-xf','-',input=payload(plan),timeout=60)
+                job.cmd(name,'dependencies',plan.install,timeout=1500)
+                job.stage='save-image'
+                job.progress(0,0)
+                r.dc('commit',name,tag,timeout=210)
+            finally:
+                r.dc('rm','-f','-v',name,timeout=45)
+            cached=inspect(r,tag,key)
+            if not cached:
+                raise Unsupported('Could not verify the prepared image.')
+            job.cache='created'
+        name=start(job,r,plan,cached,False,key)
+        keep_recent(r,scope,key)
+        return name
+
+
+def execute(job, archive, r):
+    profile=r.projects[job.j['project']].get('profile','npm')
+    suite=job.j['suite']
+    choice=suite.removeprefix('run-auto-') if suite.startswith('run-auto-') else None
+    if choice:
+        suite='test'
+    job.stage='detect'
+    plan=detect(archive,suite,profile,choice)
+    if profile!='auto' and (profile in ('npm','editor','backend'))!=(plan.manager=='npm'):
+        raise Unsupported('Existing project profile disagrees with the lockfile.')
+    n=prepare(job,r,plan)
+    job.stage='unpack'
+    with archive.open('rb') as stream:
+        r.run(r.docker+['exec','-i','-w','/tmp/project',n,'tar','--no-same-owner','--no-same-permissions',
+                        '-xf','-'],stdin=stream,check=True,timeout=150)
+    if plan.language=='node':
+        job.node(archive,ready=(n,plan.manager),requested=suite)
+    else:
+        job.cmd(n,suite,plan.command)

@@ -17,11 +17,11 @@ $selected = switch ($Step) {
 }
 $options=@('-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','BatchMode=yes','-o','ConnectTimeout=12',$SshAlias)
 $check='test "$(id -un)" = claudedev && test "$(id -Gn)" = claudedev && ! test -w /var/run/docker.sock && ! sudo -n true >/dev/null 2>&1'
-& ssh.exe -T @options $check
+& ssh -T @options $check
 if($LASTEXITCODE){throw 'Use the dedicated claudedev login created by New-DevVps.ps1. Check SSH access, account groups, sudo and Docker permissions.'}
 if($Step -eq 'GitHubLogin'){
   $login='set -e; umask 077; export PATH="$HOME/.local/bin:$PATH"; if ! gh auth status --hostname github.com >/dev/null 2>&1; then gh auth login --hostname github.com --git-protocol https --web; fi; conf="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"; if test -f "$conf"; then chmod 600 "$conf"; fi; gh auth setup-git --hostname github.com; gh api user --jq .login'
-  & ssh.exe -tt @options $login
+  & ssh -tt @options $login
   if($LASTEXITCODE){throw 'GitHub sign-in failed.'}
   return
 }
@@ -54,6 +54,7 @@ foreach ($name in $selected) {
     }
     $reports=Join-Path $PSScriptRoot '..\Windows-Worker\failure_report.py'
     $bundle['peer.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..\Windows-Worker\peer.py')))
+    $bundle['auto_runtime.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..\Windows-Worker\auto_runtime.py')))
     $bundle['failure_report.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($reports))
     $scanner=Join-Path $PSScriptRoot '..\Windows-Worker\docker_scan.py'
     $bundle['docker_scan.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($scanner))
@@ -66,6 +67,6 @@ foreach ($name in $selected) {
   if ($name -in 'Tools','GitHub','Plugins','Verify') {
     $command='test -f "$HOME/.config/systemd/user/claudedev.slice" && tr -d ''\r'' | "$HOME/.local/bin/claude-limited" /bin/bash -s'
   }
-  $scriptText | ssh.exe -T @options $command
+  $scriptText | ssh -T @options $command
   if ($LASTEXITCODE -ne 0) { throw "$name failed. Resolve the reported issue and rerun that step." }
 }

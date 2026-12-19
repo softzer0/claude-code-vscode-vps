@@ -1,12 +1,14 @@
-# Claude Code Dev VPS
+# Claude Code for VS Code on a VPS
 
-Develop over VS Code Remote SSH on a small Linux server. Send expensive tests and builds to a Windows PC or a trusted Linux worker. Keep the commit, progress and result available to the Claude Code session that requested the work.
+Open a project on a Linux VPS with **VS Code Remote SSH** and use the **Claude Code extension** in that window. Claude edits the remote checkout. A Windows, Linux or macOS worker can run its tests and builds, then send the results back to the conversation that requested them.
+
+The [browser helper](SSH-Browser-Sign-In/SETUP.md) adds sign-in commands to the VS Code command palette. The [VPS installer](VPS-Setup/README.md) sets up a dedicated development account, editor limits and Claude instructions. The queue keeps running if the editor closes. Keeping the Claude conversation itself running is [future work](ROADMAP.md).
 
 This is an independent project. The scripts provision a development account and run checks. They do not deploy application code.
 
 ## Try it
 
-Follow the [setup guide](START-HERE.md) to prepare Docker Desktop, provision a development account and register a repository. In a clean checkout on that host, try the following commands.
+Choose the [Windows setup](Windows-Worker/README.md) or [Linux and macOS setup](mesh.md), then follow the [setup guide](START-HERE.md) to provision a development account and register a repository. In the VS Code terminal of the remote checkout, try the following commands.
 
 ```sh
 local-check workers
@@ -14,7 +16,7 @@ local-check test
 local-check status
 ```
 
-The worker pulls committed source over SSH. Your branch can stay local to the development VPS. A job receipt identifies the commit and suite. Claude can keep editing while the check runs.
+The worker pulls committed source over SSH. Your branch can stay local to the development VPS. For new projects the [automatic runtime](RUNTIMES.md) recognizes Node.js, Python, Go and Rust conventions. The first job prepares dependencies. Source-only changes can reuse the cached image. Claude can keep editing while the check runs.
 
 | Need | Command in the remote checkout |
 | --- | --- |
@@ -31,8 +33,8 @@ The inbox, acknowledgement and follow commands use the active Claude Code sessio
 ## Components
 
 - [VPS provisioning](VPS-Setup/README.md) creates a dedicated development account, sets resource limits and installs the queue, hooks and shared instructions.
-- [Worker pool](mesh.md) connects Windows and Linux machines through outbound SSH. A worker can serve more than one development host. Extra workers are optional.
-- [Prepared runtimes](RUNTIMES.md) run project-specific commands from an existing Linux container image, including toolchains beyond JavaScript and Python.
+- [Worker pool](mesh.md) connects Windows, Linux and macOS machines over outbound SSH. A worker can serve several development hosts.
+- [Runtimes](RUNTIMES.md) handle first-run setup and support operator-defined images for other toolchains.
 - [Browser helper](SSH-Browser-Sign-In/SETUP.md) supports interactive sign-in from a Remote SSH workspace.
 - [Project previews](Windows-Worker/project-previews/README.md) run approved previews on Windows.
 - [Roadmap](ROADMAP.md) tracks experiments for reconnecting the official editor panel to a live background conversation. Closing the editor can interrupt that conversation today. Already submitted jobs have an independent lifetime.
@@ -41,7 +43,7 @@ The inbox, acknowledgement and follow commands use the active Claude Code sessio
 
 Use only trusted repositories, operators and SSH accounts. Workers execute source from the registered host. A commit ID identifies the requested revision and cannot establish that an untrusted host supplied safe code. Workers sharing an SSH login share its account permissions. Keep keys, service credentials and local worker state out of Git.
 
-The worker uses disposable Linux containers. Prepared runtimes run offline. Standard package installation and explicitly approved fixture networks can have network access. A privileged Docker socket is never required inside a job. The standalone Linux worker is experimental and requires rootless Podman and cgroup v2. Test it on a development machine before relying on it.
+The worker runs checks in disposable Linux containers. Preparing dependencies and explicitly approved fixture networks can require network access. Automatic test containers run offline without the host Docker socket. Linux and macOS workers are experimental. Test them on a development machine before relying on them.
 
 ## Development
 
@@ -49,6 +51,7 @@ With Python 3.11 or newer and Node.js 22 or newer, run the offline suites from t
 
 ```sh
 python VPS-Setup/test_worker.py
+python VPS-Setup/test_auto.py
 python VPS-Setup/test_relay.py
 python VPS-Setup/test_guard.py
 python VPS-Setup/test_policy.py

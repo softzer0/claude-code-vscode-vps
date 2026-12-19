@@ -8,7 +8,7 @@ def budget(key,suite):
     if suite=='layout' or suite.startswith(('docker-','run-')):return 0
     profile=json.loads((ROOT/'projects.json').read_text())[key]
     name=profile.get('profile','npm')
-    if name in ('npm','pnpm'):return int(profile.get('jobMiB',3072))
+    if name in ('auto','npm','pnpm'):return int(profile.get('jobMiB',3072))
     if name=='fullstack' and suite in ('check','test','php'):return 0
     if name=='editor':return 1024
     if name=='templates' or (name=='static-site' and suite=='test'):return 2048

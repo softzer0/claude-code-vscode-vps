@@ -336,7 +336,7 @@ class Job:
   self.containers=[];self.stage='source';self.status='passed';self.counts=[];self.killed=False
   self.folder=state/j['id'];self.folder.mkdir(exist_ok=True)
   self.out=self.folder/'checks.log'
-  self.managed=docker[0]=='docker.exe'
+  self.managed=P(docker[0]).name in ('docker.exe','docker')
   self.label=marker_for(self.folder,self.name)
   self.clock=time.monotonic();self.lastbeat=None;self.lastlocal=None;self.laststage=None
  def cpu(self,name):
@@ -421,23 +421,28 @@ class Job:
   return n
  def offline(self,n):
   dc('network','disconnect','bridge',n)
- def node(self,a):
-  n=self.container(a,False)
+ def node(self,a,ready=None,requested=None):
+  n=ready[0] if ready else self.container(a,False)
   c=lambda p,s:self.cmd(n,p,s)
-  config=projects[self.j['project']];project=config.get('profile','npm');suite=self.j['suite']
+  config=projects[self.j['project']];project=config.get('profile','npm');suite=requested or self.j['suite']
+  if project=='auto':
+   if ready:project=ready[1]
+   elif not (suite.startswith('docker-') and self.docker_profile['argv'][0]=='python3'):
+    import auto_runtime
+    project=auto_runtime.detect(a,suite,'npm','node').manager
   if suite.startswith('docker-') and self.docker_profile['argv'][0]=='python3':
    import docker_jobs
    self.offline(n)
    docker_jobs.execute(self,n,docker,dc)
    return
   pn=project not in ['npm','fullstack','backend','editor']
-  if pn:
+  if not ready and pn:
    c('dependencies','npm install -g --prefix /tmp/tools --ignore-scripts pnpm@10.29.1 && pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile --child-concurrency=1 --network-concurrency=4 --reporter=append-only')
-  else:
+  elif not ready:
    c('dependencies','npm ci --ignore-scripts --no-audit --no-fund'+(' --legacy-peer-deps' if project=='backend' else ''))
    if project=='fullstack' and suite in ['js','check','test']:
     c('desktop-deps','cd plugins/claude-desktop && npm ci --ignore-scripts')
-  self.offline(n)
+  if not ready:self.offline(n)
   if suite.startswith('docker-'):
    import docker_jobs
    docker_jobs.execute(self,n,docker,dc)
@@ -533,14 +538,29 @@ class Job:
      except docker_scan.DiscoveryError as exc:
       with self.out.open('ab') as f:f.write(('\n--- docker-discovery ---\nError: '+str(exc)+'\n').encode())
       raise
-    if j['suite'].startswith('run-'):
+    cfg=projects[j['project']]
+    mode=cfg.get('profile','npm')
+    automatic=mode=='auto' and j['suite'].startswith('run-auto-') and j['suite'][4:] not in cfg.get('runtimes',{})
+    if j['suite'].startswith('run-') and not automatic:
      import runtime_jobs
      runtime_jobs.execute(self,a,sys.modules[__name__])
+    elif automatic or (mode not in ('runtime','fullstack') and j['suite'] not in ('layout','php') and not j['suite'].startswith('docker-')):
+     import auto_runtime
+     try:auto_runtime.execute(self,a,sys.modules[__name__])
+     except auto_runtime.Unsupported as err:
+      if mode!='auto' and self.stage=='detect':
+       # Retain existing specialized project workflows for nonstandard manifests.
+       self.cache='legacy'
+       self.node(a)
+      else:
+       self.setup_hint=str(err)
+       with self.out.open('ab') as f:f.write(('\n--- '+self.stage+' ---\nError: '+str(err)+'\n').encode())
+       raise
     elif j['suite']!='php':self.node(a)
     if projects[j['project']].get('profile')=='fullstack' and j['suite'] in ['php','test','check']:self.php(a)
   except Exception as err:
    reason=describe_error(err)
-   self.status='failed' if isinstance(err,sp.CalledProcessError) and self.stage not in ['source','container','dependencies','composer','unpack'] else 'error'
+   self.status='failed' if isinstance(err,sp.CalledProcessError) and self.stage not in ['source','container','dependencies','composer','unpack','base-image','save-image','dependency-input','waiting-for-image'] else 'error'
    with self.out.open('ab') as f:f.write(('\n'+type(err).__name__+' '+self.stage+' '+str(getattr(err,'returncode',''))+'\n').encode())
   finally:
    if self.clean() is False:
@@ -548,6 +568,9 @@ class Job:
     if not reason:self.status='error';reason='reason=cleanup_pending'
     else:reason+=', cleanup=pending'
   summary='stage='+self.stage+', seconds='+str(int(time.time()-start))
+  if hasattr(self,'runtime'):summary+=', runtime='+self.runtime
+  if hasattr(self,'cache'):summary+=', cache='+self.cache
+  if hasattr(self,'setup_hint'):summary+=', '+self.setup_hint
   if reason:summary+=', '+reason
   failed=self.status in ('failed','error')
   rows=failure_report.extract(self.out,self.stage) if failed else []

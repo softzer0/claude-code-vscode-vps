@@ -1,4 +1,4 @@
-# Claude Code Dev VPS roadmap
+# Claude Code for VS Code on a VPS roadmap
 
 ## Future feasibility study · Keep working after VS Code closes
 
@@ -31,4 +31,4 @@ Start two conversations in different worktrees and queue a check in each. Quit V
 
 ## Further worker enrollment improvements
 
-Follow the [worker enrollment plan](mesh.md) for adding trusted Windows and Linux machines to the shared queue.
+Follow the [worker enrollment plan](mesh.md) for adding trusted Windows, Linux and macOS machines to the shared queue.

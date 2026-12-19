@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 function Get-DevSshTarget([string]$Name){
-  $lines=& ssh.exe -G $Name
+  $lines=& ssh -G $Name
   if($LASTEXITCODE){throw 'Cannot read SSH config.'}
   $result=@{}
   foreach($line in $lines){
@@ -26,14 +26,18 @@ if($dev.identityfile.Count -ne 1 -or $dev.identityfile[0].Replace('\','/').Repla
   throw "Set IdentityFile ~/.ssh/$SshAlias-ed25519 on the development alias only."
 }
 if((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath "$key.pub")){throw 'This installer requires a fresh alias and key. Use Setup-Vps.ps1 for an already created developer.'}
-if(!$PSCmdlet.ShouldProcess($AdminAlias,"Create claudedev, create a new key for $SshAlias, install Base and register with the Windows worker")){return}
-& ssh-keygen.exe -t ed25519 -f $key -C $SshAlias
+if(!$PSCmdlet.ShouldProcess($AdminAlias,"Create claudedev, create a new key for $SshAlias and install the base tools and queue")){return}
+& ssh-keygen -t ed25519 -f $key -C $SshAlias
 if($LASTEXITCODE){throw 'Key generation failed.'}
 & "$PSScriptRoot\New-DevUser.ps1" -AdminAlias $AdminAlias -PublicKey "$key.pub" -Confirm:$false
-if((Get-Service ssh-agent -ErrorAction SilentlyContinue).Status -eq 'Running'){
-  & ssh-add.exe $key
+if(($IsWindows -and (Get-Service ssh-agent -ErrorAction SilentlyContinue).Status -eq 'Running') -or (!$IsWindows -and $env:SSH_AUTH_SOCK)){
+  & ssh-add $key
   if($LASTEXITCODE){throw 'Load the key in your SSH agent and continue with Base.'}
 }
 & "$PSScriptRoot\Setup-Vps.ps1" -SshAlias $SshAlias -Step Base
-& "$PSScriptRoot\..\Windows-Worker\Worker.ps1" Register -SshAlias $SshAlias
+if($IsWindows){
+  & "$PSScriptRoot\..\Windows-Worker\Worker.ps1" Register -SshAlias $SshAlias
+}else{
+  Write-Output "Register a worker from the repository root with sh Setup-Unix.sh --register $SshAlias PROJECT OWNER/REPO"
+}
 Write-Output "Ready for Remote SSH on $SshAlias as claudedev. Sign in individually for each service."

@@ -1,12 +1,30 @@
 # Worker pool
 
-The development host owns its SSH queue. Windows and Linux workers poll it with their free slots, memory estimate, registered projects and supported suites. The first compatible worker with room claims a job under a file lock. Each development host has its own queue. Workers serving several hosts rotate through them and share their own concurrency budget.
+The development host owns its SSH queue. Windows, Linux and macOS workers report their free slots, memory estimate, registered projects and supported suites. The first compatible worker with room claims a job under a file lock. Each development host has its own queue. Workers serving several hosts rotate through them and share their own concurrency budget.
 
 ## Add a Windows worker
 
 Follow the [Windows setup](Windows-Worker/README.md) on the new PC. Register its SSH alias and the same repository name, origin, profile and memory setting as the submitting host. Reuse existing registration values. Keep worker state private to that PC. Prepared images and special capabilities must be available on each machine that advertises them.
 
-## Add a Linux worker
+## Linux and macOS setup
+
+Use a trusted, non-root account with Git, OpenSSH, Python 3.11 or later and a pinned SSH alias that can reach the provisioned development account without an interactive prompt. On Linux prepare rootless Podman as described below. On macOS run Docker Desktop with the local `desktop-linux` context. Check that the worker can sign in from the background service environment. Update the VPS relay before connecting a new macOS worker.
+
+Run these commands from the repository root, substituting your own alias, project name and repository.
+
+```sh
+sh Setup-Unix.sh --check-only
+sh Setup-Unix.sh --register example-dev sample owner/repository
+ssh example-dev '~/.local/bin/local-check workers'
+```
+
+The prerequisite check leaves the installation alone. The second command registers the project on the queue host, installs the worker under `~/.local/share/claude-worker` and starts a per-user service. Omit `--register` to join a project registered on the VPS already. Supply its existing profile and budget, for example `sh Setup-Unix.sh example-dev sample owner/repository npm --mib 2048`. The defaults are auto and 3072 MiB. Both Unix workers have one slot. The Windows worker handles Docker fixture tests, browser layout checks, previews and full-stack database tests.
+
+### macOS
+
+This worker is experimental. The installer verifies Docker Desktop, primes the Node image used for memory readings, runs an offline smoke check and registers a user LaunchAgent. It runs during the logged-in desktop session. Docker Desktop must be running. Inspect the service with `launchctl print "gui/$(id -u)/dev.claude.check-worker"`. After upgrading, wait for work to finish before restarting the agent. To retire it, run `launchctl bootout "gui/$(id -u)/dev.claude.check-worker"` and remove its own `~/Library/LaunchAgents/dev.claude.check-worker.plist` from the login items.
+
+### Linux
 
 This worker is experimental. Use a dedicated unprivileged Linux identity with no access to a Docker socket. Install Python 3.11+, Git, OpenSSH, systemd user services, rootless Podman with delegated cgroup v2 controllers, appropriate subordinate UID and GID ranges and slirp4netns. Check that user services persist for the intended period. For unattended operation use a user manager configured to survive logout.
 

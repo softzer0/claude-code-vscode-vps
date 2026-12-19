@@ -4,7 +4,7 @@ param(
  [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]*$')][string]$SshAlias,
  [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9_-]{0,62}$')][string]$Name,
  [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')][string]$Repository,
- [ValidateSet('npm','pnpm','runtime')][string]$Profile='npm',
+ [ValidateSet('auto','npm','pnpm','runtime')][string]$Profile='auto',
  [ValidateSet(1024,2048,3072,5120)][int]$JobMiB=3072,
  [string]$LocalPath
 )

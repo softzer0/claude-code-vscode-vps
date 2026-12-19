@@ -160,9 +160,9 @@ if cmd=='layout-config':
   tmp.write_text(json.dumps(projects));os.replace(tmp,path)
  print('Layout',name,mode)
 elif cmd=='register':
- if len(sys.argv)!=6:stop('register NAME OWNER/REPO npm|pnpm|runtime MIB')
+ if len(sys.argv)!=6:stop('register NAME OWNER/REPO auto|npm|pnpm|runtime MIB')
  name,slug,profile,mem=sys.argv[2:]
- if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}',name) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',slug) or profile not in ('npm','pnpm','runtime') or mem not in ('1024','2048','3072','5120'):stop('Invalid mapping')
+ if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}',name) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',slug) or profile not in ('auto','npm','pnpm','runtime') or mem not in ('1024','2048','3072','5120'):stop('Invalid mapping')
  item=dict(slug=slug,profile=profile,jobMiB=int(mem))
  path=home/'.local/share/claude-checks/projects.json'
  with locked():

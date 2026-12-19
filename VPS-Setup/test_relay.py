@@ -77,6 +77,15 @@ class QueueTest(unittest.TestCase):
             self.assertIn('passed',call('inbox',session='other'))
             self.assertEqual(call('inbox'),'Inbox empty.')
             self.assertIn('passed',call('status',key))
+            call('register','second','example/second','auto','2048')
+            git('remote','set-url','origin','https://github.com/example/second.git')
+            mac={'worker':'macos-'+'c'*16,'state':'ready','busy':0,'slots':1,'free':4096,
+                 'projects':{'second':{'slug':'example/second','profile':'auto',
+                                        'suites':{'test':2048,'run-auto-rust':2048}}}}
+            self.assertEqual(call('_poll',body=mac),'null')
+            self.assertIn('local-check run auto-rust',call('run'))
+            second=call('run','auto-rust').split()[0]
+            self.assertEqual(json.loads(call('_poll',body=mac))['id'],second)
 
 
 if __name__=='__main__':unittest.main()

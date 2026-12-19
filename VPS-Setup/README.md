@@ -2,9 +2,9 @@
 
 ## 1. Prepare SSH
 
-Every fresh VPS gets a **new claudedev account** with a unique Windows SSH key. The administrator is used once to create that account. Never use a production deployment login for this. Use one developer per VPS and sign in to services individually. Anyone with the same Linux login can access its saved sessions.
+Every fresh VPS gets a **new claudedev account** with a unique SSH key. The administrator is used once to create that account. Never use a production deployment login for this. Use one developer per VPS and sign in to services individually. Anyone with the same Linux login can access its saved sessions.
 
-Use Windows PowerShell 7, OpenSSH with the Windows SSH agent running, VS Code 1.151 or later and Microsoft Remote - SSH. Prepare the [local Windows worker](../Windows-Worker/README.md) first. No Linux desktop on the server is needed. Use a private, trusted development host with x64 or ARM64 Linux, glibc, OpenSSH, Bash, systemd with user sessions and delegated cgroup v2 CPU, memory and PID controllers. The administrator must already have SSH access as root or with noninteractive sudo. No SSH daemon or firewall changes are made.
+Use PowerShell 7, OpenSSH with a running SSH agent, VS Code 1.151 or later and Microsoft Remote - SSH. For Windows prepare the [local worker](../Windows-Worker/README.md) first. From Linux or macOS use `pwsh` for the VPS provisioning commands and [Setup-Unix.sh](../mesh.md) for the worker. No Linux desktop on the server is needed. Use a private, trusted development host with x64 or ARM64 Linux, glibc, OpenSSH, Bash, systemd with user sessions and delegated cgroup v2 CPU, memory and PID controllers. The administrator must already have SSH access as root or with noninteractive sudo. No SSH daemon or firewall changes are made.
 
 On a minimal Ubuntu 24.04 server, install missing prerequisites once in the administrator terminal before continuing. Review package changes first.
 
@@ -13,7 +13,7 @@ apt-get update
 apt-get install git curl ca-certificates python3 tar xz-utils gpgv passwd openssh-client dbus-user-session libpam-systemd podman uidmap slirp4netns fuse-overlayfs tmux
 ```
 
-Add two entries in your Windows ~/.ssh/config. Use a new pair of aliases for each host. The developer key filename must match its alias followed by -ed25519. Leave that key absent so the installer can generate it. Replace the example host and admin key.
+Add two entries in your local ~/.ssh/config. Use a new pair of aliases for each host. The developer key filename must match its alias followed by -ed25519. Leave that key absent so the installer can generate it. Replace the example host and admin key.
 
 ```sshconfig
 Host example-admin
@@ -44,7 +44,7 @@ ssh example-admin 'whoami && uname -m && git --version'
 .\New-DevVps.ps1 -AdminAlias example-admin -SshAlias $target
 ```
 
-Choose a passphrase for the new key and load it when prompted. Only the public key goes to the VPS. The installer refuses existing accounts, groups, homes and key files. It creates a private home and gives claudedev no other groups. The Base step checks identity, sudo and Docker access, verifies the resource guard, installs Node 22.24.0, npm, pnpm 10.29.1 and GitHub CLI if missing, then adds local-check and Claude instructions. Finally it registers this SSH alias with the shared Windows worker. No repository code is built on the VPS.
+Choose a passphrase for the new key and load it when prompted. Only the public key goes to the VPS. The installer refuses existing accounts, groups, homes and key files. It creates a private home and gives claudedev no other groups. The Base step checks identity, sudo and Docker access, verifies the resource guard, installs Node 22.24.0, npm, pnpm 10.29.1 and GitHub CLI if missing, then adds local-check and Claude instructions. Windows also registers the SSH alias with the worker. On Linux and macOS, return to the repository root and run `sh Setup-Unix.sh --register example-dev sample owner/repository` with the actual project details.
 
 If setup stops after account creation, keep the administrator session open. Check `ssh example-dev id` and ensure only claudedev appears. Load the new key with `ssh-add "$HOME\.ssh\example-dev-ed25519"` if needed. After resolving the error, resume with `.\Setup-Vps.ps1 -SshAlias $target -Step Base` and `..\Windows-Worker\Worker.ps1 Register -SshAlias $target`. Never grant sudo or Docker access to resolve a guard failure.
 

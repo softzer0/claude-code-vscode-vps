@@ -16,7 +16,7 @@ def projects_for(r,host,kind):
         if not cfg.get('slug'):continue
         profile=cfg.get('profile','npm')
         if host not in cfg.get('workerHosts',cfg.get('dockerDiscovery',{})):continue
-        if kind=='linux' and profile not in ('runtime','npm','pnpm','monorepo','editor','module','scripts','templates','static-site','backend','modular'):continue
+        if kind!='windows' and profile not in ('auto','runtime','npm','pnpm','monorepo','editor','module','scripts','templates','static-site','backend','modular'):continue
         names=['check','lint','test','build']
         if profile not in ('static-site','editor'):names.append('typecheck')
         if kind=='windows':
@@ -26,8 +26,11 @@ def projects_for(r,host,kind):
             if host in cfg.get('dockerDiscovery',{}):names.append('docker-auto')
             names.extend('docker-'+k for k,v in cfg.get('dockerTests',{}).items() if v.get('host')==host)
         if profile=='runtime':names=[]
+        if profile=='auto':
+            import auto_runtime
+            names.extend('run-auto-'+k for k in auto_runtime.LANGUAGES if 'auto-'+k not in cfg.get('runtimes',{}))
         for k,v in cfg.get('runtimes',{}).items():
-            if kind=='linux' and v.get('fixtures'):continue
+            if kind!='windows' and v.get('fixtures'):continue
             names.append('run-'+k+('_file' if '{file}' in v['argv'] else ''))
         costs={s:min(65536,max(128,r.estimate(cfg,s))) for s in names}
         roster[name]={'slug':cfg['slug'],'profile':profile,'suites':costs}

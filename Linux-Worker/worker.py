@@ -6,9 +6,16 @@ from pathlib import Path
 os.umask(0o077)
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT))
-import runner as r,peer,local_job
+import runner as r,peer
+MAC=sys.platform=='darwin'
+if MAC:
+    import desktop
+    r.docker=desktop.docker()
+else:
+    import local_job
 
 def capacity():
+    if MAC:return desktop.capacity(r)
     if os.geteuid()==0 or os.access('/var/run/docker.sock',os.W_OK) or not os.access('/usr/bin/podman',os.X_OK):return 'engine',0
     info=json.loads(r.dc('info','--format','json',timeout=10))['host']
     if not info['security']['rootless'] or info['cgroupVersion']!='v2':return 'engine',0
@@ -39,6 +46,7 @@ def clean(folder):
     return True
 
 def execute(job):
+    if MAC:return job.execute()
     marker=job.folder/'podman.pending'
     marker.write_text(job.name)
     try:return job.execute()
@@ -77,7 +85,7 @@ def serve():
                     for host in ordered:
                         try:
                             renew={job.j['id']:job.j['lease']} if task and job.j['host']==host else {}
-                            j=peer.poll(r,host,'linux','busy' if task else status,int(bool(task)),1,free,renew)
+                            j=peer.poll(r,host,'macos' if MAC else 'linux','busy' if task else status,int(bool(task)),1,free,renew)
                             if not j:continue
                             folder=r.state/j['id']
                             if folder.exists():
@@ -88,7 +96,7 @@ def serve():
                             if task or cost>free or cost>5120:
                                 r.rpc(j,'_release')
                                 continue
-                            job=local_job.LocalJob(j)
+                            job=r.Job(j) if MAC else local_job.LocalJob(j)
                             job.cost=cost
                             task=pool.submit(execute,job)
                         except Exception as ex:r.log(host+' contact failed '+type(ex).__name__)

@@ -20,10 +20,10 @@ Start again after logging out or restarting Windows. No automatic system startup
 
 ## Add a repository
 
-Use a clean checkout on the VPS with an HTTPS or SSH GitHub origin. Replace the sample values. For npm use a committed package-lock.json. For pnpm use a committed pnpm-lock.yaml and a compatible pnpm version. The package must define the requested script.
+Use a clean checkout on the VPS with an HTTPS or SSH GitHub origin. Replace the sample values. The default profile is now `auto`. The first job selects a [supported toolchain and dependencies](../RUNTIMES.md) from committed manifests. Keep an existing profile when repeating a registration.
 
 ```powershell
-.\Register-Project.ps1 -SshAlias example-dev -Name project -Repository owner/repository -Profile npm -JobMiB 3072
+.\Register-Project.ps1 -SshAlias example-dev -Name project -Repository owner/repository -JobMiB 3072
 .\Windows-Worker\Worker.ps1 List
 ```
 

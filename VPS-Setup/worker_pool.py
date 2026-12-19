@@ -3,7 +3,7 @@ import json, os, re, secrets, time
 
 LEASE=300
 OFFLINE=120
-PEER=re.compile(r'(?:windows|linux)-[a-f0-9]{16}')
+PEER=re.compile(r'(?:windows|linux|macos)-[a-f0-9]{16}')
 STATES={'ready','busy','memory','preview','engine','starting','storage'}
 SUITES={'test','check','lint','build','typecheck','js','php','incident','layout','docker-auto'}
 def require(ok):

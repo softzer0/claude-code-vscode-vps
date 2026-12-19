@@ -86,6 +86,9 @@ def main():
     if a.fixtures and os.name!='nt':p.error('The optional fixture bridge requires Windows.')
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}',a.image):p.error('Invalid image')
     engine=['docker.exe','--context','desktop-linux'] if os.name=='nt' else ['/usr/bin/podman','--remote=false']
+    if sys.platform=='darwin':
+        import desktop
+        engine=desktop.engine()
     raw=json.loads(subprocess.check_output(engine+['image','inspect',a.image],timeout=25))[0]
     ident=raw.get('Id') or raw.get('ID')
     if not ident.startswith('sha256:'):ident='sha256:'+ident
