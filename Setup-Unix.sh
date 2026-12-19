@@ -1,5 +1,5 @@
 #!/bin/sh
-# A single entry point for fresh Linux and macOS workers.
+# Linux and macOS workers. Use --skip-claudewake to skip the local reset watcher.
 set -eu
 umask 077
 root=$(CDPATH= cd -P "$(dirname "$0")" && pwd)

@@ -2,7 +2,9 @@
 [CmdletBinding(SupportsShouldProcess,ConfirmImpact='High')]
 param(
   [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$AdminAlias,
-  [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$SshAlias
+  [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$SshAlias,
+  [switch]$SkipClaudeWake,
+  [switch]$SkipClaudeCode
 )
 $ErrorActionPreference='Stop'
 function Get-DevSshTarget([string]$Name){
@@ -26,7 +28,10 @@ if($dev.identityfile.Count -ne 1 -or $dev.identityfile[0].Replace('\','/').Repla
   throw "Set IdentityFile ~/.ssh/$SshAlias-ed25519 on the development alias only."
 }
 if((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath "$key.pub")){throw 'This installer requires a fresh alias and key. Use Setup-Vps.ps1 for an already created developer.'}
-if(!$PSCmdlet.ShouldProcess($AdminAlias,"Create claudedev, create a new key for $SshAlias and install the base tools and queue")){return}
+$plan="Create claudedev, create a new key for $SshAlias and install the base tools and queue"
+if(!$SkipClaudeCode){$plan+=', install Claude Code on first Remote SSH connection'}
+if(!$SkipClaudeWake){$plan+=', enable ClaudeWake after recorded usage resets'}
+if(!$PSCmdlet.ShouldProcess($AdminAlias,$plan)){return}
 & ssh-keygen -t ed25519 -f $key -C $SshAlias
 if($LASTEXITCODE){throw 'Key generation failed.'}
 & "$PSScriptRoot\New-DevUser.ps1" -AdminAlias $AdminAlias -PublicKey "$key.pub" -Confirm:$false
@@ -34,7 +39,7 @@ if(($IsWindows -and (Get-Service ssh-agent -ErrorAction SilentlyContinue).Status
   & ssh-add $key
   if($LASTEXITCODE){throw 'Load the key in your SSH agent and continue with Base.'}
 }
-& "$PSScriptRoot\Setup-Vps.ps1" -SshAlias $SshAlias -Step Base
+& "$PSScriptRoot\Setup-Vps.ps1" -SshAlias $SshAlias -Step Base -SkipClaudeWake:$SkipClaudeWake -SkipClaudeCode:$SkipClaudeCode
 if($IsWindows){
   & "$PSScriptRoot\..\Windows-Worker\Worker.ps1" Register -SshAlias $SshAlias
 }else{

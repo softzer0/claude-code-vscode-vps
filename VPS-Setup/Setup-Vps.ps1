@@ -5,14 +5,16 @@ param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias,
   [Parameter(Mandatory)]
-  [ValidateSet('Guard','Formatter','Tools','GitHub','GitHubLogin','Relay','Plugins','Verify','Base','All')]
-  [string]$Step
+  [ValidateSet('Guard','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','Plugins','Verify','Base','All')]
+  [string]$Step,
+  [switch]$SkipClaudeWake,
+  [switch]$SkipClaudeCode
 )
 $ErrorActionPreference = 'Stop'
-$steps = [ordered]@{ Guard='protect-vps.sh'; Tools='toolchain.sh'; Formatter='install-formatter.sh'; GitHub='github.sh'; Relay='install-relay.sh'; Plugins='install-plugins.sh'; Verify='verify.sh' }
+$steps = [ordered]@{ Guard='protect-vps.sh'; Tools='toolchain.sh'; Formatter='install-formatter.sh'; GitHub='github.sh'; Relay='install-relay.sh'; ClaudeCode='install-claude-code.sh'; ClaudeWake='ClaudeWake/Install-Linux.ps1'; Plugins='install-plugins.sh'; Verify='verify.sh' }
 $selected = switch ($Step) {
   'All' { $steps.Keys }
-  'Base' { 'Guard','Tools','Formatter','GitHub','Relay' }
+  'Base' { 'Guard','Tools','Formatter','GitHub','Relay','ClaudeCode','ClaudeWake' }
   default { $Step }
 }
 $options=@('-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','BatchMode=yes','-o','ConnectTimeout=12',$SshAlias)
@@ -27,7 +29,20 @@ if($Step -eq 'GitHubLogin'){
 }
 foreach ($name in $selected) {
   $path = Join-Path $PSScriptRoot $steps[$name]
+  if ($name -eq 'ClaudeWake') {
+    if (!$SkipClaudeWake) { & $path -SshAlias $SshAlias }
+    continue
+  }
+  if ($name -eq 'ClaudeCode' -and $SkipClaudeCode) { continue }
   $scriptText = [System.IO.File]::ReadAllText($path).Replace("`r","")
+  if ($name -eq 'ClaudeCode') {
+    $helper=Join-Path $PSScriptRoot '..\SSH-Browser-Sign-In'
+    $manifest=[IO.File]::ReadAllText((Join-Path $helper 'SHA256SUMS.txt')).Trim()
+    if ($manifest -notmatch '^([0-9A-Fa-f]{64})\s+(ssh-browser-signin-\d+\.\d+\.\d+\.vsix)$'){ throw 'Invalid sign-in helper checksum file' }
+    $hash=$Matches[1].ToLowerInvariant()
+    $vsix=[IO.File]::ReadAllBytes((Join-Path $helper $Matches[2]))
+    $scriptText=$scriptText.Replace('INSERT_SIGNIN_VSIX',[Convert]::ToBase64String($vsix)).Replace('INSERT_SIGNIN_HASH',$hash)
+  }
   if ($name -in 'Guard','Formatter','Relay') {
     $policy=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'templates\CLAUDE.md')).Replace([string][char]13,'')
     $scriptText=$scriptText.Replace('INSERT_POLICY_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($policy)))

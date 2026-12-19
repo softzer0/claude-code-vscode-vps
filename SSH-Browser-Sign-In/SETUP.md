@@ -2,17 +2,19 @@
 
 Open Claude Code subscription sign-in in the integrated browser of a Linux Remote SSH window. This independent local extension adds two commands. It does not change Anthropic's extension, your default Windows browser, or the server's global environment.
 
-**Use the new command for login.** The official Claude Code sign-in button still has its own external browser behavior. The helper never asks Windows to launch a browser. It cannot control pop-ups or external links initiated separately by a website, another extension or a person.
+**Automatic sign-in is enabled by default.** Every trusted Linux Remote SSH window checks [Claude authentication status](https://code.claude.com/docs/en/cli-reference) on startup. Only an explicit signed-out response for the default account starts sign-in. A signed-in account, alternative provider, disabled login prompt, unavailable proxy or unexpected response leaves the account alone. Simultaneous windows share a lock. Finish authorization in the integrated tab. Set `"sshBrowserSignin.autoLogin": false` in remote settings for manual sign-in. The official extension's own sign-in button still controls its browser behavior.
 
 ## On the prepared workspace
 
 1. Check the SSH host in the VS Code status bar. Press **Ctrl+Shift+P** and run **SSH Browser Sign-In: Test Remote Browser**. Look for **SSH browser test passed** and confirm that the address bar shows the expected SSH host. The test uses a disposable local page on that VPS. It does not contact Anthropic.
-2. Run **SSH Browser Sign-In: Sign In to Claude Code**. Read the prompt and check the Linux user. Only continue if this user should store your login. The command opens a new integrated tab, waits for it to connect to the VPS, then starts the bundled Claude CLI in a remote terminal.
+2. If the tab opened automatically, continue there. Otherwise run **SSH Browser Sign-In: Sign In to Claude Code** and check the Linux user in the prompt. Only continue if this user should store your login. All windows for that remote user share it.
 3. Check the SSH indicator and the official HTTPS address before signing in. If a separate Windows browser, third-party app or unexpected account appears, stop. If the site rejects the embedded browser, close the sign-in terminal. Do not bypass the site's checks.
 4. Finish authorization in that tab. If Claude asks for a one-time code, paste it only into the **Claude Code SSH sign-in** terminal that requested it. The browser may complete the callback automatically. Keep the sign-in URL and code private.
 5. Once the terminal confirms success, reopen **Claude Code: Open in New Tab**. Use the account menu to verify the account. If the panel has stale state, run **Developer: Reload Window** after saving work. The [extension and CLI share the saved login](https://code.claude.com/docs/en/vs-code#sign-in-and-check-usage) under the same Linux user and default configuration. Custom providers, API keys and alternate configuration directories may override that login.
 
 ## Install on another VPS
+
+The [VPS installer](../VPS-Setup/README.md) schedules both extensions for the provisioned Linux account. Wait for the first Remote SSH connection to finish installing VS Code Server. If the extensions were installed after the window started, reload that window once. The manual steps below cover independently configured hosts.
 
 Requirements include desktop VS Code 1.151 or newer, Microsoft's [Remote - SSH](https://code.visualstudio.com/docs/remote/ssh), a trusted Linux workspace, a working VS Code Server and the [official Claude Code extension](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code) installed on the SSH host. The helper uses the Linux CLI packaged with that extension. Windows needs neither WSL nor a VPN. The VPS needs no graphical desktop.
 

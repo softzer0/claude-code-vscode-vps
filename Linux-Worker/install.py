@@ -41,12 +41,15 @@ def preflight(mac):
 
 def main():
     sys.path.insert(0,str(Path(__file__).resolve().parent))
+    import wake_setup
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--skip-claudewake','--skip-claude-wake',action='store_true',
+                        help='Skip the local ClaudeWake reset watcher. Enabled by default and may use credits.')
     parser.add_argument('--register',action='store_true',help='Also register the project on the SSH queue host.')
     parser.add_argument('--check-only',action='store_true',help='Check local prerequisites without SSH or installation.')
     mac=sys.platform=='darwin'
     if sys.platform not in ('linux','darwin'):parser.error('Use Setup-Windows.ps1 on Windows.')
-    if sys.argv[1:]==['--check-only']:
+    if '--check-only' in sys.argv[1:] and set(sys.argv[1:]) <= {'--check-only','--skip-claudewake','--skip-claude-wake'}:
         preflight(mac)
         print('Prerequisites available. No worker installed.')
         return
@@ -83,8 +86,13 @@ def main():
     if 'engine' in state:parser.error('Check rootless Podman, cgroup v2 and subuid/subgid')
     if mac:
         desktop.launch(dest,put)
-        print('Worker installed. Verify with local-check workers on the submitting host.')
-        return
+    else:
+        enable_linux(parser)
+    if not a.skip_claudewake:
+        wake_setup.install(src,mac)
+    print('Worker installed. Verify with local-check workers on the submitting host.')
+
+def enable_linux(parser):
     ctl=['systemctl','--user']
     unit=Path.home()/'.config/systemd/user/claude-check-worker.service'
     unit.parent.mkdir(parents=True,exist_ok=True)
@@ -108,5 +116,4 @@ WantedBy=default.target
     put(unit,body)
     subprocess.run(ctl+['daemon-reload'],check=True)
     subprocess.run(ctl+['enable','--now',unit.name],check=True)
-    print('Worker enabled. Check local-check workers on the submitting host.')
 if __name__=='__main__':main()

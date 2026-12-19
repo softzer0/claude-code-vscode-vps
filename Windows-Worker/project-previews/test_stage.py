@@ -126,6 +126,17 @@ class TestStage(unittest.TestCase):
         self.s.stack.stop.assert_called_once_with(False)
         self.assertEqual(self.s.data['status'],'expired')
 
+    def test_live_approval_directory(self):
+        policy=dict(file='approval.json',approvals={'commit':'sample'},required=['ORIGIN'],https='ORIGIN')
+        cfg=dict(self.cfg,live=policy)
+        with patch.dict(p.os.environ,LOCALAPPDATA=str(self.root)):
+            self.assertEqual(p.live_config(cfg,self.projects),{})
+            folder=self.root/'Claude-Code-VSCode-VPS'
+            folder.mkdir()
+            data=dict(commit=cfg['commit'],ORIGIN='https://example.test')
+            (folder/policy['file']).write_text(json.dumps(data))
+            self.assertEqual(p.live_config(cfg,self.projects),{'ORIGIN':data['ORIGIN']})
+
     def test_live_preserves_data(self):
         with patch.object(self.stack,'owned',return_value={self.stack.prefix+'web'}):
             self.stack.stop(True)

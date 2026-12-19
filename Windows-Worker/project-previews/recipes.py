@@ -133,7 +133,7 @@ def live_config(cfg, projects):
     policy = cfg.get('live')
     if not policy:
         return {}
-    path = Path(os.environ['LOCALAPPDATA'])/'Claude-Code-Dev-VPS'/policy['file']
+    path = Path(os.environ['LOCALAPPDATA'])/'Claude-Code-VSCode-VPS'/policy['file']
     if not path.exists():
         return {}
     data = json.loads(path.read_text(encoding='utf-8-sig'))

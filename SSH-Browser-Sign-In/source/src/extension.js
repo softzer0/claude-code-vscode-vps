@@ -6,10 +6,24 @@ const fs = require("node:fs/promises");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { permitted, invocation, start, sample } = require("./session");
+const { signedOut, customAuth, claim } = require("./auth");
 const browser = "workbench.action.browser.open";
 let pending,
   terminal,
+  release,
   busy = false;
+
+function unlock() {
+  release?.();
+  release = undefined;
+}
+
+function automaticAllowed() {
+  const settings = vscode.workspace.getConfiguration("claudeCode");
+  return allowed() && vscode.workspace.getConfiguration("sshBrowserSignin").get("autoLogin") === true &&
+    !settings.get("disableLoginPrompt", false) &&
+    !customAuth(process.env, settings.get("environmentVariables", []));
+}
 
 function allowed() {
   const config = vscode.workspace.getConfiguration("workbench.browser");
@@ -21,8 +35,9 @@ function allowed() {
     storage: config.get("dataStorage", "default"),
   });
 }
-async function run(test) {
+async function run(test, automatic = false) {
   const ui = vscode.window;
+  if (automatic && (!automaticAllowed() || busy || pending || terminal)) return;
   if (busy || pending || terminal)
     return ui.showInformationMessage("Finish or close the existing SSH browser sign-in first.");
   busy = true;
@@ -50,24 +65,33 @@ async function run(test) {
           "The remote Claude Code extension has no supported executable. Check its installation.",
         );
       }
-      const yes = await ui.showInformationMessage(
-        "Start Claude Code sign-in on this SSH host?",
-        {
-          modal: true,
-          detail:
-            "Check the SSH host in the status bar. Claude Code will save the login for the remote Linux user " +
-            os.userInfo().username +
-            " and can replace that user’s existing login. Use only an account you control. Other sessions under this user share that login.",
-        },
-        "Start sign-in",
-      );
-      if (yes !== "Start sign-in") return;
+      release = await claim();
+      if (!release) {
+        if (!automatic) void ui.showInformationMessage("Claude sign-in is already open or unavailable.");
+        return;
+      }
+      if (automatic) {
+        if (!(await signedOut(cli, os.homedir())) || !automaticAllowed()) return;
+      } else {
+        const yes = await ui.showInformationMessage(
+          "Start Claude Code sign-in on this SSH host?",
+          {
+            modal: true,
+            detail:
+              "Check the SSH host in the status bar. Claude Code will save the login for the remote Linux user " +
+              os.userInfo().username +
+              " and can replace that user’s existing login. Use only an account you control. Other sessions under this user share that login.",
+          },
+          "Start sign-in",
+        );
+        if (yes !== "Start sign-in") return;
+      }
     }
     const session = await start({
       test,
-      allowed,
+      allowed: automatic ? automaticAllowed : allowed,
       async launch({ dir, socket }) {
-        if (!allowed()) throw Error();
+        if (!allowed() || (automatic && !automaticAllowed())) throw Error();
         const args = invocation({
           home: os.homedir(),
           user: os.userInfo().username,
@@ -99,6 +123,7 @@ async function run(test) {
       onEnd(ok) {
         pending = undefined;
         if (!ok) {
+          unlock();
           terminal?.dispose();
           void ui.showWarningMessage(
             "SSH browser handoff stopped. No Windows browser fallback was requested. Test the remote browser and check your CLI version.",
@@ -119,6 +144,7 @@ async function run(test) {
         "Could not start the SSH browser. Check remote access, browser support and the setup guide.",
       );
   } finally {
+    if (!terminal && !pending) unlock();
     busy = false;
   }
 }
@@ -132,12 +158,25 @@ function activate(context) {
     vscode.window.onDidCloseTerminal((t) => {
       if (t === terminal) {
         terminal = undefined;
+        unlock();
         if (pending) void pending.stop();
       }
     }),
   );
+  // The official extension may finish installing after this helper activates.
+  let attempted = false;
+  function onReady() {
+    if (attempted || !vscode.workspace.isTrusted ||
+        !vscode.extensions.getExtension("anthropic.claude-code")) return;
+    attempted = true;
+    void run(false, true).catch(() => {});
+  }
+  context.subscriptions.push(vscode.extensions.onDidChange(onReady),
+    vscode.workspace.onDidGrantWorkspaceTrust(onReady));
+  onReady();
 }
 async function deactivate() {
+  unlock();
   await pending?.stop();
 }
 module.exports = { activate, deactivate };

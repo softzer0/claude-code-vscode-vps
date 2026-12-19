@@ -3,7 +3,8 @@
   "publisher": "local-tools",
   "displayName": "SSH Browser Sign-In",
   "description": "Start Claude Code subscription sign-in from a Linux SSH workspace using the VS Code integrated browser.",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "activationEvents": ["onStartupFinished"],
   "license": "MIT",
   "engines": {
     "vscode": "^1.151.0"
@@ -27,6 +28,17 @@
     "test": "node --test"
   },
   "contributes": {
+    "configuration": {
+      "title": "SSH Browser Sign-In",
+      "properties": {
+        "sshBrowserSignin.autoLogin": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": true,
+          "description": "Open Claude Code sign-in on trusted Linux Remote SSH window startup when the remote account is signed out."
+        }
+      }
+    },
     "commands": [
       {
         "command": "sshBrowserSignin.check",

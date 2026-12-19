@@ -1,4 +1,4 @@
-# Claude Code development on a Linux VPS
+# Claude Code for VS Code on a Linux VPS
 
 ## 1. Prepare SSH
 
@@ -81,7 +81,14 @@ Register the repository in [the Windows worker](../Windows-Worker/README.md) usi
 
 ## 4. Open the workspace and sign in
 
-Connect through VS Code Remote SSH using the development alias. Install the official Claude Code extension on the SSH host. Follow [SSH Browser Sign-In](../SSH-Browser-Sign-In/SETUP.md) for the included helper. Review the optional preferences.example.json before merging preferences into ~/.claude/settings.json. Keep existing hooks and account credentials intact.
+Connect through VS Code Remote SSH using the development alias. Base and All enable two independent features on this user account.
+
+- **Claude Code.** After the first connection installs stable VS Code Server, a user timer runs the server's [extension CLI](https://code.visualstudio.com/docs/configure/command-line) to install `anthropic.claude-code` from the Marketplace and the checksum-verified [SSH Browser Sign-In helper](../SSH-Browser-Sign-In/SETUP.md). It preserves existing browser choices, defaults to remote proxying and workspace storage, and stops the timer after verification. Allow a minute for detection plus download time. Reload the first window once if necessary. Each trusted window checks the default remote account and opens an integrated login tab only if signed out. Finish authorization in that tab. Disable automatic login with `"sshBrowserSignin.autoLogin": false` in remote settings.
+- **[ClaudeWake](ClaudeWake/README.md).** A per-user timer checks for recorded usage resets every minute. It needs no login at installation. Eligible paused sessions can receive a continuation request and use credits after a verified reset. Existing timers are retained.
+
+Use `-SkipClaudeCode` or `-SkipClaudeWake` with New-DevVps.ps1 or Setup-Vps.ps1 to skip that feature. These switches leave existing installations alone. To install either separately use `./Setup-Vps.ps1 -SshAlias $target -Step ClaudeCode` or `-Step ClaudeWake`. Local workers have their own watcher. To skip it, pass `--skip-claudewake` to Setup-Unix.sh or `-SkipClaudeWake` to Setup-Windows.ps1.
+
+The extension installer requires the default stable VS Code Server location and Marketplace access from the VPS. It stops retrying after three unsuccessful attempts. Inspect `journalctl --user -u claude-editor-install.service -n 30`, resolve connectivity or policy issues and rerun the ClaudeCode step. If needed follow the manual installation instructions in the helper guide. Review preferences.example.json before merging preferences into ~/.claude/settings.json. Keep existing hooks and account credentials intact.
 
 ## 5. Optional plugins
 

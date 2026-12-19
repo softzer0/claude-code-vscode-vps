@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Start,[switch]$CheckOnly)
+param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake)
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
 $missing=@()
@@ -32,5 +32,8 @@ if($LASTEXITCODE){throw 'Cannot inspect Docker images.'}
 if(!$image){& docker.exe --context desktop-linux pull node:24-bookworm; if($LASTEXITCODE){throw 'Cannot prepare the Node image.'}}
 & docker.exe --context desktop-linux run --rm --network none --cap-drop ALL --user node --memory=128m node:24-bookworm node -v
 if($LASTEXITCODE){throw 'Offline container check failed.'}
+if(!$SkipClaudeWake){
+  & (Join-Path $PSScriptRoot 'VPS-Setup\ClaudeWake\wake.ps1') install
+}
 if($Start){& "$folder\Worker.ps1" Start}
 else{Write-Output 'Worker ready. Use .\Windows-Worker\Worker.ps1 Start to begin polling.'}

@@ -2,12 +2,12 @@
 
 Open Claude Code subscription sign-in in the integrated browser of a Linux Remote SSH window. This independent local extension adds two commands. It does not change Anthropic's extension, your default Windows browser, or the server's global environment.
 
-**Use the new command for login.** The official Claude Code sign-in button still has its own external browser behavior. The helper never asks Windows to launch a browser. It cannot control pop-ups or external links initiated separately by a website, another extension or a person.
+**Automatic sign-in is enabled by default.** Each trusted Linux Remote SSH window checks the remote user's Claude login on startup. If the CLI confirms the default account is signed out, the helper opens an integrated browser tab. Finish authorization there. An existing login, an alternate provider or an inconclusive check leaves the account alone. Turn off `sshBrowserSignin.autoLogin` in remote settings to use only the manual commands. The official extension's own sign-in button still controls its browser behavior.
 
 ## On the prepared workspace
 
 1. Check the SSH host in the VS Code status bar. Press **Ctrl+Shift+P** and run **SSH Browser Sign-In: Test Remote Browser**. Look for **SSH browser test passed** and confirm that the address bar shows the expected SSH host. The test uses a disposable local page on that VPS. It does not contact Anthropic.
-2. Run **SSH Browser Sign-In: Sign In to Claude Code**. Read the prompt and check the Linux user. Only continue if this user should store your login. The command opens a new integrated tab, waits for it to connect to the VPS, then starts the bundled Claude CLI in a remote terminal.
+2. If sign-in opened automatically, continue in that tab. To sign in manually, run **SSH Browser Sign-In: Sign In to Claude Code**. Check the host and Linux user before continuing. All workspaces using that remote login share its credentials.
 3. Check the SSH indicator and the official HTTPS address before signing in. If a separate Windows browser, third-party app or unexpected account appears, stop. If the site rejects the embedded browser, close the sign-in terminal. Do not bypass the site's checks.
 4. Finish authorization in that tab. If Claude asks for a one-time code, paste it only into the **Claude Code SSH sign-in** terminal that requested it. The browser may complete the callback automatically. Keep the sign-in URL and code private.
 5. Once the terminal confirms success, reopen **Claude Code: Open in New Tab**. Use the account menu to verify the account. If the panel has stale state, run **Developer: Reload Window** after saving work. The [extension and CLI share the saved login](https://code.claude.com/docs/en/vs-code#sign-in-and-check-usage) under the same Linux user and default configuration. Custom providers, API keys and alternate configuration directories may override that login.

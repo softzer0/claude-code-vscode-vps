@@ -8,6 +8,8 @@ Follow the [Windows setup](Windows-Worker/README.md) on the new PC. Register its
 
 ## Linux and macOS setup
 
+`Setup-Unix.sh` enables [ClaudeWake](VPS-Setup/ClaudeWake/README.md) for the local user by default. It can use credits to resume paused local Claude sessions after a recorded reset. Add `--skip-claudewake` if this machine only runs checks. Neither choice changes the VPS watcher. The `--check-only` command schedules nothing.
+
 Use a trusted, non-root account with Git, OpenSSH, Python 3.11 or later and a pinned SSH alias that can reach the provisioned development account without an interactive prompt. On Linux prepare rootless Podman as described below. On macOS run Docker Desktop with the local `desktop-linux` context. Check that the worker can sign in from the background service environment. Update the VPS relay before connecting a new macOS worker.
 
 Run these commands from the repository root, substituting your own alias, project name and repository.

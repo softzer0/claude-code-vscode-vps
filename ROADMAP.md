@@ -1,5 +1,14 @@
 # Claude Code for VS Code on a VPS roadmap
 
+## Next task · Recover a VS Code panel session after disconnect
+
+Use [claude-vscode-remote](https://github.com/codeurjc/claude-vscode-remote/tree/a1adb796f854adab8209a702b5209cb80f592337) as the reference for an optional recovery command. Its handoff releases an existing process and resumes its history. Treat live panel reattachment as a separate goal. Keep the existing [tmux workflow](VPS-Setup/README.md) for sessions started in a terminal. [Claude Code Anywhere](https://github.com/ken73666/claude-code-anywhere/tree/71ce2af7af93fda47a7341e71feb338fc4b7af9d) is a useful reference for that workflow. No second session manager is needed.
+
+1. Prototype a read-only list of sessions for the current SSH account and worktree. Show live, disconnected, busy and idle states, background commands, queued checks and available memory. Verify what the extension host can actually detect after a network drop, a window close and an editor restart.
+2. Test a bounded reconnection grace period on a disposable VPS. Measure retained memory against the account limits. Leave global Remote SSH settings unchanged during provisioning. Never restart a shared VS Code Server automatically.
+3. Offer recovery for an explicitly selected idle session. Recheck its owner, worktree, full session ID, process identity and active children immediately before release. Refuse busy sessions and ambiguous matches. Require confirmation before stopping a process or enabling Remote Control. Preserve the resource wrapper, ClaudeWake state and unacknowledged results. Review Apache 2.0 licensing before incorporating any upstream code.
+4. Demonstrate recovery in two worktrees without duplicate agents, lost receipts or duplicate wake messages. A cancelled handoff must leave the original process running. If recovery fails, provide the saved session ID and a manual resume path.
+
 ## Future feasibility study · Keep working after VS Code closes
 
 **Deferred.** The goal is to close the last Remote SSH window and later reconnect to the same running conversation through the official Claude Code panel. Support any project folder or worktree, including sessions started in the GUI or integrated terminal. If several sessions are running, show the last active one and let the user choose another.

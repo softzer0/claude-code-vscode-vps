@@ -6,6 +6,8 @@ For browser tests, see [Optional browser layout checks](#optional-browser-layout
 
 Clone the repository. Keep its directory structure. The installer uses its own location. No drive letter, existing checkout, VPS address or previous worker installation is assumed.
 
+Windows setup schedules [ClaudeWake](../VPS-Setup/ClaudeWake/README.md) by default. It checks open local Claude Code sessions once a minute and can send a paid continuation request after a recorded usage reset. Use `-SkipClaudeWake` for a worker-only PC. The `-CheckOnly` mode never schedules anything. The remote VPS has its own independent timer.
+
 Use Windows PowerShell to start. Install [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows), [OpenSSH Client](https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse), [Git](https://git-scm.com/download/win), [Python 3.11 or later](https://www.python.org/downloads/windows/) on PATH and [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/). Start Docker Desktop in Linux container mode. Reopen PowerShell after installing tools. Enable the Windows OpenSSH agent for passphrase-protected keys.
 
 From the repository root, run the first command to see missing tools. The second initializes empty files if needed, verifies a local Docker engine, prepares node:24-bookworm if absent, runs a network-disabled smoke check and starts one hidden worker.

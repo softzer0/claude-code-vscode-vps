@@ -2,13 +2,23 @@
 
 Open a project on a Linux VPS with **VS Code Remote SSH** and use the **Claude Code extension** in that window. Claude edits the remote checkout. A Windows, Linux or macOS worker can run its tests and builds, then send the results back to the conversation that requested them.
 
-The [browser helper](SSH-Browser-Sign-In/SETUP.md) adds sign-in commands to the VS Code command palette. The [VPS installer](VPS-Setup/README.md) sets up a dedicated development account, editor limits and Claude instructions. The queue keeps running if the editor closes. Keeping the Claude conversation itself running is [future work](ROADMAP.md).
+The [VPS installer](VPS-Setup/README.md) creates a dedicated development account and sets editor limits and Claude instructions. The queue keeps running if the editor closes. Keeping the Claude conversation itself running is [future work](ROADMAP.md).
 
 This is an independent project. The scripts provision a development account and run checks. They do not deploy application code.
 
+## What happens automatically
+
+**First Remote SSH connection.** The VPS waits for VS Code Server, then uses its extension CLI to install [Claude Code by Anthropic](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code) and the bundled [SSH Browser Sign-In helper](SSH-Browser-Sign-In/SETUP.md) for that Linux user. Allow a minute for detection and time for the download. If the window opened before installation completed, reload it once. Other SSH hosts keep their settings. Use `-SkipClaudeCode` on either VPS installer to skip both remote extensions.
+
+**Every trusted Remote SSH window.** The helper checks the remote user's [Claude login status](https://code.claude.com/docs/en/cli-reference). If the default account is signed out, it opens the integrated browser through the remote connection. Confirm the host and complete authorization yourself. The helper skips existing logins, alternative providers and uncertain status. Set `"sshBrowserSignin.autoLogin": false` in remote settings to use the manual command instead.
+
+**[ClaudeWake](VPS-Setup/ClaudeWake/README.md)** is on by default and can resume paused sessions after a usage limit resets. This can use credits.
+
 ## Try it
 
-Choose the [Windows setup](Windows-Worker/README.md) or [Linux and macOS setup](mesh.md), then follow the [setup guide](START-HERE.md) to provision a development account and register a repository. In the VS Code terminal of the remote checkout, try the following commands.
+Choose the [Windows setup](Windows-Worker/README.md) or [Linux and macOS setup](mesh.md), then follow the [setup guide](START-HERE.md) to provision a development account and register a repository. On Linux or macOS, use `Setup-Unix.sh` for the worker and PowerShell 7 (`pwsh`) for VPS provisioning.
+
+In the VS Code terminal of the remote checkout, try the following commands.
 
 ```sh
 local-check workers
@@ -52,12 +62,13 @@ With Python 3.11 or newer and Node.js 22 or newer, run the offline suites from t
 ```sh
 python VPS-Setup/test_worker.py
 python VPS-Setup/test_auto.py
+python VPS-Setup/test_onboarding.py
 python VPS-Setup/test_relay.py
 python VPS-Setup/test_guard.py
 python VPS-Setup/test_policy.py
 python VPS-Setup/test_format.py
 python Windows-Worker/project-previews/test_stage.py
-node --test SSH-Browser-Sign-In/source/test/session.test.js
+node --test SSH-Browser-Sign-In/source/test/session.test.js SSH-Browser-Sign-In/source/test/auth.test.js
 ```
 
 [MIT license](LICENSE). The included extension retains its own [MIT notice](SSH-Browser-Sign-In/source/LICENSE).

@@ -85,6 +85,8 @@ For example, this Node server uses a simulated API. Substitute a real commit and
 | buildMiB, appMiB, ttlMinutes | Defaults are 1536 MiB for building, 512 MiB for the app and 240 minutes. Additional containers have separate limits. |
 | live | Optional advanced policy for separately approved integration credentials and merge requirements. Omit it for previews. The VPS cannot select live mode. |
 
+Windows reads the approval file named by `live.file` from `%LOCALAPPDATA%\Claude-Code-VSCode-VPS\`. If you used live mode before the project rename, move your existing approval file into this folder before the next live run.
+
 ## Operating boundaries
 
 Treat the Windows profile and its pinned sources as trusted operator inputs. The remote client only selects an enrolled profile and requests start or stop. It cannot provide Docker flags, shell commands, volume mounts, images, credentials or ports. Use a dedicated checkout with reviewed commits. The build reads Git archives, so uncommitted edits are excluded. Commit pins do not automatically follow branches.
