@@ -1,0 +1,5 @@
+**/*
+!src/*.js
+!LICENSE
+!README.md
+!package.json

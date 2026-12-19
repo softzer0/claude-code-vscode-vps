@@ -1,0 +1,82 @@
+"""Linux integration test for a real Git checkout and two subprocess clients. No SSH or model."""
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE=Path(__file__).resolve().parent
+# Keep the relay's queue.py from shadowing the standard library in ThreadPoolExecutor.
+if sys.path and Path(sys.path[0]).resolve()==HERE:
+    sys.path.pop(0)
+
+
+@unittest.skipUnless(sys.platform=='linux' and shutil.which('git'),'Linux and git required')
+class QueueTest(unittest.TestCase):
+    def test_claim_race_and_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            repo=root/'checkout'
+            repo.mkdir()
+            library=root/'.local/share/claude-checks'
+            library.mkdir(parents=True)
+            (library/'projects.json').write_text('{}')
+            for name in ('scheduler.py','worker_pool.py'):
+                shutil.copyfile(HERE/name,library/name)
+            shutil.copyfile(HERE/'check-notices.py',library/'notices.py')
+            for name in ('failure_report.py','docker_scan.py'):
+                shutil.copyfile(HERE.parent/'Windows-Worker'/name,library/name)
+            env={'HOME':tmp,'PATH':os.environ['PATH'],'CLAUDE_CODE_SESSION_ID':'author'}
+            def git(*args):
+                return subprocess.check_output(['git',*args],cwd=repo,env=env,text=True).strip()
+            def call(*args,body=None,session='author',ok=True):
+                done=subprocess.run([sys.executable,'-I','-B',str(HERE/'queue.py'),*args],
+                    cwd=repo,env={**env,'CLAUDE_CODE_SESSION_ID':session},
+                    input=json.dumps(body) if body else '',capture_output=True,text=True,timeout=15)
+                self.assertEqual(done.returncode==0,ok,done.stderr)
+                return done.stdout.strip()
+            git('init','-q')
+            git('remote','add','origin','https://github.com/example/demo.git')
+            (repo/'demo.rs').write_text('fn main() {}\n')
+            git('add','demo.rs')
+            git('-c','user.name=Example','-c','user.email=sample@example.invalid','commit','-qm','demo')
+            sha=git('rev-parse','HEAD')
+            call('register','sample','example/demo','runtime','2048')
+            def poll(worker):
+                data={'worker':worker,'state':'ready','busy':0,'slots':1,'free':4096,
+                      'projects':{'sample':{'slug':'example/demo','profile':'runtime','suites':{'run-rust_file':2048}}}}
+                return json.loads(call('_poll',body=data))
+            names=['linux-'+'a'*16,'windows-'+'b'*16]
+            for name in names:self.assertIsNone(poll(name))
+            self.assertEqual(call('run'),'local-check run rust FILE')
+            call('run','rust','../untrusted',ok=False)
+            receipt=call('run','rust','demo.rs','--wake')
+            key=receipt.split()[0]
+            self.assertIn(sha,receipt)
+            self.assertEqual(call('run','rust','demo.rs').split()[0],key)
+            self.assertIn('wake',call('inbox'))
+            self.assertEqual(call('inbox',session='other'),'Inbox empty.')
+            call('ack',key,ok=False)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                matches=[j for j in pool.map(poll,names) if j]
+            self.assertEqual(len(matches),1)
+            job=matches[0]
+            self.assertEqual(job['id'],key)
+            self.assertIn(job['worker'],call('status',key))
+            result={'commit':sha,'status':'passed','summary':'stage=runtime, seconds=9'}
+            self.assertEqual(call('_result',key,'0'*32,body=result),'stale')
+            self.assertEqual(call('_result',key,job['lease'],body=result),'saved')
+            self.assertIn('passed',call('inbox'))
+            call('ack',key,session='other',ok=False)
+            call('follow',key,session='other')
+            call('ack',key)
+            self.assertIn('passed',call('inbox',session='other'))
+            self.assertEqual(call('inbox'),'Inbox empty.')
+            self.assertIn('passed',call('status',key))
+
+
+if __name__=='__main__':unittest.main()

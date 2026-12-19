@@ -1,0 +1,16 @@
+{
+  "folders": [
+    {
+      "path": "project"
+    }
+  ],
+  "settings": {
+    "workbench.browser.enableRemoteProxy": true,
+    "workbench.browser.dataStorage": "workspace",
+    "workbench.externalUriOpeners": {
+      "*": "workbench.integratedBrowser"
+    },
+    "git.autofetch": false,
+    "task.allowAutomaticTasks": "off"
+  }
+}

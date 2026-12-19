@@ -1,0 +1,36 @@
+[CmdletBinding()]
+param([switch]$Start,[switch]$CheckOnly)
+$ErrorActionPreference='Stop'
+if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
+$missing=@()
+foreach($program in 'ssh.exe','ssh-keygen.exe','ssh-add.exe','git.exe','pwsh.exe','python.exe','docker.exe'){
+  if(!(Get-Command $program -ErrorAction SilentlyContinue)){$missing+=$program}
+}
+if($missing.Count){throw ("Install the missing tools and reopen PowerShell. Missing "+($missing -join ', ')+". See Windows-Worker/README.md.")}
+$python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+& $python -B -c "import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)"
+if($LASTEXITCODE){throw 'Install Python 3.11 or later on PATH.'}
+if((Get-Service ssh-agent -ErrorAction SilentlyContinue).Status -ne 'Running'){Write-Warning 'Start the Windows OpenSSH agent before creating a passphrase-protected development login.'}
+$endpoint=& docker.exe context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'
+if($LASTEXITCODE -or $endpoint -notmatch '^npipe://'){throw 'Start local Docker Desktop with Linux containers and the desktop-linux context.'}
+$engine=& docker.exe --context desktop-linux info --format '{{.Name}}/{{.OSType}}'
+if($LASTEXITCODE -or $engine -ne 'docker-desktop/linux'){throw 'Expected a local Docker Desktop Linux engine.'}
+$folder=Join-Path $PSScriptRoot 'Windows-Worker'
+foreach($name in 'hosts.json','projects.json'){
+  $path=Join-Path $folder $name
+  if(Test-Path -LiteralPath $path){
+    $null=(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
+    Write-Output "Existing $name retained."
+  }elseif(!$CheckOnly){
+    $data=if($name -eq 'hosts.json'){'{"hosts":[],"maxJobs":3}'}else{'{}'}
+    [IO.File]::WriteAllText($path,$data)
+  }
+}
+if($CheckOnly){Write-Output 'Prerequisites available. Nothing changed.';return}
+$image=& docker.exe --context desktop-linux image ls --quiet node:24-bookworm
+if($LASTEXITCODE){throw 'Cannot inspect Docker images.'}
+if(!$image){& docker.exe --context desktop-linux pull node:24-bookworm; if($LASTEXITCODE){throw 'Cannot prepare the Node image.'}}
+& docker.exe --context desktop-linux run --rm --network none --cap-drop ALL --user node --memory=128m node:24-bookworm node -v
+if($LASTEXITCODE){throw 'Offline container check failed.'}
+if($Start){& "$folder\Worker.ps1" Start}
+else{Write-Output 'Worker ready. Use .\Windows-Worker\Worker.ps1 Start to begin polling.'}

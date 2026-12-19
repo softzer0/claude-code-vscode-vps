@@ -1,0 +1,745 @@
+"""Offline worker and notification checks. No SSH, model call or container is used."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+here=Path(__file__).resolve().parent
+if not (here/'runner.py').is_file():
+    sys.path.insert(0,str(here.parent/'Windows-Worker'))
+import runner
+import failure_report as reports
+spec=importlib.util.spec_from_file_location('notices',here/'check-notices.py')
+notices=importlib.util.module_from_spec(spec)
+if sys.platform=='win32':
+    with patch.dict(sys.modules,fcntl=types.SimpleNamespace(LOCK_EX=2,LOCK_NB=4,flock=lambda *a:None)):
+        spec.loader.exec_module(notices)
+else:
+    spec.loader.exec_module(notices)
+
+
+class DockerTests(unittest.TestCase):
+    def setUp(self):
+        import docker_jobs as dj
+        self.dj=dj
+        self.img='node:test@sha256:'+'a'*64
+        self.cfg=dict(host='dev',argv=['pnpm','test'],enable='RUN_DOCKER_TESTS',
+                      images={self.img:{}},minPassed=2)
+        self.entry=dj.Fixtures('worker','label=x',self.cfg)
+
+    def test_scope(self):
+        projects={'demo':{'dockerTests':{'example':self.cfg}}}
+        job=dict(project='demo',suite='docker-example',host='dev')
+        self.assertEqual(self.dj.profile(job,projects),self.cfg)
+        for key,value in [('project','other'),('host','unregistered'),('suite','docker-unknown')]:
+            with self.assertRaises(ValueError):
+                self.dj.profile({**job,key:value},projects)
+        for change in [dict(argv=['pnpm','test;other']),dict(images={'node:latest':{}}),
+                       dict(images={self.img:{'privileged':True}}),dict(minPassed=0)]:
+            self.assertRaises(ValueError,self.dj.validate,{**self.cfg,**change})
+
+    def test_restricted_runtime(self):
+        cmd=self.entry.command(['run','-d','--name','demo','--memory','8g','--cpus','8',
+             '-v','/fixtures/tmp/sample.json:/app/data.json:ro',self.img,'tail','-f','/dev/null'])
+        self.assertIn('--memory=1g',cmd)
+        self.assertIn('--network=none',cmd)
+        self.assertIn('--security-opt=no-new-privileges',cmd)
+        self.assertIn('worker-fixture1',cmd)
+        self.assertIn('volume-subpath=tmp/sample.json',cmd[cmd.index('--mount')+1])
+        self.assertEqual(self.entry.command(['exec','-i','demo','node']),
+                         ['exec','-i','worker-fixture1','node'])
+        self.assertEqual(self.entry.command(['rm','-f','demo']),['rm','-f','-v','worker-fixture1'])
+        self.assertRaises(ValueError,self.entry.command,['exec','demo','id'])
+
+    def test_denials(self):
+        for opts in [['--privileged'],['--network','host'],['-p','8080:80'],
+                     ['-v','/var/run/docker.sock:/app/sock'],['-v','/fixtures/../host:/host'],
+                     ['-v','/fixtures/test:/proc'],['-e','HOST_SECRET'],['--pid','host']]:
+            self.assertRaises(ValueError,self.entry.command,['run','-d','--name','demo',*opts,self.img])
+        for req in [['exec','foreign','id'],['rm','-f','foreign'],['pull','evil'],
+                    ['image','rm',self.img],['run','-d','--name','demo','another']]:
+            self.assertRaises(ValueError,self.entry.command,req)
+
+    def test_complete_results_only(self):
+        self.assertTrue(self.dj.passed(' Tests  13 passed (13)\n',13))
+        self.assertTrue(self.dj.passed('# tests 2\n# pass 2\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0\n',2))
+        for text in ['Tests 2 skipped (2)','Tests 1 passed (1)','Tests 2 passed (3)',
+                     'Tests 2 passed | 1 skipped (3)','Tests 0 passed (0)','']:
+            self.assertFalse(self.dj.passed(text,2))
+
+    def test_exact_file_skips_inventory_and_records_path(self):
+        import docker_scan as ds
+        target='unit/sub/alpha.test.ts'
+        selected=[]
+        with patch.object(ds,'inventory',side_effect=AssertionError),patch.object(
+                ds,'git_bytes',return_value=['100644 blob def\t'+target]) as git:
+            key=ds.choose('.','e'*40,[],'./'+target,selected.append)
+            self.assertEqual(key,ds.key(target))
+            self.assertEqual(selected,[target])
+            git.assert_called_once_with('.','ls-tree','-z','e'*40,'--',target)
+            git.return_value=['120000 blob def\t'+target]
+            self.assertRaises(ValueError,ds.choose,'.','e'*40,[],target)
+        for bad in ['../foo.test.ts','/a.test.ts','--foo.test.ts','x/../y.test.ts',
+                    'x;touch.test.ts','fixtures/x.test.ts',r'a\b.test.ts','lib/build/x.spec.js']:
+            self.assertFalse(ds.candidate(bad))
+
+    def test_duplicate_aliases_and_auto(self):
+        import docker_scan as ds
+        a,b='packages/a/same.docker.test.ts','packages/b/same.docker.test.ts'
+        aliases=ds.names([a,b],['same'])
+        self.assertEqual(set(aliases.values()),{a,b})
+        self.assertEqual(aliases,ds.names([b,a],['same']))
+        self.assertNotIn('same',aliases)
+        self.assertFalse(ds.named('code/docker/utils.test.ts'))
+        self.assertTrue(ds.named('tests/docker/feature.spec.mts'))
+        with patch.object(ds,'inventory',return_value=aliases),patch.object(
+                ds,'git_bytes',return_value=[a,b]) as changes:
+            self.assertRaises(ValueError,ds.choose,'.','e'*40,[],'auto')
+            changes.return_value=[b]
+            capture=[]
+            self.assertEqual(ds.choose('.','e'*40,[],'auto',capture.append),ds.key(b))
+            self.assertEqual(capture,[b])
+
+    def test_git_inventory_filters_generated_data(self):
+        import docker_scan as ds
+        a,b,c,d='a.docker.test.ts','b.test.js','src/docker/c.test.ts','fixtures/test.docker.test.js'
+        sha='e'*40
+        rows=['100644 blob abc\t'+path for path in (a,b,c,d)]+['120000 blob abc\tlink.docker.test.ts']
+        with patch.object(ds,'git_bytes',side_effect=[rows,[sha+':'+b,sha+':'+d]]):
+            self.assertEqual(set(ds.inventory('.',sha).values()),{a,b})
+
+    def make_archive(self,items):
+        import tarfile
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        archive=Path(tmp.name)/'test.tar'
+        with tarfile.open(archive,'w') as tf:
+            for name,body in items.items():
+                info=tarfile.TarInfo(name)
+                if body is None:
+                    info.type=tarfile.SYMTYPE
+                    info.linkname='link'
+                    tf.addfile(info)
+                else:
+                    raw=body.encode()
+                    info.size=len(raw)
+                    tf.addfile(info,io.BytesIO(raw))
+        return archive
+
+    def test_bound_package_and_manual_policy(self):
+        import docker_scan as ds
+        target='lib/src/a.docker.test.ts'
+        archive=self.make_archive({'package.json':'{}','lib/package.json':'{"name":"@demo/lib"}',
+                  target:'import "vitest"; if (process.env.RUN_DOCKER_TESTS) {}'})
+        job=types.SimpleNamespace(j={'suite':'docker-'+ds.key(target),'host':'dev','project':'demo'})
+        projects={'demo':{'dockerDiscovery':{'dev':{self.img:{}}}}}
+        cfg=self.dj.discover(job,projects,archive)
+        self.assertEqual(job.docker_dir,'lib')
+        self.assertEqual(cfg['argv'],['vitest','run','./src/a.docker.test.ts','--maxWorkers=1','--no-file-parallelism'])
+        self.assertEqual(cfg['enable'],'RUN_DOCKER_TESTS')
+        self.assertIn(self.img,cfg['images'])
+        self.assertIn('alpine:3',[ref.split('@')[0] for ref in cfg['images']])
+        manual=dict(self.cfg,argv=['pnpm','--filter','@demo/lib','exec','vitest','run','src/a.docker.test.ts'])
+        projects['demo']['dockerTests']={'earlier':manual}
+        self.assertEqual(self.dj.discover(types.SimpleNamespace(j=job.j),projects,archive),manual)
+        job.j['host']='other'
+        self.assertRaises(ValueError,self.dj.discover,job,projects,archive)
+        self.assertRaises(ValueError,ds.inspect_archive,archive,ds.key('lib/src/missing.test.js'))
+
+    def test_archive_rejections(self):
+        import docker_scan as ds
+        p='spec.docker.test.cjs'
+        for source in [None,'unknown runner','require("node:test");process.env.DOCKER_TESTS;process.env.RUN_DOCKER_TESTS']:
+            archive=self.make_archive({'package.json':'{}',p:source})
+            self.assertRaises(ValueError,ds.inspect_archive,archive,ds.key(p))
+        archive=self.make_archive({'package.json':'{}',p:'require("node:test")'})
+        self.assertEqual(ds.inspect_archive(archive,ds.key(p))[1:4],
+                         ('.',['node','--test','--test-concurrency=1','./'+p],None))
+
+    def test_new_image_and_permissions(self):
+        denied=self.dj.CapabilityDenied
+        self.assertRaises(denied,self.entry.command,['run','--rm','unknown:latest'])
+        self.assertRaises(denied,self.entry.command,['run','--privileged',self.img])
+        self.assertRaises(denied,self.entry.command,['compose','up'])
+        for code in [1,0,0]:
+            args=self.entry.command(['run','--rm','node:test','echo','ok'])
+            self.assertIn(self.img,args)
+            self.assertIn('--network=none',args)
+            self.entry.finished(args,code)
+            self.assertFalse(self.entry.aliases)
+            self.assertEqual(self.entry.used,{self.img} if code==0 else set())
+        self.assertRaises(denied,self.dj.image_ref,{self.img:{},'node:test@sha256:'+'e'*64:{}},'node:test')
+
+    def test_image_denial_survives_test_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            job=types.SimpleNamespace(name='worker',label='label=x',out=Path(d)/'checks.log',stage='docker-test')
+            bridge=self.dj.Bridge(job,'container',[],self.cfg)
+            ref='unapproved:1@sha256:'+'f'*64
+            msg=json.dumps([1,'open',['run','--rm',ref]]).encode()+b'\n'
+            bridge.link=types.SimpleNamespace(stdout=io.BytesIO(msg),kill=lambda:None)
+            bridge.listen()
+            job.out.write_bytes(b'--- docker-test ---\nError: test runner output\n'*30)
+            with patch.object(bridge,'close'):
+                self.assertRaises(self.dj.CapabilityDenied,bridge.__exit__)
+            self.assertEqual(job.stage,'docker-policy')
+            rows=reports.extract(job.out,job.stage)
+            self.assertEqual(len(rows),1)
+            self.assertIn('Image needs Windows approval',rows[0])
+            self.assertIn('unapproved:1',rows[0])
+
+    def test_worker_accounts_for_all_containers(self):
+        key='opscheck-'+'a'*14
+        self.assertEqual(runner.memory_samples(key+'-js 50MiB / 2GiB\n'+key+'-fixture1 100MiB / 1GiB'),{key:150})
+        self.assertEqual(runner.estimate({},'docker-smoke',[(8,True)]*4),4096)
+        self.assertEqual(runner.estimate({},'docker-smoke'),4096)
+
+class Worker(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.job=dict(id='f'*16,commit='c'*40,status='running',host='vps',suite='check',project='demo')
+        for change in [patch.object(runner,'state',self.root),patch.object(notices,'BASE',self.root)]:
+            change.start()
+            self.addCleanup(change.stop)
+
+    def test_layout_opt_in(self):
+        job=dict(self.job,suite='layout',lease='e'*32)
+        project={'profile':'npm'}
+        with patch.dict(runner.projects,demo=project):
+            self.assertFalse(runner.valid(job))
+            project['layout']={}
+            self.assertTrue(runner.valid(job))
+            self.assertEqual(runner.layout_command(project,False),'npm run layout')
+            for bad in [{'script':'build;id'},{'package':'-r'},{'browserEnv':'PATH'},{'command':'ignored'}]:
+                project['layout']=bad
+                self.assertFalse(runner.valid(job))
+
+    def test_layout_separate_offline_suite(self):
+        job=runner.Job(dict(self.job,suite='layout',lease='e'*32))
+        config={'profile':'modular','layout':{'package':'@team/site','browserEnv':'SITE_BROWSER'}}
+        calls=[]
+        with patch.dict(runner.projects,demo=config),patch.object(job,'container',return_value='web'), \
+             patch.object(job,'offline',side_effect=lambda n:calls.append('offline')), \
+             patch.object(job,'cmd',side_effect=lambda n,k,cmd:calls.append((k,cmd))):
+            job.node('archive')
+            self.assertEqual(calls[1:],[ 'offline',('generate','node scripts/modules.mjs generate'),
+                                    ('layout','pnpm --filter @team/site run layout')])
+            calls.clear()
+            job.j['suite']='check'
+            job.node('archive')
+            self.assertFalse(any(i[0]=='layout' for i in calls))
+
+    def test_layout_image(self):
+        job=runner.Job(dict(self.job,suite='layout',lease='e'*32))
+        config={'profile':'pnpm','layout':{'browserEnv':'SITE_BROWSER','tmpEnv':'SITE_TEMP'}}
+        with patch.dict(runner.projects,demo=config),patch.object(job,'cmd'),patch.object(runner,'dc') as dc:
+            job.container('source',False)
+            args=dc.call_args_list[0].args
+            for marker in ['claude-dev-layout:node24','--pull=never','SITE_BROWSER=/usr/bin/chromium',
+                           'SITE_TEMP=/tmp/layout-output','--cap-drop=ALL','--user','1000:1000']:
+                self.assertIn(marker,args)
+
+    def test_layout_summary(self):
+        out=runner.diagnostics('FAIL apps at 360px: clipped: private value\n2 layout problems in 232 screenshots',True)
+        self.assertIn('apps at 360px',out)
+        self.assertIn('layout-issues=2, screenshots=232',out)
+        self.assertNotIn('private',out)
+        self.assertIn('layout-issues=0',runner.diagnostics('No layout problems in 120 screenshots'))
+
+    def test_lint_only_after_disconnect(self):
+        for profile in ['pnpm','npm','monorepo','modular']:
+            job=runner.Job(dict(self.job,suite='lint',lease='a'*32))
+            calls=[]
+            with patch.dict(runner.projects,demo={'profile':profile}),patch.object(job,'container',return_value='web'), \
+                 patch.object(job,'offline',side_effect=lambda n:calls.append('offline')), \
+                 patch.object(job,'cmd',side_effect=lambda n,k,cmd:calls.append(k)) as run:
+                self.assertTrue(runner.valid(job.j))
+                job.node('archive')
+                self.assertEqual(calls,['dependencies','offline']+(['generate'] if profile=='modular' else [])+['lint'])
+                cmd=run.call_args.args[-1]
+                pm='npm' if profile=='npm' else 'pnpm'
+                self.assertIn(pm+' run lint '+('-- ' if pm=='npm' else '')+'--diagnostic-level=error',cmd)
+                self.assertIn('else '+pm+' run lint; fi',cmd)
+                self.assertNotIn('--write',cmd)
+                if profile=='monorepo':
+                    job.j['suite']='check'
+                    job.node('archive')
+                    self.assertIn(('web','lint',cmd),[c.args for c in run.call_args_list[2:]])
+
+    def test_biome_locationless_errors_and_imports(self):
+        log=self.root/'checks.log'
+        log.write_text('--- lint ---\n> @team/web lint /tmp/project/packages/web\n'
+            'src/old.ts:37:1 lint/style/noVar ━━━━━━━\n\n  ! irrelevant warning\n'
+            'src/page.ts format ━━━━━━━\n\n  × Formatter would have printed the following content:\n'
+            '   23 │ - untrusted diff body\n'
+            'src\\new.ts:14:1 assist/source/organizeImports  FIXABLE  ━━━━━━━\n\n'
+            '  \x1b[31m× Sort the imported names.\x1b[0m\n'
+            'src/hidden.ts:2:4 lint/foo/bar ━━\n × API_TOKEN=hidden-value\n'
+            '× Some errors were emitted while running checks.\n',encoding='utf8')
+        rows=reports.extract(log,'lint')
+        self.assertEqual(rows,[
+            'Biome format packages/web/src/page.ts - Formatter would have printed the following content:',
+            'Biome assist/source/organizeImports packages/web/src/new.ts:14:1 - Sort the imported names.',
+            'Biome lint/foo/bar packages/web/src/hidden.ts:2:4 - [sensitive diagnostic omitted]'])
+        hint=reports.summary_hint(rows)
+        self.assertIn('format packages/web/src/page.ts',hint)
+        self.assertIn('organizeImports packages/web/src/new.ts:14:1',hint)
+        self.assertNotIn('Sort',hint)
+
+    def test_omitted_diagnostics_are_not_warning_locations(self):
+        log=self.root/'checks.log'
+        log.write_text('--- lint ---\nsrc/old.ts:37:1 lint/style/noVar ━━━━━━━\n  i unrelated\n'
+                       'Diagnostics not shown: 138.\nFound 2 errors.\n',encoding='utf8')
+        rows=reports.extract(log,'lint')
+        self.assertEqual(reports.summary_hint(rows),'Diagnostics omitted by tool=138')
+        self.assertNotIn('old.ts',str(rows))
+
+    def test_priority_over_lint_and_noisy_tail(self):
+        job=runner.Job(dict(self.job,suite='check'))
+        def fail(_):
+            job.stage='typecheck'
+            job.out.write_text('--- lint ---\n'+'src/noise.ts(1,4): error TS1000: earlier\n'*12+
+                '--- typecheck ---\n> @team/module typecheck /tmp/project/packages/site\n'
+                '\x1b[31msrc/sample.test.ts(33,5): error TS2741: Property \'edge\' is missing in type.\x1b[0m\n'+
+                ('filler\n'*12000))
+            raise subprocess.CalledProcessError(1,'typecheck')
+        with patch.object(runner,'grab'),patch.object(job,'node',side_effect=fail), \
+             patch.object(job,'clean'),patch.object(runner,'rpc') as send,patch.object(runner,'log'):
+            result=job.execute()
+            self.assertEqual(result['status'],'failed')
+            self.assertIn('TS2741 packages/site/src/sample.test.ts:33:5',result['summary'])
+            self.assertNotIn('noise',str(result))
+            self.assertEqual(len(result['diagnostics']),1)
+            self.assertIn("Property 'edge'",result['diagnostics'][0])
+            self.assertNotIn('Property',result['summary'])
+            wire=send.call_args.kwargs['input']
+            self.assertEqual(result,json.loads(wire))
+            runner.replay_result(job.j,job.folder)
+            self.assertEqual(json.loads(send.call_args.kwargs['input']),result)
+
+    def test_redacted_and_bounded(self):
+        path=self.root/'checks.log'
+        path.write_text('--- typecheck ---\nerror TS5000: API_TOKEN=hidden-value\n'
+                        'src/code.ts:1:2 - error TS3000: https://secret.invalid/?param=private\n'
+                        'Authorization: Bearer secret\n'+''.join('src/a.ts(%s,4): error TS2345: wrong type\n'%i for i in range(50)))
+        rows=reports.extract(path,'typecheck')
+        self.assertEqual(len(rows),reports.MAX_ROWS)
+        self.assertTrue(reports.valid(rows))
+        self.assertNotIn('hidden-value',str(rows))
+        self.assertNotIn('private',str(rows))
+        self.assertNotIn('Bearer',str(rows))
+        self.assertFalse(reports.valid(['bad\nline']))
+        self.assertFalse(reports.valid(['x'*1001]))
+        self.assertFalse(reports.valid(['\x1b[31mFAIL']))
+
+    def test_report_lookup_retention_and_paging(self):
+        j=dict(self.job,status='failed',finished=int(runner.time.time()))
+        rows=['error TS1000: failure '+str(i) for i in range(7)]+['FAIL unrelated']
+        reports.store(self.root,j,rows)
+        self.assertEqual(reports.fetch(self.root,j),rows)
+        for field in ['commit','suite','project','finished','status']:
+            self.assertEqual(reports.fetch(self.root,{**j,field:'changed'}),[])
+        with self.assertRaises(ValueError):
+            reports.fetch(self.root,dict(j,id='../other'))
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            reports.display(self.root,j,['--ts','2'])
+        self.assertIn('failure 6',out.getvalue())
+        self.assertNotIn('unrelated',out.getvalue())
+        self.assertNotIn('failure 0',out.getvalue())
+        with patch.object(reports.time,'time',return_value=j['finished']+reports.RETAIN+10):
+            self.assertEqual(reports.fetch(self.root,j),[])
+            reports.prune(self.root)
+            self.assertFalse(reports.path_for(self.root,j).exists())
+
+    def test_layout_failure_details(self):
+        path=self.root/'checks.log'
+        path.write_text('--- layout ---\nFAIL submit at 390px: clipped button\n')
+        self.assertEqual(reports.extract(path,'layout'),['FAIL submit at 390px: clipped button'])
+        self.assertEqual(reports.extract(path,'build'),[])
+
+    def test_estimates(self):
+        profile=dict(profile='monorepo')
+        self.assertEqual(runner.estimate(profile,'check'),4096)
+        self.assertGreaterEqual(runner.estimate(profile,'check',[(3600,True)]),4320)
+        self.assertEqual(runner.estimate(profile,'check',[(300,False)]*4),4096)
+        self.assertLess(runner.estimate(profile,'check',[(1400,True)]*2),4096)
+        self.assertEqual(runner.estimate(dict(profile='npm',jobMiB=2048),'test'),2048)
+
+    def test_staging_admission(self):
+        self.assertFalse(runner.stage_busy())
+        path=self.root/'project-previews'/'status.json'
+        path.parent.mkdir()
+        for state,age,expected in [('building',2,True),('checking',1,True),('ready-preview',2,False),
+                                    ('waiting-memory',2,False),('building',140,False)]:
+            path.write_text(json.dumps(dict(status=state,at=runner.time.time()-age)))
+            self.assertEqual(runner.stage_busy(),expected)
+
+    def test_memory_budget_and_headroom(self):
+        # 3000 padded means 2500 expected. Exactly 1024 expected, 524 worst case.
+        self.assertTrue(runner.fit(3524,8000,3000,[])[0])
+        self.assertFalse(runner.fit(3523,8000,3000,[])[0])
+        self.assertFalse(runner.fit(8000,3523,3000,[])[0])
+        self.assertFalse(runner.fit(4523,9000,4000,[])[0])
+        self.assertFalse(runner.fit(5000,9000,3000,[(3000,200)])[0])
+        self.assertTrue(runner.fit(5000,9000,3000,[(3000,2800)])[0])
+        self.assertEqual(runner.fit(5000,9000,3000,[(3000,3200)])[2],0)
+
+    def test_combined_usage(self):
+        rows='opscheck-aaaaaaaabbbbbb-js 2.5GiB / 5GiB\nopscheck-aaaaaaaabbbbbb-pg 120MiB / 768MiB\nother 200MiB / 1GiB'
+        self.assertEqual(runner.memory_samples(rows),{'opscheck-aaaaaaaabbbbbb':2680})
+
+    def test_cleanup_matches_only_own_job_and_rechecks(self):
+        j=runner.Job(self.job)
+        flag=j.folder/'cleanup.json'
+        flag.write_text(json.dumps(dict(name=j.name)))
+        (j.folder/'input.tar').touch()
+        with patch.object(runner,'dc',side_effect=['other-js','','','','']) as dc:
+            self.assertFalse(runner.release_owned(j.folder))
+            self.assertTrue(flag.exists())
+            self.assertFalse(any('rm' in call.args for call in dc.call_args_list))
+        with patch.object(runner.time,'sleep'),patch.object(runner,'dc',side_effect=[j.name+'-js',j.net,'','','','']) as dc:
+            self.assertTrue(runner.release_owned(j.folder))
+            self.assertFalse(flag.exists())
+            self.assertFalse((j.folder/'input.tar').exists())
+            self.assertIn('label='+j.label,dc.call_args_list[0].args)
+            self.assertEqual(dc.call_args_list[2].args,('rm','-f','-v',j.name+'-js'))
+            self.assertEqual(dc.call_args_list[3].args,('network','rm',j.net))
+
+    def test_retry_retains_ownership_until_cleanup_succeeds(self):
+        job=runner.Job(self.job)
+        flag=job.folder/'cleanup.json'
+        flag.write_text(json.dumps(dict(name=job.name)))
+        job.out.touch()
+        os.utime(job.out,(0,0))
+        with patch.object(runner,'release_owned',return_value=False),patch.object(runner,'rpc') as rpc:
+            self.assertFalse(runner.prepare_retry(self.job,job.folder))
+            rpc.assert_called_once_with(self.job,'_release')
+            self.assertTrue(flag.is_file())
+        with patch.object(runner,'dc',return_value=''):
+            self.assertTrue(runner.prepare_retry(self.job,job.folder))
+        archive=next(self.root.glob(self.job['id']+'.partial-*'))
+        self.assertFalse((archive/'cleanup.json').exists())
+        self.assertTrue((archive/'checks.log').exists())
+        runner.housekeeping([])
+        self.assertFalse((archive/'checks.log').exists())
+
+    def test_replay_requires_match_and_no_docker(self):
+        job=runner.Job(self.job)
+        prior=dict(self.job,status='error',summary='stage=unit, reason=time_limit')
+        (job.folder/'result.json').write_text(json.dumps(prior))
+        with patch.object(runner,'rpc') as rpc,patch.object(runner,'dc') as dc:
+            with self.assertRaises(ValueError):
+                runner.replay_result(dict(self.job,host='another'),job.folder)
+            rpc.assert_not_called()
+            self.assertTrue(runner.replay_result(self.job,job.folder))
+            dc.assert_not_called()
+            self.assertEqual(rpc.call_args.args,(self.job,'_result'))
+            self.assertEqual(json.loads(rpc.call_args.kwargs['input']),
+                             {k:prior[k] for k in ['commit','status','summary']})
+
+    def test_log_retention(self):
+        job=runner.Job(self.job)
+        job.out.touch()
+        result=job.folder/'result.json'
+        result.write_text('{"status":"passed"}')
+        os.utime(result,(0,0))
+        runner.housekeeping([self.job['id']])
+        self.assertTrue(job.out.exists())
+        runner.housekeeping([])
+        self.assertFalse(job.out.exists())
+        self.assertTrue(result.exists())
+
+    def test_long_productive_job(self):
+        w=runner.Watch(0,20,10800)
+        for n in range(1,300):
+            self.assertEqual(w.tick(n*30,n,lambda:self.fail('Unnecessary probe')),(n*30,0))
+        with self.assertRaises(runner.CheckLimit) as raised:
+            w.tick(10800,500,lambda:50)
+        self.assertIn('reason=time_limit, limit_s=10800',runner.describe_error(raised.exception))
+
+    def test_requires_sustained_idle_and_silence(self):
+        w=runner.Watch(0,0,10800)
+        for n in (900,930): w.tick(n,0,lambda:0)
+        w.tick(960,0,lambda:None)
+        w.tick(990,0,lambda:0)
+        w.tick(1020,0,lambda:30)
+        w.tick(1050,0,lambda:0)
+        w.tick(1080,1,lambda:0)
+        for n in (1980,1990,2000,2010):w.tick(n,1,lambda:0)
+        with self.assertRaises(runner.CheckLimit) as raised:
+            w.tick(2040,1,lambda:0)
+        self.assertIn('reason=idle_timeout',runner.describe_error(raised.exception))
+
+    def test_short_errors(self):
+        self.assertEqual(runner.describe_error(subprocess.TimeoutExpired('PRIVATE',1800)),
+                         'reason=tool_timeout, limit_s=1800')
+        self.assertEqual(runner.describe_error(subprocess.CalledProcessError(137,'PRIVATE')),'reason=killed_137')
+
+    def test_timeout_cleans_up_and_reports(self):
+        x=runner.Job(self.job)
+        def timeout(_):
+            x.stage='unit'
+            raise runner.CheckLimit('idle_timeout',900,960)
+        with patch.object(runner,'grab'),patch.object(x,'node',side_effect=timeout), \
+             patch.object(x,'clean') as clean,patch.object(runner,'rpc') as report:
+            result=x.execute()
+            clean.assert_called_once()
+            self.assertEqual(result['status'],'error')
+            self.assertIn('reason=idle_timeout',result['summary'])
+            self.assertEqual(json.loads(report.call_args.kwargs['input']),result)
+
+    def test_progress_is_rate_limited_and_small(self):
+        x=runner.Job(self.job)
+        x.stage='unit'
+        with patch.object(runner,'rpc') as rpc,patch.object(runner.time,'monotonic',side_effect=[2,32,93]):
+            for n in (10,40,100):x.progress(n,0)
+            self.assertEqual(rpc.call_count,2)
+            self.assertEqual(rpc.call_args.args[1],'_heartbeat')
+            self.assertEqual(json.loads(rpc.call_args.kwargs['input']),dict(stage='unit',elapsed=100,quiet=0))
+
+    def report(self,status):
+        (self.root/(self.job['id']+'.json')).write_text(json.dumps(dict(self.job,status=status,
+            summary='stage=unit, seconds=2103, reason=time_limit, passed=85, PRIVATE')),
+            encoding='utf8')
+
+    def watch(self,session='one'):
+        out,err=io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            code=notices.watch(session,'PostToolUse',wait=0)
+        return code,out.getvalue(),err.getvalue()
+
+    def test_failure_once_only_to_submitter(self):
+        notices.track(self.job,'one')
+        notices.track(self.job,'one')
+        self.report('running')
+        self.assertEqual(self.watch(),(0,'',''))
+        self.report('error')
+        self.assertEqual(self.watch('two'),(0,'',''))
+        code,out,note=self.watch()
+        self.assertEqual((code,out),(2,''))
+        self.assertIn('reason=time_limit',note)
+        self.assertIn('local-check logs '+self.job['id'],note)
+        self.assertNotIn('PRIVATE',note)
+        self.assertLess(len(note),180)
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def test_last_success_wakes_once(self):
+        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='one'):
+            notices.track(self.job)
+        self.report('passed')
+        code,out,note=self.watch()
+        self.assertEqual((code,out),(2,''))
+        self.assertIn('passed',note)
+        self.assertNotIn('PRIVATE',note)
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def another(self,early=False):
+        self.job=dict(self.job,id='a'*16,commit='d'*40)
+        notices.track(self.job,'one',early=early)
+        self.report('running')
+
+    def test_group_success_until_all_done(self):
+        notices.track(self.job,'one')
+        self.report('passed')
+        self.another()
+        self.assertEqual(self.watch(),(0,'',''))
+        self.report('passed')
+        code,out,note=self.watch()
+        self.assertEqual((code,out),(2,''))
+        self.assertEqual(note.count('passed'),2)
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def test_early_success_per_job_and_session(self):
+        notices.track(self.job,'one',early=True)
+        notices.track(self.job,'one')
+        notices.track(self.job,'two')
+        self.report('passed')
+        self.another()
+        notices.track(self.job,'two')
+        self.assertIn('cccccccc passed',self.watch()[2])
+        self.assertEqual(self.watch('two'),(0,'',''))
+        self.report('passed')
+        self.assertEqual(self.watch()[2].count('passed'),1)
+        self.assertEqual(self.watch('two')[2].count('passed'),2)
+
+    def test_change_pending_without_resubmit(self):
+        notices.track(self.job,'one')
+        self.report('passed')
+        key=self.job['id']
+        self.another()
+        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='two'):
+            with self.assertRaises(SystemExit):
+                notices.configure([key,'wake'])
+        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='one'),contextlib.redirect_stdout(io.StringIO()):
+            notices.configure([key,'wake'])
+            notices.configure([key,'batch'])
+            self.assertEqual(self.watch(),(0,'',''))
+            notices.configure([key,'wake'])
+            self.assertIn(key,self.watch()[2])
+            self.assertEqual(self.watch(),(0,'',''))
+
+    def test_failure_immediate_followed_by_pass(self):
+        notices.track(self.job,'one')
+        self.report('failed')
+        self.another()
+        self.assertIn('failed',self.watch()[2])
+        self.report('passed')
+        self.assertIn('passed',self.watch()[2])
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def test_legacy_subscription_and_passive_cancel(self):
+        root=notices.session_dir('one')
+        root.mkdir(parents=True)
+        legacy=root/self.job['id']
+        legacy.write_text(self.job['commit'])
+        self.report('running')
+        self.assertEqual(self.watch(),(0,'',''))
+        self.assertFalse(legacy.exists())
+        self.report('cancelled')
+        code,out,note=self.watch()
+        self.assertEqual((code,note),(0,''))
+        self.assertIn('cancelled',json.loads(out)['hookSpecificOutput']['additionalContext'])
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def test_reject_different_commit(self):
+        notices.track(self.job,'one')
+        self.job['commit']='d'*40
+        self.report('failed')
+        self.assertEqual(self.watch(),(0,'',''))
+
+class PoolTests(unittest.TestCase):
+    def setUp(self):
+        import worker_pool
+        self.w=worker_pool
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base=Path(temp.name)
+        self.projects={'demo':{'slug':'examples/project','profile':'npm'}}
+        self.job=dict(id='a'*16,project='demo',suite='test',commit='d'*40,status='queued',folder='never-shared')
+        self.data=dict(worker='windows-'+'a'*16,slots=2,busy=0,free=4096,state='ready',
+                       projects={'demo':dict(slug='examples/project',profile='npm',suites={'test':1024})})
+
+    def poll(self,now=100,**kwargs):
+        return self.w.poll(self.base,dict(self.data,**kwargs),self.projects,lambda:[self.job],lambda j:None,now)
+
+    def test_takeover_only_after_lost_lease(self):
+        a=self.poll()
+        self.assertNotIn('folder',a)
+        b='linux-'+'b'*16
+        self.assertIsNone(self.poll(200,worker=b))
+        self.assertIsNone(self.poll(290,state='busy',renew={a['id']:a['lease']}))
+        self.assertIsNone(self.poll(401,worker=b))
+        new=self.poll(591,worker=b)
+        self.assertEqual(new['worker'],b)
+        self.assertNotEqual(a['lease'],new['lease'])
+        self.assertIsNone(self.poll(600,renew={a['id']:a['lease']}))
+        self.assertEqual(self.job['expires'],891)
+
+    def test_capacity_and_routes(self):
+        for limits in [{'state':'engine'},{'free':500},{'busy':2},{'projects':{}},
+                       {'projects':{'demo':dict(slug='other/source',suites={'test':1024})}}]:
+            self.assertIsNone(self.poll(**limits))
+        self.assertIn('offline',self.w.describe(self.base))
+        self.assertRaises(ValueError,self.poll,worker='../file')
+        self.job['suite']='docker-auto-'+'f'*24
+        self.assertIsNone(self.poll())
+        self.data['projects']['demo']['suites']['docker-auto']=4096
+        self.assertEqual(self.poll()['suite'],self.job['suite'])
+
+    def test_runtime_exact_file(self):
+        self.job['suite']='run-rust_'+'f'*24
+        self.data['projects']['demo']['suites']['run-rust']=2048
+        self.assertIsNone(self.poll())
+        self.data['projects']['demo']['suites']['run-rust_file']=2048
+        self.assertEqual(self.poll()['suite'],self.job['suite'])
+        self.assertIn('run-rust_file',self.w.runtimes(self.base,'demo'))
+        self.assertEqual(self.w.runtimes(self.base,'other'),[])
+
+    def test_spooled_result_recovers_without_execution(self):
+        import peer
+        folder=self.base/self.job['id']
+        folder.mkdir()
+        request=dict(self.job,host='machine',lease='c'*32)
+        result=dict(status='passed',commit=request['commit'],summary='stage=test')
+        peer.persist(folder,request,result)
+        with patch.object(runner,'state',self.base),patch.dict(runner.projects,self.projects),patch.object(
+                runner,'rpc',side_effect=[OSError(),'saved']) as rpc,patch.object(runner,'dc') as dc:
+            peer.flush(runner,['other'],[])
+            peer.flush(runner,['machine'],[request['id']])
+            rpc.assert_not_called()
+            peer.flush(runner,['machine'],[])
+            self.assertTrue((folder/'report.pending').exists())
+            peer.flush(runner,['machine'],[])
+            self.assertFalse((folder/'report.pending').exists())
+            self.assertEqual(json.loads(rpc.call_args.kwargs['input']),result)
+            dc.assert_not_called()
+
+    def test_additional_counts(self):
+        import docker_jobs as dj
+        for tool,good,bad in [
+            ('mocha','  3 passing (50ms)','  3 passing (50ms)\n  2 pending'),
+            ('jest','Tests: 3 passed, 3 total','Tests: 1 skipped, 3 passed, 4 total'),
+            ('python3','Ran 3 tests in 0.01s\n\nOK\n','Ran 3 tests in 0.1s\nOK (skipped=2)')]:
+            self.assertEqual(dj.extra_count(good,tool),3)
+            self.assertFalse(dj.extra_count(bad,tool))
+
+    def test_runtime_matching(self):
+        import runtime_jobs as rt
+        import hashlib,tarfile,shlex
+        target='checks/one file.rs'
+        key=hashlib.sha256(target.encode()).hexdigest()[:24]
+        cfg={'runtimes':{'rust':{'image':'sha256:'+'a'*64,'argv':['driver','{file}']}}}
+        archive=self.base/'probe.tar'
+        with tarfile.open(archive,'w') as tf:tf.addfile(tarfile.TarInfo(target))
+        self.assertEqual(shlex.split(rt.resolve(archive,'run-rust_'+key,cfg)[1]),['driver','./'+target])
+        for invalid in ['run-rust','run-rust_'+'c'*24,'run-rust;bad']:
+            self.assertRaises(ValueError,rt.resolve,archive,invalid,cfg)
+        self.assertRaises(ValueError,rt.check,dict(image='floating:latest',argv=['driver']))
+
+    def test_inbox_replay_ack_and_handover(self):
+        checkout=self.base/'project'
+        (checkout/'.git').mkdir(parents=True)
+        other=self.base/'unrelated'
+        (other/'.git').mkdir(parents=True)
+        job=dict(self.job,folder=str(checkout),status='running')
+        path=self.base/(job['id']+'.json')
+        path.write_text(json.dumps(job))
+        with patch.object(notices,'BASE',self.base):
+            notices.track(job,'original',early=True)
+            self.assertRaises(SystemExit,notices.inbox,'original',[job['id']],True)
+            job.update(status='passed')
+            path.write_text(json.dumps(job))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(notices.watch('original','Stop',wait=0),2)
+                self.assertEqual(notices.watch('original','Stop',wait=0),0)
+            self.assertTrue(notices.inbox('original'))
+            new=notices.session_dir('next').name
+            with patch.object(notices,'live_sessions',return_value={new,notices.session_dir('original').name}):
+                notices.handover('next',checkout)
+                self.assertFalse(notices.inbox('next'))
+            with patch.object(notices,'live_sessions',return_value={new}):
+                notices.handover('next',other)
+                self.assertFalse(notices.inbox('next'))
+                notices.handover('next',checkout)
+                self.assertFalse(notices.inbox('original'))
+                self.assertIn('wake',notices.inbox('next')[0])
+                output=io.StringIO()
+                with contextlib.redirect_stdout(output):notices.review('next','SessionStart',checkout)
+                self.assertIn(job['id'],output.getvalue())
+                notices.inbox('next',[job['id']],True)
+                self.assertFalse(notices.inbox('next'))
+                self.assertTrue(path.is_file())
+
+
+if __name__=='__main__':
+    unittest.main()

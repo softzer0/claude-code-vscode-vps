@@ -1,0 +1,53 @@
+{
+  "prettier": {
+    "3.4.2": "e9MewbtFo+Fevyuxn/4rrcDAaq0IYxPGLvObpQjiZBMAzB9IGmzlnG9RZy3FFas+eBMu2vA0CszMeduow5dIuQ==",
+    "3.10.2": "VQGIFOC0JNYLvfT57+Tre9wvgpc1Njx0JcnTDwRD6IFQGPTfPMghvi2A7gSwa/I0emKTK4KpBIN4mWYHyCDNDQ=="
+  },
+  "common": {
+    "yaml": {
+      "version": "2.9.1",
+      "sha512": "3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="
+    }
+  },
+  "astro": {
+    "prettier": "3.10.2",
+    "packages": {
+      "prettier-plugin-astro": {
+        "version": "1.1.2",
+        "sha512": "vKyJW7Bb/QcIPUebEehbG+Tn+3yTIhoJ8ecm6NyJgcOj5T2xP+eF1IxY4zv809YyA69nV4ZFj+H9mdpC5cTaQA=="
+      },
+      "@astrojs/compiler-rs": {
+        "version": "0.5.3",
+        "sha512": "rNSAYm5IcRJMpNm+cSMaaPNCmzCXIdiz67kcBwC1qN8eTmO48wEJ6hZdlGq60+0HIHwUlncfaMxti1Fk2uJu7w=="
+      },
+      "@astrojs/compiler-binding": {
+        "version": "0.5.3",
+        "sha512": "fHG6eWKvnSlV11dUMZSi4AynOGjVbNBgZZc704Hi9DW8WeKtbsS7fJQT3omz1Nba+5mccLQQGAWOQ65cnuNLtg=="
+      },
+      "@astrojs/compiler-binding-linux-x64-gnu": {
+        "version": "0.5.3",
+        "sha512": "8rIMmEFtuVe5mMvwBR59uSHZL7CaJ/CPm5Hh3r3Bd5JLoSPkBbl1xk8kwUkNKJ0QSbGEFdWkUnx73JRZq46i2A=="
+      },
+      "@astrojs/compiler-binding-linux-arm64-gnu": {
+        "version": "0.5.3",
+        "sha512": "WCBGgpmUqbuWW3KAsNOKRXDeQIAeQLftZhZ+CNyl3eg4JtkfZRXHav2qItzVg6ODyzmS2e+QkpgsQuwMSInGgA=="
+      },
+      "@prettier/parse-srcset": {
+        "version": "3.1.0",
+        "sha512": "FIRv2rZotO9NP/r66taYqD1zICpPiBbrECqjKV/xqNotqDxF7fLzzUeK+1RSRx9Tenk0DajR/GcRmTJ2qtHaKQ=="
+      },
+      "sass-formatter": {
+        "version": "0.8.0",
+        "sha512": "Nf4eMGE2O5vnJG7KPCRyksWS9gVKSYoUWtPeMXRRxwZSPVQhSGtL602xVYS65LvMkHmkvKa7xpauF0+/5pPwrg=="
+      },
+      "suf-log": {
+        "version": "2.5.3",
+        "sha512": "KvC8OPjzdNOe+xQ4XWJV2whQA0aM1kGVczMQ8+dStAO6KfEB140JEVQ9dE76ONZ0/Ylf67ni4tILPJB41U0eow=="
+      },
+      "s.color": {
+        "version": "0.0.15",
+        "sha512": "AUNrbEUHeKY8XsYr/DYpl+qk5+aM+DChopnWOPEzn8YKzOhv4l2zH6LzZms3tOZP3wwdOyc0RmTciyi46HLIuA=="
+      }
+    }
+  }
+}

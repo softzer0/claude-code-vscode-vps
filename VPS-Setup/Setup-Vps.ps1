@@ -1,0 +1,71 @@
+# Run from PowerShell 7 after setting up and verifying your SSH alias.
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)]
+  [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
+  [string]$SshAlias,
+  [Parameter(Mandatory)]
+  [ValidateSet('Guard','Formatter','Tools','GitHub','GitHubLogin','Relay','Plugins','Verify','Base','All')]
+  [string]$Step
+)
+$ErrorActionPreference = 'Stop'
+$steps = [ordered]@{ Guard='protect-vps.sh'; Tools='toolchain.sh'; Formatter='install-formatter.sh'; GitHub='github.sh'; Relay='install-relay.sh'; Plugins='install-plugins.sh'; Verify='verify.sh' }
+$selected = switch ($Step) {
+  'All' { $steps.Keys }
+  'Base' { 'Guard','Tools','Formatter','GitHub','Relay' }
+  default { $Step }
+}
+$options=@('-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','BatchMode=yes','-o','ConnectTimeout=12',$SshAlias)
+$check='test "$(id -un)" = claudedev && test "$(id -Gn)" = claudedev && ! test -w /var/run/docker.sock && ! sudo -n true >/dev/null 2>&1'
+& ssh.exe -T @options $check
+if($LASTEXITCODE){throw 'Use the dedicated claudedev login created by New-DevVps.ps1. Check SSH access, account groups, sudo and Docker permissions.'}
+if($Step -eq 'GitHubLogin'){
+  $login='set -e; umask 077; export PATH="$HOME/.local/bin:$PATH"; if ! gh auth status --hostname github.com >/dev/null 2>&1; then gh auth login --hostname github.com --git-protocol https --web; fi; conf="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"; if test -f "$conf"; then chmod 600 "$conf"; fi; gh auth setup-git --hostname github.com; gh api user --jq .login'
+  & ssh.exe -tt @options $login
+  if($LASTEXITCODE){throw 'GitHub sign-in failed.'}
+  return
+}
+foreach ($name in $selected) {
+  $path = Join-Path $PSScriptRoot $steps[$name]
+  $scriptText = [System.IO.File]::ReadAllText($path).Replace("`r","")
+  if ($name -in 'Guard','Formatter','Relay') {
+    $policy=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'templates\CLAUDE.md')).Replace([string][char]13,'')
+    $scriptText=$scriptText.Replace('INSERT_POLICY_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($policy)))
+  }
+  if ($name -eq 'Guard') {
+    $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
+    $scriptText=$scriptText.Replace('INSERT_GUARD_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook)))
+  }
+  if ($name -eq 'Formatter') {
+    $source=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'local-format.py')).Replace("`r","")
+    $pins=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'biome-pins.json') -Raw | ConvertFrom-Json -AsHashtable
+    $prettier=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'prettier-pins.json') -Raw | ConvertFrom-Json -AsHashtable
+    $bridge=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'prettier-run.cjs')).Replace("`r","")
+    $bundle=@{source=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($source)); pins=$pins; prettier=$prettier; bridge=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($bridge))}
+    $scriptText=$scriptText.Replace('INSERT_FORMATTER',($bundle | ConvertTo-Json -Depth 8 -Compress))
+  }
+  if ($name -eq 'Relay') {
+    $worker=Join-Path $PSScriptRoot '..\Windows-Worker\runner.py'
+    $bundle=@{}
+    foreach ($item in 'queue.py','scheduler.py','runner.py','vps-worker.py','check-notices.py','worker_pool.py') {
+      $source=if($item -eq 'runner.py'){$worker}else{Join-Path $PSScriptRoot $item}
+      $body=[IO.File]::ReadAllText($source).Replace("`r","")
+      $bundle[$item]=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+    }
+    $reports=Join-Path $PSScriptRoot '..\Windows-Worker\failure_report.py'
+    $bundle['peer.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..\Windows-Worker\peer.py')))
+    $bundle['failure_report.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($reports))
+    $scanner=Join-Path $PSScriptRoot '..\Windows-Worker\docker_scan.py'
+    $bundle['docker_scan.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($scanner))
+    $stageClient=Join-Path $PSScriptRoot '..\Windows-Worker\project-previews\local-stage'
+    $bundle['local-stage']=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($stageClient).Replace([string][char]13,'')))
+    $scriptText=$scriptText.Replace('INSERT_FILES',($bundle|ConvertTo-Json -Compress))
+  }
+  Write-Host "Running $name on $SshAlias"
+  $command="tr -d '\r' | bash -s"
+  if ($name -in 'Tools','GitHub','Plugins','Verify') {
+    $command='test -f "$HOME/.config/systemd/user/claudedev.slice" && tr -d ''\r'' | "$HOME/.local/bin/claude-limited" /bin/bash -s'
+  }
+  $scriptText | ssh.exe -T @options $command
+  if ($LASTEXITCODE -ne 0) { throw "$name failed. Resolve the reported issue and rerun that step." }
+}

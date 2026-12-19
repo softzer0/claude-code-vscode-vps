@@ -1,0 +1,199 @@
+#!/usr/bin/python3 -I
+"""Small outbound control queue. Only Windows supplies the staging catalog."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+os.umask(0o077)
+ROOT = Path.home()/'.local/state/dev-stage'
+STATE = ROOT/'catalog.json'
+NAME = r'[a-z0-9][a-z0-9_-]{0,62}'
+ID = r'[a-f0-9]{16}'
+STATES = {'queued','waiting-memory','starting','building','database','checking',
+          'ready-preview','ready-live','stopped','expired','error'}
+FINAL = {'ready-preview','ready-live','stopped','expired','error'}
+
+
+def die(message):
+    raise SystemExit(message)
+
+
+def read():
+    if STATE.is_symlink():
+        die('Unexpected state link')
+    return json.loads(STATE.read_text()) if STATE.is_file() else {'profiles':{},'jobs':{}}
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(dir=ROOT,delete=False) as f:
+        f.write(json.dumps(data).encode())
+    os.replace(f.name,STATE)
+
+
+def git(*args):
+    try:
+        return subprocess.check_output(['/usr/bin/git',*args],text=True,timeout=10,
+                                       stderr=subprocess.DEVNULL).strip()
+    except subprocess.CalledProcessError:
+        return ''
+
+
+def exchange(state, payload):
+    catalog = payload['profiles']
+    if type(catalog) is not dict or len(catalog)>128:
+        die('Invalid catalog')
+    for name,c in catalog.items():
+        if (not re.fullmatch(NAME,name) or set(c)!={'slug','commit','port'}
+                or not re.fullmatch(r'[\w.-]+/[\w.-]+',c['slug'])
+                or not re.fullmatch('[a-f0-9]{40}',c['commit'])
+                or type(c['port']) is not int or not 1024<=c['port']<=65535):
+            die('Invalid preview identity')
+    changed = catalog != state['profiles']
+    state['profiles'] = catalog
+    for name,reply in payload['reports'].items():
+        j = state['jobs'].get(name)
+        if name not in catalog or not j or reply['id']!=j['id']:
+            continue
+        if (reply['status'] not in STATES or not re.fullmatch('[a-zA-Z0-9_.=,-]{0,160}',reply['detail'])
+                or type(reply.get('until',0)) is not int):
+            die('Invalid report')
+        if (j['status']!=reply['status'] or j.get('detail')!=reply['detail']
+                or j.get('until',0)!=reply.get('until',0) or time.time()-j['updated']>=40):
+            j.update(status=reply['status'],detail=reply['detail'],until=reply.get('until',0),updated=int(time.time()))
+            changed = True
+    if changed:
+        save(state)
+    return {name:{k:j[k] for k in ('id','action','commit')} for name,j in state['jobs'].items()
+            if name in catalog}
+
+
+def matches(c,origin):
+    return origin.removesuffix('.git') in ('https://github.com/'+c['slug'],'git@github.com:'+c['slug'],
+                                          'ssh://git@github.com/'+c['slug'])
+
+
+def choose(state, name, origin, request_id=None):
+    if name:
+        if name not in state['profiles']:
+            die('Unknown preview. Run local-stage list.')
+        return name
+    matches_id = [n for n,c in state['profiles'].items() if
+                  (state['jobs'].get(n,{}).get('id') == request_id if request_id else matches(c,origin))]
+    if len(matches_id)!=1:
+        die('No unique preview here. Run local-stage list or specify --profile NAME.')
+    return matches_id[0]
+
+
+def describe(name,c,j,head=''):
+    if not j:
+        return f"{name} idle approved={c['commit'][:12]} port={c['port']}"
+    parts = [j['id'],j['status'],name,j['commit'][:12]]
+    if j.get('detail'):
+        parts.append(j['detail'])
+    if j['status'].startswith('ready-'):
+        parts.append(f"Windows http://127.0.0.1:{c['port']}/")
+        if j['status']=='ready-preview':
+            parts.append('(preview only)')
+        if j.get('until'):
+            parts.append('expires='+time.strftime('%Y-%m-%dT%H:%MZ',time.gmtime(j['until'])))
+    if head and head!=j['commit']:
+        parts.append('checkout='+head[:12]+' differs')
+    if c['commit']!=j['commit']:
+        parts.append('approved='+c['commit'][:12])
+    age = int(time.time())-j['updated']
+    if age>95 and j['status'] not in {'error','expired','stopped'}:
+        parts.append(f'worker update {age}s ago, verify worker availability')
+    return ' '.join(parts)
+
+
+def request(j,cmd,commit):
+    if cmd=='stop':
+        if not j or j['status'] in ('stopped','expired'):
+            return j
+        commit=j['commit']
+    if j and j['status'] not in ('error','expired','stopped'):
+        if j['action']==cmd:
+            if j['commit']!=commit:
+                die('Another revision is active. Check local-stage status.')
+            return j
+        if cmd=='start':
+            die('Wait for the pending stop.')
+    return dict(id=secrets.token_hex(8),action=cmd,commit=commit,status='queued',updated=int(time.time()))
+
+
+def main(args):
+    if ROOT.resolve()!=ROOT:
+        die('Unexpected state location')
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if ROOT.stat().st_uid!=os.getuid():
+        die('Unexpected state owner')
+    selected=None
+    if '--profile' in args:
+        i=args.index('--profile')
+        if i+1>=len(args):
+            die('Missing profile name')
+        selected=args[i+1]
+        del args[i:i+2]
+    cmd=args[0] if args else 'status'
+    if (cmd not in ('list','status','start','stop','wait','_exchange') or
+            len(args)>(2 if cmd=='wait' else 1)):
+        die('Usage: local-stage list | start | status | wait [ID] | stop [--profile NAME]')
+    request_id=args[1] if len(args)==2 else None
+    if request_id and not re.fullmatch(ID,request_id):
+        die('Invalid request ID')
+    with (ROOT/'.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        state=read()
+        if cmd=='_exchange':
+            print(json.dumps(exchange(state,json.loads(sys.stdin.buffer.read(131072)))))
+            return 0
+        if cmd=='list':
+            for name,c in state['profiles'].items():
+                print(describe(name,c,state['jobs'].get(name)))
+            if not state['profiles']:
+                print('No Windows preview profiles enrolled for this host.')
+            return 0
+        origin=git('remote','get-url','origin')
+        name=choose(state,selected,origin,request_id)
+        c=state['profiles'][name]
+        head=git('rev-parse','HEAD') if matches(c,origin) else ''
+        j=state['jobs'].get(name)
+        if cmd=='start' and head!=c['commit']:
+            die('Run in the registered checkout at Windows-approved commit '+c['commit']+'.')
+        if cmd in ('start','stop'):
+            j=request(j,cmd,head)
+            if j:
+                state['jobs'][name]=j
+                save(state)
+        if cmd!='wait':
+            print(describe(name,c,j,head))
+            if cmd=='start':
+                print('Committed files only. Run local-stage wait '+j['id']+' once in background Bash.')
+            return 0
+    if not j:
+        die('No outstanding request')
+    key=request_id or j['id']
+    for _ in range(360):
+        state=read()
+        j=state['jobs'].get(name)
+        if not j or j['id']!=key or name not in state['profiles']:
+            die('Request superseded. Run local-stage list.')
+        if j['status'] in FINAL:
+            print(describe(name,state['profiles'][name],j,head))
+            return 0 if j['status'].startswith('ready-') or j['status']=='stopped' else 1
+        time.sleep(5)
+    die('Still pending. Check local-stage status later.')
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        die('Cannot validate staging request. Check the worktree and worker.')

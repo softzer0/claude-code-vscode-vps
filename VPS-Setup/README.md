@@ -1,0 +1,172 @@
+# Claude Code development on a Linux VPS
+
+## 1. Prepare SSH
+
+Every fresh VPS gets a **new claudedev account** with a unique Windows SSH key. The administrator is used once to create that account. Never use a production deployment login for this. Use one developer per VPS and sign in to services individually. Anyone with the same Linux login can access its saved sessions.
+
+Use Windows PowerShell 7, OpenSSH with the Windows SSH agent running, VS Code 1.151 or later and Microsoft Remote - SSH. Prepare the [local Windows worker](../Windows-Worker/README.md) first. No Linux desktop on the server is needed. Use a private, trusted development host with x64 or ARM64 Linux, glibc, OpenSSH, Bash, systemd with user sessions and delegated cgroup v2 CPU, memory and PID controllers. The administrator must already have SSH access as root or with noninteractive sudo. No SSH daemon or firewall changes are made.
+
+On a minimal Ubuntu 24.04 server, install missing prerequisites once in the administrator terminal before continuing. Review package changes first.
+
+```bash
+apt-get update
+apt-get install git curl ca-certificates python3 tar xz-utils gpgv passwd openssh-client dbus-user-session libpam-systemd podman uidmap slirp4netns fuse-overlayfs tmux
+```
+
+Add two entries in your Windows ~/.ssh/config. Use a new pair of aliases for each host. The developer key filename must match its alias followed by -ed25519. Leave that key absent so the installer can generate it. Replace the example host and admin key.
+
+```sshconfig
+Host example-admin
+    HostName your-server.example
+    User root
+    IdentityFile ~/.ssh/existing-admin-key
+    IdentitiesOnly yes
+    ForwardAgent no
+
+Host example-dev
+    HostName your-server.example
+    User claudedev
+    IdentityFile ~/.ssh/example-dev-ed25519
+    IdentitiesOnly yes
+    ForwardAgent no
+```
+
+Use [rootless Podman](https://docs.podman.io/en/latest/markdown/podman.1.html) with subordinate user and group IDs for VPS jobs. If it is missing or fails, processing falls back to Windows. No access to a Docker daemon is needed on the VPS.
+
+## 2. Create the account and install the guard, tools and queue
+
+Verify the host fingerprint with your provider on the first connection. Review the setup scripts. Register only servers you trust to provide executable code for the Windows Docker worker.
+
+```powershell
+Set-Location .\VPS-Setup
+$target = 'example-dev'
+ssh example-admin 'whoami && uname -m && git --version'
+.\New-DevVps.ps1 -AdminAlias example-admin -SshAlias $target
+```
+
+Choose a passphrase for the new key and load it when prompted. Only the public key goes to the VPS. The installer refuses existing accounts, groups, homes and key files. It creates a private home and gives claudedev no other groups. The Base step checks identity, sudo and Docker access, verifies the resource guard, installs Node 22.24.0, npm, pnpm 10.29.1 and GitHub CLI if missing, then adds local-check and Claude instructions. Finally it registers this SSH alias with the shared Windows worker. No repository code is built on the VPS.
+
+If setup stops after account creation, keep the administrator session open. Check `ssh example-dev id` and ensure only claudedev appears. Load the new key with `ssh-add "$HOME\.ssh\example-dev-ed25519"` if needed. After resolving the error, resume with `.\Setup-Vps.ps1 -SshAlias $target -Step Base` and `..\Windows-Worker\Worker.ps1 Register -SshAlias $target`. Never grant sudo or Docker access to resolve a guard failure.
+
+### GitHub for private repositories
+
+Run this once per Linux login if needed. This uses [GitHub CLI sign-in](https://cli.github.com/manual/gh_auth_login) and [configures Git over HTTPS](https://cli.github.com/manual/gh_auth_setup-git). An existing active account is reused. Confirm the printed identity. No test commits or pushes are required.
+
+```powershell
+.\Setup-Vps.ps1 -SshAlias $target -Step GitHubLogin
+```
+
+If you prefer a personal token, use an interactive SSH Bash terminal with shell tracing off. Use the least access needed. Avoid pasting a token in chat, a command argument, a tracked file or an environment file. Use one sign-in method. GitHub CLI can store the token in plain text when no credential store is available. The file must stay private to the user.
+
+```bash
+set +x
+umask 077
+read -rs -p 'GitHub token (hidden) ' token
+printf '\n'
+printf '%s' "$token" | gh auth login --hostname github.com --git-protocol https --with-token
+unset token
+if test -f ~/.config/gh/hosts.yml; then chmod 600 ~/.config/gh/hosts.yml; fi
+gh auth setup-git --hostname github.com
+gh api user --jq .login
+gh api repos/OWNER/REPOSITORY --jq .permissions.push
+```
+
+Replace the last repository with your own. A false value means read-only access for that account. The installer preserves existing hooks, adds ~/.local/bin to ~/.bashrc and adds a Claude [SessionStart hook](https://code.claude.com/docs/en/hooks) for noninteractive shells. In a fresh session check `command -v gh node pnpm local-check local-format`. No alias or separate token file is needed. Existing Claude and VS Code settings are backed up beside the files before changes. Review any custom wrapper or JSON with comments manually if setup stops.
+
+## 3. Prepare a checkout
+
+In the remote terminal, use a new directory such as ~/development/project. Clone your own repository. Do not copy credentials from another server. The optional Development.code-workspace template expects a project directory named project next to it. Change that relative folder name if needed. Its browser preferences apply only to this workspace.
+
+Register the repository in [the Windows worker](../Windows-Worker/README.md) using the owner and repository name. If the PC has no checkout, omit the local path. To use a large VPS independently, you can register the same mapping locally on the VPS with `local-check register project owner/repository npm 3072`. Register on Windows too for overflow. In the remote checkout, use `local-check capacity` to inspect live headroom. The installer never enrolls a second machine without your action.
+
+## 4. Open the workspace and sign in
+
+Connect through VS Code Remote SSH using the development alias. Install the official Claude Code extension on the SSH host. Follow [SSH Browser Sign-In](../SSH-Browser-Sign-In/SETUP.md) for the included helper. Review the optional preferences.example.json before merging preferences into ~/.claude/settings.json. Keep existing hooks and account credentials intact.
+
+## 5. Optional plugins
+
+From PowerShell in VPS-Setup, `./Setup-Vps.ps1 -SshAlias $target -Step Plugins` installs six user plugins from their marketplaces. Review install-plugins.sh first. The list includes Figma, Frontend Design, SEOcc, Unslop Anything, Humanizer and Modern Web Guidance. Each service requires its own authorization. Use the Verify step to check the installed plugins and login state. The All step includes the plugins. Base works without them.
+
+## 6. Check protection before resuming work
+
+The administrator step measures the lowest available RAM over four samples in three seconds and estimates idle CPU from /proc/stat. It accounts for CPU affinity and existing parent CPU and RAM limits. It sizes the dedicated [systemd user slice](https://man7.org/linux/man-pages/man5/user@.service.5.html) **once during provisioning**. Every SSH window, VS Code Server process, terminal, extension and Claude session under that user shares one budget. Multiple windows do not multiply it.
+
+| Limit | Provisioning policy |
+| --- | --- |
+| RAM | Lower of 50% of total and 65% of available memory, rounded down to 64 MiB |
+| CPU | Lower of 50% of available CPU capacity and 65% of measured idle CPU. 100% represents one core |
+| Memory pressure | Starts at 80% of the hard cap. Swap for this group is disabled |
+| Tasks | One per 4 MiB of the budget, bounded to 384 through 1536 |
+| Minimum | Stop before creating the account when the budget is below 1280 MiB or 35% of one CPU |
+
+These are conservative defaults. A 4 GiB host with 3 GiB available and two idle cores gets 1984 MiB and one core for the account. Persistent settings live under /etc/systemd/system/user-UID.slice.d/90-claude-dev.conf. The user setup verifies actual [cgroup resource controls](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html) before installing the tools. It stops if delegation is missing or the limits disagree. Running out of memory can terminate work in this account. Services outside this slice and future changes to server load remain independent.
+
+Save and reload the SSH window. Start a new Claude session. For the Claude GUI process tree, claudedev.slice further limits RAM to 60% of that account budget up to 4 GiB, CPU to 65% of that CPU budget and tasks to half the limit up to 512. In a remote terminal check `cat /proc/self/cgroup` and `systemctl show "user-$(id -u).slice" -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax`. Standalone CLI users can run `~/.local/bin/claude-limited claude` when installed.
+
+The guard adds instructions in ~/.claude/CLAUDE.md and a PreToolUse Bash hook in ~/.claude/settings.json. The hook recognizes common heavy commands and skips ordinary search strings, quoted message bodies and simple Python fixture edits. It is a resource safeguard with limited shell parsing. Keep automatic tasks disabled. Run `python -B test_guard.py` on Windows to check the command fixtures without executing their contents. Keep credentials and deployment groups away from this user.
+
+Inside a clean Git checkout run `local-check test` and later `local-check status JOBID`. See the [worker reference](../Windows-Worker/README.md) for suites, results and offline behavior. If the worker is unavailable, leave the request queued.
+
+For a development account with a memory limit below 4096 MiB, Guard selects syntax-only JavaScript and TypeScript support with a 512 MiB heap limit. The lightweight server keeps basic editing available. Project-wide suggestions, cross-file navigation and automatic imports are disabled in this mode. The queue can still run a full typecheck. Explicit settings take precedence. Larger accounts retain the editor defaults. To restore full IntelliSense after increasing the account budget, remove the remote settings for `js/ts.tsserver.useSyntaxServer`, `js/ts.tsserver.maxMemory` and their legacy `typescript.tsserver` equivalents, then reload the remote window.
+
+Inside the account budget, the separate Claude process group starts reclaiming memory below its own hard cap. The gap is one ninth of that cap rounded up to whole MiB, with a minimum gap of 128 MiB. For example, a 1152 MiB Claude cap starts reclaiming at 1024 MiB. The account-wide limit above remains in force. The Bash guard has a 15-second deadline. The deadline allows for brief scheduling delays. Sustained stalls require checking the running processes and memory pressure.
+
+## 7. Autonomous work and single-file formatting
+
+The [shared Claude instructions](templates/CLAUDE.md) install into the VPS user's global `~/.claude/CLAUDE.md`. Guard and Relay refresh the checks section. Formatter refreshes the one-file instructions. Keep these rules out of individual project memories. Existing sessions can reread the global file after an update. After a fix, rerun the failed suite on the intended revision and verify the final status. For a [Docker test](../Windows-Worker/README.md#named-docker-integration-tests), Claude sends the exact file from the repository root with `local-check docker path/to/example.docker.test.ts`. Windows verifies the file in the queued commit and selects the runner. Use `local-check docker` when the file is unknown. The Relay installation includes the scanner. A new host and repository require registration once.
+
+Base and All install the workflow directly in `~/.claude/CLAUDE.md` for every project. It works with an empty Claude memory folder. Sessions follow their assigned role and repository rules, make routine implementation decisions, commit their own changes on the assigned branch when permitted and continue independent work while checks run. They bring material unresolved product or security decisions and actions requiring your consent to you. These instructions preserve tool permissions, review gates and explicit read-only assignments.
+
+Full checks use a clean commit. The worker archives it over SSH, so a push is unnecessary. The scheduler samples the dedicated account and host before sending a full job to its bounded local slot or the Windows worker. Leave queued jobs in place if a worker is offline.
+
+For a single edited source file, including an uncommitted one, use the remote terminal from the checkout.
+
+```bash
+local-format --detect src/example.ts
+local-format src/example.ts
+local-format --write src/example.ts
+git diff -- src/example.ts
+```
+
+The first command identifies the formatter and requested version. The second shows a diff and returns exit code 1 when changes are needed. The third formats just the named file. In Claude Code, simple commands like `pnpm exec biome format --write src/example.ts` and `npx prettier --write src/example.ts` use the same helper. An explicit formatter must match the project's selection. The hook preserves ordinary permission checks and blocks direct batch formatting, installs and repository checks.
+
+For Biome 2 import-order errors, preview `local-format --organize-imports src/example.ts`. This includes formatting and the import organizer with lint fixes disabled. To apply the preview, add `--write` and review the file. Plain formatting keeps its original behavior. Prettier and older Biome versions reject this option.
+
+All windows for this login share one formatter slot. The helper waits up to 60 seconds and reports which condition blocked it. It requires 768 MiB of available host RAM, 192 MiB of account headroom, 0.30 idle CPU cores, low memory and CPU pressure, and 128 MiB of available disk space. Each formatter is limited to 25% of one core, 128 MiB of RAM, zero swap, 24 tasks and 10 seconds. No edit is scheduled after the command exits. Uncommitted source stays on the VPS. For a clean commit with a lint script, use `local-check lint` and inspect `local-check logs JOBID` without retrying the formatter in a loop.
+
+Use one owned, regular UTF-8 source file up to 512 KiB in a Git checkout under your home. Symlinks, hard links, directory arguments and wildcards are unsupported. The helper walks from the file up to its nearest Git checkout, including worktrees. It identifies a formatter from the nearest package's format script, configuration or direct dependencies. A script naming one formatter can disambiguate a package with both. The helper never runs the script. It resolves versions from the matching pnpm workspace importer, npm lockfile or exact package.json dependency. Ambiguous selections, missing pins and unknown versions stop the edit.
+
+| Formatter | Settings and limits |
+| --- | --- |
+| Biome | Uses the repository's own Biome settings for supported file types. |
+| Prettier | Uses static JSON or YAML settings in `.prettierrc`, `.prettierrc.json`, `.prettierrc.yaml`, `.prettierrc.yml` or the package.json `prettier` object. Applies overrides and EditorConfig. Honors root and config-directory `.gitignore` and `.prettierignore` files. |
+| Astro | Prettier 3.10.2 with the pinned `prettier-plugin-astro` 1.1.2. The project must declare the plugin and enable it in its settings. |
+
+For Prettier, JavaScript and TypeScript configuration, shared config references, TOML, JSON5 configuration and unapproved plugins are unsupported. Keep those cases in the normal project workflow. Configuration is read as data. The helper uses a private Prettier runtime outside the repository.
+
+The [Biome pins](biome-pins.json) and [Prettier pins](prettier-pins.json) contain SHA-512 integrity values for setup. Setup verifies downloads from the npm registry without running project install scripts. Review new version pins against a trusted lockfile and rerun Formatter to add a new version. Formatting never downloads tools on demand. The Tools step must have installed Node before Formatter.
+
+For an existing dedicated account managed by this kit, apply the updates from PowerShell in VPS-Setup.
+
+```powershell
+.\Setup-Vps.ps1 -SshAlias $target -Step Guard
+.\Setup-Vps.ps1 -SshAlias $target -Step Formatter
+.\Setup-Vps.ps1 -SshAlias $target -Step Relay
+```
+
+Ask already running sessions to re-read `~/.claude/CLAUDE.md`. For new sessions, no memory transfer is needed. Run `python -B test_guard.py`, `python -B test_policy.py`, `python -B test_format.py` and `python -B test_worker.py` on Windows to exercise the policies offline.
+
+## Follow checks after disconnecting
+
+Closing the Remote SSH window disconnects the editor. Queued checks stay on the VPS and the Windows worker processes them while the PC is awake, online and running Docker and the worker. Use `local-check status JOBID` to see progress or the final result. Claude can receive a compact result through [session notifications](../Windows-Worker/README.md) when the original session is active. Resume the same conversation after a disconnect. The inbox retains results until acknowledgement. A replacement conversation can recover work from the same checkout after the prior session ends. For a handoff from another worktree of the same repository use `local-check follow JOBID`. See [worker availability](../mesh.md) and [other toolchains](../RUNTIMES.md).
+
+## Keep one conversation running
+
+For work that needs to continue after closing VS Code, use [tmux](https://github.com/tmux/tmux/wiki/Getting-Started) in the remote terminal. Finish the current turn and close the Claude chat first. In the same remote project directory run `tmux new -As dev`. Inside tmux, run the following commands once. They use the CLI in the remote extension under the same resource limits as the editor.
+
+```bash
+bin=$(find "$HOME/.vscode-server/extensions" -path '*/anthropic.claude-code-*/resources/native-binary/claude' -type f -executable | sort -V | tail -1)
+test -n "$bin" && "$HOME/.local/bin/claude-limited" "$bin" --resume
+```
+
+If no CLI is found, check that Claude Code is installed on the remote host. Select the [saved conversation](https://code.claude.com/docs/en/cli-reference), verify the directory and give it a task. Press **Ctrl+B**, release, then **D** to detach. Reconnect with `tmux attach -t dev`. Do not open the same conversation in two clients at once. To return to the editor, finish the turn, run `/exit` in Claude, then `exit` in the shell. Resume the chat from the extension history. A reboot ends tmux. A prompt for approval can pause work while detached.
