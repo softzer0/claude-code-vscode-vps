@@ -10,7 +10,7 @@ On a minimal Ubuntu 24.04 server, install missing prerequisites once in the admi
 
 ```bash
 apt-get update
-apt-get install git curl ca-certificates python3 tar xz-utils gpgv passwd openssh-client dbus-user-session libpam-systemd podman uidmap slirp4netns fuse-overlayfs tmux
+apt-get install git curl ca-certificates python3 tar xz-utils gpgv passwd openssh-client dbus-user-session libpam-systemd podman catatonit uidmap slirp4netns fuse-overlayfs tmux
 ```
 
 Add two entries in your local ~/.ssh/config. Use a new pair of aliases for each host. The developer key filename must match its alias followed by -ed25519. Leave that key absent so the installer can generate it. Replace the example host and admin key.

@@ -296,7 +296,8 @@ def start(job, r, plan, image, online, label):
     memory=max(512,min(5120,int(memory)))
     env=ENV+plan.env+['NODE_OPTIONS=--max-old-space-size='+str(memory*3//4)]
     job.stage='container'
-    r.dc('run','-d','--pull=never','--network='+net,'--user=1000:1000','--cap-drop=ALL',
+    # Reap orphaned test processes. The sleep command only keeps the container alive.
+    r.dc('run','-d','--init','--pull=never','--network='+net,'--user=1000:1000','--cap-drop=ALL',
          '--security-opt=no-new-privileges','--name',name,'--label',job.label,
          '--label','dev.claude.dependencies='+label,'--pids-limit=240','--cpus=1',
          '--memory='+str(memory)+'m','--memory-swap='+str(memory)+'m','--entrypoint=sh',

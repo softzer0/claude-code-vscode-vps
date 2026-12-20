@@ -28,7 +28,7 @@ This worker is experimental. The installer verifies Docker Desktop, primes the N
 
 ### Linux
 
-This worker is experimental. Use a dedicated unprivileged Linux identity with no access to a Docker socket. Install Python 3.11+, Git, OpenSSH, systemd user services, rootless Podman with delegated cgroup v2 controllers, appropriate subordinate UID and GID ranges and slirp4netns. Check that user services persist for the intended period. For unattended operation use a user manager configured to survive logout.
+This worker is experimental. Use a dedicated unprivileged Linux identity with no access to a Docker socket. Install Python 3.11+, Git, OpenSSH, systemd user services, rootless Podman with delegated cgroup v2 controllers, appropriate subordinate UID and GID ranges and slirp4netns. Test containers use [Podman `--init`](https://docs.podman.io/en/latest/markdown/podman-run.1.html#init) to reap orphaned processes. Install `catatonit` if your Podman package does not include a container init binary. Check that user services persist for the intended period. For unattended operation use a user manager configured to survive logout.
 
 1. Register the repository on the development host. Use the same project ID, repository slug, profile and memory budget everywhere. For example, `local-check register sample owner/repository npm 3072` registers an npm project.
 2. Give the worker its own verified OpenSSH alias and key for that development account. Confirm that `ssh example-dev ~/.local/bin/local-check workers` works without an interactive prompt, including from the user service environment. The worker needs no Claude login. Use a separate key per machine. Only grant access to trusted machines because this login has account-level permissions.

@@ -52,7 +52,7 @@ def execute(job,archive,r):
         if r.dc('volume','ls','--filter','label='+job.label,'--format','{{.Name}}')!=volume:raise ValueError('Volume mismatch')
         extra=['--mount','type=volume,src='+volume+',dst=/fixtures,volume-nocopy']
     memory='2048m' if extra else str(min(5120,int(profile.get('jobMiB',3072))))+'m'
-    r.dc('run','--pull=never','--network=none','--cap-drop=ALL','--security-opt=no-new-privileges',
+    r.dc('run','--init','--pull=never','--network=none','--cap-drop=ALL','--security-opt=no-new-privileges',
          '--user=1000:1000','--label',job.label,'--name',n,'--memory='+memory,'--memory-swap='+memory,
          '--pids-limit=240','--cpus=1','-e','HOME=/tmp/runner','-e','CI=1','--entrypoint=sh',
          *extra,'-d',image,'-ec','mkdir -p /tmp/project /tmp/runner && exec sleep 14400')

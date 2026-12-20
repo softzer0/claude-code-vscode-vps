@@ -22,7 +22,7 @@ class LocalJob(runner.Job):
              'VITEST_MAX_WORKERS=1','TURBO_CONCURRENCY=1','RAYON_NUM_THREADS=1','TURBO_TELEMETRY_DISABLED=1',
              'ASTRO_TELEMETRY_DISABLED=1','GIT_TERMINAL_PROMPT=0','npm_config_audit=false','npm_config_fund=false',
              'NODE_OPTIONS=--max-old-space-size='+str(self.cost*3//4)]
-        runner.dc('run','-d','--name',n,*opts,*[v for s in env for v in ('-e',s)],
+        runner.dc('run','-d','--init','--name',n,*opts,*[v for s in env for v in ('-e',s)],
                   'docker.io/library/node:24-bookworm','-ec','mkdir -p /tmp/runner /tmp/project; exec sleep 3600',timeout=240)
         return n
 

@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,48 @@ import desktop
 import install
 import peer
 import runner
+import runtime_jobs
+
+
+class ContainerInit(unittest.TestCase):
+    """A sleep process cannot reap orphaned descendants of a test run via exec."""
+
+    def setUp(self):
+        self.calls=[]
+        self.job=SimpleNamespace(j={'host':'dev','project':'demo','suite':'run-example'},
+                                 containers=[],managed=True,label='label',name='demo',cost=1024,
+                                 cmd=lambda *args,**kw:None)
+        self.engine=SimpleNamespace(projects={'demo':{}},Job=runner.Job,
+                                    dc=lambda *args,**kw:self.calls.append(args))
+
+    def assert_init(self,image):
+        launches=[args for args in self.calls if args[0]=='run']
+        self.calls.clear()
+        self.assertEqual(len(launches),1)
+        self.assertIn('--init',launches[0][:launches[0].index(image)])
+
+    def test_automatic_containers(self):
+        for managed in (True,False):
+            for online in (True,False):
+                with self.subTest(managed=managed,online=online):
+                    self.job.managed=managed
+                    auto.start(self.job,self.engine,SimpleNamespace(env=[]),'image',online,'key')
+                    self.assert_init('image')
+
+    def test_registered_runtime(self):
+        image='sha256:'+'a'*64
+        self.engine.projects['demo']={'workerHosts':['dev'],
+            'runtimes':{'example':{'image':image,'argv':['test-driver']}}}
+        runtime_jobs.execute(self.job,Path('source.tar'),self.engine)
+        self.assert_init(image)
+
+    def test_vps_container(self):
+        with patch.dict(sys.modules,runner=self.engine,fcntl=SimpleNamespace()), \
+             patch.dict('os.environ'),patch('os.umask'):
+            local=runpy.run_path(str(ROOT/'VPS-Setup'/'vps-worker.py'))['LocalJob']
+        for online in (True,False):
+            local.start(self.job,online)
+            self.assert_init('docker.io/library/node:24-bookworm')
 
 
 class Detection(unittest.TestCase):
