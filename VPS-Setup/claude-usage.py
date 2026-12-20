@@ -15,6 +15,7 @@ import time
 WINDOWS = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
 TTL = 300
 RETRY = 60
+ACTIVITY_GRACE = 30 * 60
 LIMIT_MB = 352
 WIN = os.name == "nt"
 SESSION = re.compile(r"[a-fA-F0-9-]{36}")
@@ -51,7 +52,7 @@ def live_process(pid, start):
 
 def recent_message(path, now):
     """Inspect only recent transcript tails. Never copy or print message data."""
-    if path.is_symlink() or path.stat().st_mtime < now - 180:
+    if path.is_symlink() or path.stat().st_mtime < now - ACTIVITY_GRACE:
         return False
     with path.open("rb") as stream:
         start = max(0, stream.seek(0, os.SEEK_END) - 131072)
@@ -63,7 +64,7 @@ def recent_message(path, now):
             if event.get("type") not in ("assistant", "user") or event.get("isApiErrorMessage"):
                 continue
             when = dt.datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
-            if when.tzinfo and 0 <= now - when.timestamp() < 180:
+            if when.tzinfo and 0 <= now - when.timestamp() < ACTIVITY_GRACE:
                 return True
         except (ValueError, AttributeError, KeyError, TypeError, OverflowError, OSError):
             continue
@@ -85,7 +86,10 @@ def active_sessions(home, now):
                     or session.get("entrypoint") not in ("claude-vscode", "cli")
                     or not live_process(session["pid"], session.get("procStart"))):
                 continue
-            if session.get("status") == "busy" and 0 <= now - session.get("updatedAt", 0) / 1000 < 900:
+            # A stalled live process can stop updating its registry for a whole turn.
+            # Only PID + process birth time establish liveness. Keep a grace period
+            # for idle markers that can lag behind queued work under pressure.
+            if session.get("status") == "busy":
                 active.add(sid)
                 continue
             for main in (root / "projects").glob("*/" + sid + ".jsonl"):
@@ -287,14 +291,28 @@ def other_provider(home):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cached", action="store_true", help="SessionStart hint only, no network request")
-    parser.add_argument("--subscription", action="store_true", help="Show the separate saved Claude.ai login")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cached", action="store_true", help="SessionStart hint only, no network request")
+    mode.add_argument("--subscription", action="store_true", help="Show the separate saved Claude.ai login")
+    mode.add_argument("--disable-pacing", action="store_true", help="Disable usage reads and pacing for this login")
+    mode.add_argument("--enable-pacing", action="store_true", help="Restore usage reads and pacing")
     args = parser.parse_args()
     if os.environ.get("CLAUDE_USAGE_PROBE"):
         return
     home = Path.home()
     if Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") != home / ".claude":
         print("Claude plan unknown for a custom login directory.")
+        return
+    disabled = home / ".claude/shared/usage/pacing-disabled"
+    if args.disable_pacing:
+        disabled.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        disabled.touch(mode=0o600, exist_ok=True)
+    if args.enable_pacing:
+        disabled.unlink(missing_ok=True)
+        print("Claude usage pacing enabled.")
+        return
+    if disabled.exists():
+        print("Claude usage pacing disabled. Skip plan checks and pacing instructions.")
         return
     try:
         separate = other_provider(home)

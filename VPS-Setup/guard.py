@@ -2,6 +2,8 @@
 # Claude development guard. Resource safeguard, not a shell sandbox.
 import ast
 import json
+import os
+import posixpath
 import re
 import shlex
 import sys
@@ -68,9 +70,150 @@ def literal_sed_edit(args):
     if len(args)!=2 or args[1].startswith('-'):return False
     return bool(re.fullmatch(r'(?:\d+|\$|/(?:\\[^\r\n]|[^/\\\[\]\r\n])*/)?[ \t]*[aic][ \t]+[^\r\n]+',args[0]))
 
-def blocked(command):
-    if not isinstance(command,str) or len(command)>262144:return True
+SEARCH={'grep','egrep','fgrep','ugrep','rg','ripgrep','zgrep','ag'}
+WALK={'find','fd','du','tree','ls','tar','zip','rsync','cp','sort','wc','cat','strings'}
+BULK_HINT=(' Narrow the operation to specific source paths or a small batch. Prefer git grep -F '
+           'on tracked files or select fields with gh --jq. A trailing head only limits output.')
+
+def broad_path(value):
+    # Never expand globs or walk a tree from inside the hook.
+    home=os.path.expanduser('~')
+    path=value.rstrip('/')
+    for prefix in ('$HOME','$'+'{HOME}','~'):
+        if path==prefix or path.startswith(prefix+'/'):
+            path=home+path[len(prefix):]
+            break
+    path=posixpath.normpath(path or '/')
+    return (path in ('/','..',home,'/home','/root','/var','/usr','/opt','/srv','/etc','/tmp',
+                     '/dev','/sys','/proc','/mnt','/media','/dev/zero','/dev/random','/dev/urandom')
+            or path.startswith(('../','/*','/proc/*','/sys/*','/dev/*','/home/*',home+'/*'))
+            or path.split('/')[-1] in ('.git','node_modules','.pnpm-store','.cache')
+            or path.endswith(('/node_modules/*','/.git/*')))
+
+def costly_pattern(pattern):
+    # Inspect syntax only. Never evaluate an untrusted expression in the hook.
+    return (len(pattern)>2048 or
+            bool(re.search(r'\.\{\d*,(?:[3-9]\d|\d{3,})\}',pattern) and
+                 ('|' in pattern or pattern.count('.{')>1)) or
+            bool(re.search(r'\([^()]{0,160}[+*]\)[+*]',pattern)))
+
+def search_args(args):
+    patterns,targets,flags=[],[],set()
+    options=True
+    explicit=False
+    it=iter(args)
+    for a in it:
+        if options and a=='--':
+            options=False
+        elif options and a in ('-e','--regexp','-f','--file'):
+            explicit=True
+            value=next(it,'')
+            if a in ('-e','--regexp'):patterns.append(value)
+        elif options and (a.startswith('--regexp=') or a.startswith('-e') and len(a)>2):
+            explicit=True
+            patterns.append(a.partition('=')[2] if a.startswith('--') else a[2:])
+        elif options and a.startswith('-') and a!='-':
+            if a.startswith('--'):flags.add(a.split('=')[0])
+            else:flags.update(a[1:])
+            if a in ('-A','-B','-C','-m','-g','-t','-T','--glob','--type','--max-count',
+                     '--include','--exclude','--exclude-dir','--max-depth','--threads','-j'):
+                next(it,None)
+        elif not patterns and not explicit and '--files' not in flags:patterns.append(a)
+        else:targets.append(a)
+    return patterns,targets,flags
+
+def bulk_reason(text,depth=0):
+    """Reject common accidental high-cost commands without matching quoted prose."""
+    if depth>3:return 'Too many nested shell commands.'
+    loops=0
+    api=search=False
+    for segment,_ in parts(text):
+        try:words=shlex.split(segment)
+        except ValueError:continue
+        if not words:continue
+        if words[0] in ('for','while','until','select'):loops+=1
+        if words[0]=='done':loops=max(0,loops-1)
+        i=0
+        while i<len(words):
+            tool=words[i].rsplit('/',1)[-1]
+            if tool in ('do','then','if','else','elif','while','until','!','{','command','exec','env','time','nice') or re.match(r'^[A-Za-z_]\w*=',words[i]):
+                i+=1
+            elif tool=='timeout' and i+1<len(words):i+=2
+            else:break
+        if i>=len(words):continue
+        args=words[i+1:]
+        if tool in ('bash','sh','zsh','dash') and len(args)>1 and re.fullmatch(r'-[a-z]*c[a-z]*',args[0]):
+            reason=bulk_reason(args[1],depth+1)
+            if reason:return reason
+        if tool in ('parallel','xargs','rg','ugrep','fd'):
+            sizes=re.findall(r'(?:^|\s)(?:-P\s*|--max-procs[= ]|--jobs[= ]|-j\s*|--threads[= ])(\d+)(?=\s|$)',' '.join(args))
+            if any(len(n)>3 or int(n) not in (1,2) for n in sizes) or (tool=='parallel' and not sizes):
+                return 'Unbounded or excessive parallelism.'
+        if tool=='xargs':
+            for j,item in enumerate(args):
+                if item.rsplit('/',1)[-1] in SEARCH|WALK:
+                    tool=item.rsplit('/',1)[-1]
+                    args=args[j+1:]
+                    break
+        if tool=='gh' and ('--paginate' in args or loops):api=True
+        if tool=='git' and args[:1]==['grep']:
+            tool='git-grep'
+            args=args[1:]
+        if tool in WALK:
+            short=''.join(a[1:] for a in args if a.startswith('-') and not a.startswith('--'))
+            recursive=(tool not in ('ls','cp','zip','rsync') or 'R' in short or
+                       (tool!='ls' and 'r' in short) or '--recursive' in args or
+                       (tool=='rsync' and 'a' in short))
+            if recursive and any(broad_path(a) for a in args if a and not a.startswith('-')):
+                return 'System-wide or dependency tree traversal.'
+            if tool in ('find','du','tree','ls','fd') and recursive and (not args or '.' in args or '**' in args):
+                if not any(a in ('-maxdepth','--max-depth','-d','-L','-prune') or
+                           a.startswith('--max-depth=') for a in args):
+                    return 'Unbounded directory walk.'
+        if tool not in SEARCH and tool!='git-grep':continue
+        patterns,targets,flags=search_args(args)
+        if tool!='fgrep' and not flags&{'F','--fixed-strings'} and any(costly_pattern(p) for p in patterns):
+            return 'Expensive repeated or nested regular expression.'
+        if tool=='git-grep':continue
+        if loops or api:search=True
+        if any(broad_path(t) for t in targets if t):
+            return 'Search reaches outside a scoped source tree.'
+        recursive=tool in ('rg','ripgrep','ag') or flags&{'r','R','--recursive','--dereference-recursive'}
+        scoped=flags&{'g','--glob','--type','t','--include','--max-depth'}
+        if recursive and not scoped and (not targets or any(t in ('.','./','*','**','./*','./**') for t in targets)):
+            return 'Unscoped recursive search.'
+        if any(t.startswith(('**/','./**/')) for t in targets):
+            return 'Unbounded shell expansion.'
+    if api and search:return 'Repeated API responses piped into searches.'
+    return None
+
+def native_reason(tool,inputs):
+    target=inputs.get('path','')
+    pattern=inputs.get('pattern','')
+    if target and broad_path(target):return 'Unscoped search path.'
+    if tool=='Grep':
+        if costly_pattern(pattern):return 'Expensive repeated or nested regular expression.'
+        if inputs.get('head_limit')==0 or inputs.get('head_limit',0)>1000:
+            return 'Unbounded results.'
+    if tool=='Glob' and pattern in ('**','**/*','**/*.*','/**/*','/**') and target in ('','.','./'):
+        return 'Unscoped file listing.'
+    return None
+
+def reason_for(command):
+    if not isinstance(command,str) or len(command)>262144:return 'Invalid or oversized shell command.'
     text=DOC.sub(data_document,command.replace('\\\n',''))
+    reason=bulk_reason(text)
+    if reason:return reason+BULK_HINT
+    if build_command(text):
+        return ('Use local-format for one file or local-check test, build, lint, check or typecheck. '
+                'For browser layout run local-check layout separately in the opted-in checkout. '
+                'Check local-check status JOBID. Do not retry directly.')
+    return None
+
+def blocked(command):
+    return bool(reason_for(command))
+
+def build_command(text):
     if re.search(r'\|\s*(?:/[\w/.-]+/)?(?:ba|da|z|k)?sh\b',text) and heavy(text):return True
     for seg,active in parts(text):
         if not seg.strip():continue
@@ -137,8 +280,12 @@ def main():
     try:
         event=json.load(sys.stdin)
         inputs=event['tool_input']
+        if event.get('tool_name') in ('Grep','Glob'):
+            reason=native_reason(event['tool_name'],inputs)
+            if reason:deny(reason+BULK_HINT)
+            return
         command=inputs['command']
-        deny=blocked(command)
+        reason=reason_for(command)
         suite=mapped(command)
         fmt=format_command(command) if event.get('tool_name')=='Bash' else None
         if fmt:
@@ -154,8 +301,9 @@ def main():
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','updatedInput':change,
                 'additionalContext':'Receipt only. If this result independently unlocks work, use local-check notify JOBID wake. Otherwise successes are grouped.'}}))
             return
-    except Exception:deny=True
-    if deny:
-        reason='Use local-format for one file or local-check test, build, lint, check or typecheck. For browser layout run local-check layout separately in the opted-in checkout. Check local-check status JOBID. Do not retry directly.'
-        print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':reason}}))
+    except Exception:reason='Unable to validate tool input. Narrow the command.'
+    if reason:deny(reason)
+
+def deny(reason):
+    print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':reason}}))
 if __name__=='__main__':main()

@@ -107,21 +107,42 @@ class Usage(unittest.TestCase):
         register(1)
         register(1, pid=2)
         register(2, pid=9)
-        register(3, updated=NOW-901)
+        register(3, updated=NOW-3600)
         message(register(4, "idle"), 15)
-        message(register(5, "idle"), 181)
+        message(register(5, "idle"), 1500)
         message(register(6, "idle"), 12, True)
         parent = register(7, "idle")
-        message(parent, 600)
+        message(parent, 2000)
+        message(register(9, "idle"), 1800)
         for name in ("a", "b"):
             message(parent.with_suffix("") / "subagents" / (name + ".jsonl"), 60)
         with patch.object(usage, "live_process", side_effect=lambda p, s: p != 9), \
                 patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "1"*36}):
-            self.assertEqual(usage.active_sessions(self.home, NOW), 3)
+            self.assertEqual(usage.active_sessions(self.home, NOW), 5)
             os.environ["CLAUDE_CODE_SESSION_ID"] = "8"*36
-            self.assertEqual(usage.active_sessions(self.home, NOW), 4)
+            self.assertEqual(usage.active_sessions(self.home, NOW), 6)
             os.environ["CLAUDE_CODE_SESSION_ID"] = ""
-            self.assertEqual(usage.active_sessions(self.home, NOW+1000), 0)
+            self.assertEqual(usage.active_sessions(self.home, NOW+1900), 2)
+
+    def test_pacing_switch_precedes_any_query(self):
+        with patch.object(Path, "home", return_value=self.home), patch.dict(os.environ, {}, clear=True), \
+                patch.object(usage, "snapshot", return_value=({}, None)) as snapshot, \
+                patch.object(usage, "active_sessions") as sessions, patch("builtins.print") as output:
+            def invoke(*args):
+                with patch("sys.argv", ["claude-usage", *args]):
+                    usage.main()
+            invoke("--cached")
+            snapshot.assert_called_once_with(self.home, True)
+            snapshot.reset_mock()
+            for args in [("--disable-pacing",), ("--disable-pacing",), (), ("--cached",), ("--subscription",)]:
+                invoke(*args)
+                self.assertIn("disabled", output.call_args.args[0])
+            invoke("--enable-pacing")
+            invoke("--enable-pacing")
+            snapshot.assert_not_called()
+            sessions.assert_not_called()
+            invoke()
+            snapshot.assert_called_once_with(self.home, False)
 
     def test_missing_malformed_and_expired(self):
         for bad in [None, True, -1, 101, "25", float("nan"), float("inf")]:

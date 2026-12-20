@@ -39,6 +39,8 @@ class Policy(unittest.TestCase):
             self.assertEqual(result.count('<!-- claude-plan-usage -->'),1)
             self.assertIn('claude-usage',result)
             self.assertIn('five-hour and seven-day',result)
+            self.assertIn('pacing disabled',result)
+            self.assertEqual(result.count('<!-- claude-bounded-search -->'),1)
             self.assertNotIn('Ask before committing',result)
             self.assertEqual(result.count('<!-- claude-development-workflow -->'),1)
             if initial:self.assertIn('User notes',result)
@@ -109,6 +111,10 @@ class Policy(unittest.TestCase):
         env={'hooks':{'PreToolUse':groups}}
         exec(code,env)
         self.assertEqual(len(groups),2)
+        self.assertEqual(groups[1]['matcher'],'Bash|Grep|Glob')
+        groups[1]['matcher']='Bash'
+        exec(code,env)
+        self.assertEqual(groups[1]['matcher'],'Bash|Grep|Glob')
         target=groups[1]['hooks'][0]
         self.assertEqual(target['timeout'],15)
         target['timeout']=5

@@ -1,5 +1,6 @@
-import json, pathlib, sys
-from guard import blocked
+import io, json, pathlib, sys, unittest
+from unittest.mock import patch
+from guard import blocked, main, reason_for
 base=pathlib.Path(__file__).resolve().parent
 cases=json.loads((base/'guard-cases.json').read_text())
 cases.extend([
@@ -50,6 +51,51 @@ sed -i '/^- \[local-check logs\]/a - [local-format imports](local-format-imports
  ('allow',"cat <<'END'\n$(pnpm test)\nEND"),
  ('allow',"git diff -- packages/cli/tests/test.ts"),
 ])
+class ResourceGuard(unittest.TestCase):
+ def test_existing_examples(self):
+    for expected,command in cases:
+        with self.subTest(command=command):
+            self.assertEqual(blocked(command),expected=='block')
+
+ def test_expensive_search(self):
+    commands=[
+      "for repo in one two; do for id in $(gh api list -q .id); do gh api item | grep -noiE '.{0,60}(one|two|x.{8}).{0,30}' | sed 's/a/b/' | head -3; done; done",
+      "for id in 1 2; do gh api item | grep -n value; done",
+      "gh api --paginate items | grep -i x | head",
+      "grep -E '(a+)+' file", "rg '.*(a*)+' src", "grep -nR key /", "grep -r -e name .",
+      'rg --hidden --no-ignore token "$HOME"', "rg --files /", "rg -g '*.ts' needle /",
+      "cd /project && rg foo . | head", "timeout 5s grep -r abc ..",
+      "bash -lc 'find / -type f'", "find . -type f", "du -ah /home", "tree ~",
+      "ls -R /", "tar -cf out.tar /", "cat /dev/zero", "rg x node_modules",
+      "cat files | xargs -P0 /usr/bin/grep foo", "xargs --max-procs=30 echo", "parallel echo",
+    ]
+    for cmd in commands:
+        with self.subTest(cmd=cmd):
+            self.assertIn("Narrow",reason_for(cmd) or "")
+    for cmd in ["grep -F '.{0,60}(a|b).{0,30}' file", "grep -n '/' README.md",
+                "git grep -F 'node_modules' -- src", "rg -n 'a|b' src",
+                "rg --files -g '*.py' .", "find . -maxdepth 2 -name '*.ts'",
+                "du -sh ./src", "gh api item --jq '.data[:4]'", "grep -n 'find /' guide.md",
+                "xargs -P 2 echo", "printf '%s' 'grep -r key /'", "local-check inbox"]:
+        with self.subTest(cmd=cmd):self.assertFalse(blocked(cmd))
+
+ def test_tool_decisions(self):
+    for tool,inputs,should_deny in [
+        ('Grep',dict(pattern='foo',path='/'),True),
+        ('Grep',dict(pattern='foo',head_limit=0),True),
+        ('Grep',dict(pattern='foo',path='src'),False),
+        ('Glob',dict(pattern='**/*'),True),
+        ('Glob',dict(pattern='src/**/*.py'),False),
+        ('Bash',dict(command='find / -type f'),True),
+        ('Bash',dict(command='git grep -F text -- src'),False),
+    ]:
+        output=io.StringIO()
+        with patch('sys.stdin',io.StringIO(json.dumps(dict(tool_name=tool,tool_input=inputs)))),patch('sys.stdout',output):
+            main()
+        if should_deny:
+            self.assertEqual(json.loads(output.getvalue())['hookSpecificOutput']['permissionDecision'],'deny')
+        else:self.assertEqual(output.getvalue(),'')
+
 if __name__=='__main__':
  failed=[]
  for i,(want,command) in enumerate(cases):

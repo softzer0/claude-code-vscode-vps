@@ -86,7 +86,10 @@ pre=hooks.setdefault('PreToolUse',[])
 command='"$HOME/.local/bin/claude-check-guard"'
 owned=[h for g in pre for h in g.get('hooks',[]) if h.get('command')==command]
 if not owned:
- pre.append({'matcher':'Bash','hooks':[{'type':'command','command':command,'timeout':15}]})
+ pre.append({'matcher':'Bash|Grep|Glob','hooks':[{'type':'command','command':command,'timeout':15}]})
+for group in pre:
+ if group.get('matcher')=='Bash' and len(group.get('hooks',[]))==1 and group['hooks'][0].get('command')==command:
+  group['matcher']='Bash|Grep|Glob'
 for hook in owned:
  if hook.get('timeout') in (None,5):hook['timeout']=15
 startup=hooks.setdefault('SessionStart',[])
@@ -108,7 +111,7 @@ For authorized work, review the diff and commit your own intended changes on the
 Use a sound reversible default when available, record the decision and report it. Ask briefly with a recommendation only for material unresolved product or security decisions, scope or release changes, weakening safeguards, new spending, irreversible account actions, acting publicly as the user, other people's processes or machine settings, or required user-only consent. Keep working on independent tasks while awaiting a decision. Never bypass approval or safety controls.
 <!-- /claude-development-workflow -->
 """
-for label in ('claude-local-tests','claude-development-workflow','claude-plan-usage'):
+for label in ('claude-local-tests','claude-development-workflow','claude-plan-usage','claude-bounded-search'):
  start,end='<!-- '+label+' -->','<!-- /'+label+' -->'
  section=managed[managed.index(start):managed.index(end)+len(end)]
  if start in instructions or end in instructions:

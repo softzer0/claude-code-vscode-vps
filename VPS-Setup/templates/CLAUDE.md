@@ -31,12 +31,20 @@ The shared slot waits up to 60 seconds for at least 768 MiB of available host RA
 <!-- claude-plan-usage -->
 ## Pace work against the shared Claude plan
 
+If SessionStart or the helper reports pacing disabled, skip this entire section, including further usage checks. The operator controls this preference.
+
 Use `claude-usage` at start, resume or wake unless SessionStart supplied a fresh reading. Recheck before a large task or delegation, after a reset, and about every 15 minutes during sustained work. Avoid polling. Both the five-hour and seven-day percentages are **remaining** across all sessions on this account. Compare both with the time until their UTC resets and follow the tighter constraint.
 
-Budget only your equal share of **each** remaining window across active sessions here. Recheck when another session starts or finishes. The helper counts an active parent and its agents once. Its shares are planning estimates, never a fresh allowance on every call. Account for any known activity on other machines separately.
+Budget only your equal share of **each** remaining window across active sessions here. Recheck when another session starts or finishes. The helper counts a live busy parent and its agents once, with 30 minutes of grace after recent messages. Its shares are planning estimates, never a fresh allowance on every call. Account for any known activity on other machines separately.
 
 - Normal means continue the approved plan within the existing resource limits.
 - Conserve means focus on one priority at a time, keep context and replies short, avoid parallel agents and batch worker results.
 - Checkpoint means finish the smallest safe step, record the commit, pending checks and next action, and defer optional work. Recheck on the next wake or request. Do not assume a reset schedules a wake.
 - Unknown means use conservative pacing with any valid window. Never assume a missing limit is full or exhausted. Keep required tests, reviews and safety gates in every mode.
 <!-- /claude-plan-usage -->
+
+<!-- claude-bounded-search -->
+## Keep searches small
+
+Use targeted paths, tracked files and fixed strings where possible. Select remote fields with `gh --jq` and inspect small batches. Avoid loops over API responses with regular expressions, broad recursive walks, dependency trees and unbounded parallel commands. A trailing `head` limits output, not the work upstream. If a search stalls or the guard blocks it, narrow the input and simplify the pattern before proceeding. Never repeat a stopped bulk command unchanged.
+<!-- /claude-bounded-search -->

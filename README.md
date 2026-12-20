@@ -14,6 +14,12 @@ This is an independent project. The scripts provision a development account and 
 
 **[ClaudeWake](VPS-Setup/ClaudeWake/README.md)** is on by default and can resume paused sessions after a usage limit resets. This can use credits.
 
+### Usage pacing
+
+**Enabled by default on the VPS.** Run `claude-usage` in the remote terminal to see the five-hour and weekly balances, UTC reset times and suggested pace. Claude uses the tighter of the two budgets and shares it across active sessions on that machine. Live busy sessions count throughout a stall. Recently active sessions keep their share for 30 minutes. These estimates guide Claude's work without enforcing a quota.
+
+Run `claude-usage --disable-pacing` to stop the checks and guidance for your VPS login. Run `claude-usage --enable-pacing` to turn them back on. The setting survives upgrades and leaves ClaudeWake and resource safeguards unchanged. See [how usage is measured](VPS-Setup/README.md#claude-plan-usage).
+
 ## Try it
 
 Choose the [Windows setup](Windows-Worker/README.md) or [Linux and macOS setup](mesh.md), then follow the [setup guide](START-HERE.md) to provision a development account and register a repository. On Linux or macOS, use `Setup-Unix.sh` for the worker and PowerShell 7 (`pwsh`) for VPS provisioning.
@@ -65,6 +71,7 @@ python VPS-Setup/test_auto.py
 python VPS-Setup/test_onboarding.py
 python VPS-Setup/test_relay.py
 python VPS-Setup/test_guard.py
+python -m unittest discover -s VPS-Setup -p "test_usage.py"
 python VPS-Setup/test_policy.py
 python VPS-Setup/test_format.py
 python Windows-Worker/project-previews/test_stage.py

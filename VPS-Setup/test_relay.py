@@ -1,5 +1,4 @@
 """Linux integration test for a real Git checkout and two subprocess clients. No SSH or model."""
-import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -8,11 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE=Path(__file__).resolve().parent
-# Keep the relay's queue.py from shadowing the standard library in ThreadPoolExecutor.
-if sys.path and Path(sys.path[0]).resolve()==HERE:
-    sys.path.pop(0)
+# Discovery can prepend other worker directories ahead of this one. Exclude
+# the relay's queue.py just while the executor imports the standard library.
+with patch.object(sys, "path", [p for p in sys.path if Path(p).resolve() != HERE]):
+    from concurrent.futures import ThreadPoolExecutor
 
 
 @unittest.skipUnless(sys.platform=='linux' and shutil.which('git'),'Linux and git required')
@@ -61,7 +62,7 @@ class QueueTest(unittest.TestCase):
             self.assertIn('wake',call('inbox'))
             self.assertEqual(call('inbox',session='other'),'Inbox empty.')
             call('ack',key,ok=False)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
                 matches=[j for j in pool.map(poll,names) if j]
             self.assertEqual(len(matches),1)
             job=matches[0]
