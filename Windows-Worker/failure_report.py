@@ -55,6 +55,78 @@ def safe_text(text):
     return text.replace('/tmp/project/', '')[:ROW_LIMIT]
 
 
+# Only structured failure markers qualify. Ordinary warnings, quoted source,
+# isolated "FAIL" text and application logs must not abort a test run.
+TEST_FILE = r'[\w@./+-]+\.(?:test|spec)\.[cm]?[jt]sx?'
+FAILED_FILE = re.compile(r'^(?:[❯✗×]\s+)?('+TEST_FILE+r')\s+\(\d+ tests?\s*\|\s*[1-9]\d* failed\b')
+FAILED_HEADER = re.compile(r'^FAIL\s+('+TEST_FILE+r')(?:\s|$)')
+FAILED_OTHER = re.compile(r'^(?:--- FAIL: Test\w+\s+\([\d.]+s\)|FAIL\s+[\w./-]+\s+[\d.]+s$|'
+                          r'FAILED\s+[\w./-]+\.py::\S+|test [\w:]+ \.\.\. FAILED$|not ok \d+ - .+)')
+TEST_PHASES = {'check','unit','test','vitest','targeted-tests','runtime','layout','php','scripts'}
+
+
+class FirstFailure:
+    """Read appended complete records once, with bounded memory even for a long line."""
+    def __init__(self, offset=0):
+        self.offset = offset
+        self.partial = b''
+        self.directory = ''
+        self.drop = False
+
+    def scan(self, path):
+        with path.open('rb') as stream:
+            stream.seek(self.offset)
+            # At most one MiB of new data per tick. Never reparse the full log.
+            chunk = stream.read(1024*1024)
+            self.offset = stream.tell()
+        parts = (self.partial+chunk).split(b'\n')
+        self.partial = parts.pop()
+        if self.drop and parts:
+            parts.pop(0)
+            self.drop = False
+        if len(self.partial)>8192 or self.drop:
+            self.drop = True
+            self.partial = b''
+        for i,raw in enumerate(parts):
+            if len(raw)>8192:
+                continue
+            line = ANSI.sub('',raw.decode('utf8','replace')).strip()
+            if not line or not line.isprintable():
+                continue
+            pkg = PACKAGE.match(line)
+            if pkg:
+                self.directory = (pkg[1] or '').strip('/')
+                continue
+            hit = FAILED_FILE.match(line) or FAILED_HEADER.match(line)
+            if hit:
+                file = hit[1].removeprefix('/tmp/project/').removeprefix('./')
+                if self.directory and not file.startswith(self.directory+'/'):
+                    file = self.directory+'/'+file
+                detail = safe_text('Failed test file: '+file)
+                # Some reporters print a test title immediately after the file.
+                # Never wait for it or borrow a name from the next file.
+                for row in parts[i+1:i+101]:
+                    if len(row)>8192:
+                        break
+                    title=ANSI.sub('',row.decode('utf8','replace')).strip()
+                    if re.match(r'^(?:[✓❯↓✗×]\s+)?'+TEST_FILE+r'\s+\(',title) or title.startswith(('FAIL ','> ')):
+                        break
+                    if title.startswith(('× ','✗ ')) and title.isprintable():
+                        detail+=' | '+safe_text(re.sub(r'\s+\d+ms$','',title[2:]))
+                        break
+                return detail[:280]
+            if FAILED_OTHER.match(line):
+                return safe_text(line)[:280]
+        return None
+
+
+def valid_alert(alert):
+    return (type(alert) is dict and set(alert)=={'stage','detail'}
+            and isinstance(alert['stage'],str) and alert['stage'] in TEST_PHASES
+            and isinstance(alert['detail'],str) and 0<len(alert['detail'])<=280
+            and alert['detail'].isprintable() and safe_text(alert['detail'])==alert['detail'])
+
+
 def read_failures(path, stage):
     """Stream the failing phase, including diagnostics preceding a long output tail."""
     if not path.is_file() or path.resolve()!=path:
@@ -198,6 +270,8 @@ def prune(base):
 
 
 def fetch(base,job):
+    if job.get('status')=='running' and valid_alert(job.get('alert')):
+        return ['First failure reported during '+job['alert']['stage']+' (still running). '+job['alert']['detail']]
     path=path_for(base,job)
     if (job['status'] not in ('failed','error') or not path.is_file() or path.is_symlink()
             or type(job.get('finished')) is not int or time.time()-job['finished']>RETAIN

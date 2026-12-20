@@ -68,6 +68,14 @@ class QueueTest(unittest.TestCase):
             job=matches[0]
             self.assertEqual(job['id'],key)
             self.assertIn(job['worker'],call('status',key))
+            alert=dict(stage='runtime',detail='test demo ... FAILED')
+            call('_alert',key,'0'*32,body=alert,ok=False)
+            call('_alert',key,job['lease'],body=dict(alert,detail='TOKEN=private'),ok=False)
+            self.assertEqual(call('_alert',key,job['lease'],body=alert),'saved')
+            self.assertEqual(call('_alert',key,job['lease'],body=dict(alert,detail='later')),'saved')
+            self.assertIn('test demo ... FAILED',call('logs',key))
+            self.assertIn('still running',call('inbox'))
+            call('ack',key,ok=False)
             result={'commit':sha,'status':'passed','summary':'stage=runtime, seconds=9'}
             self.assertEqual(call('_result',key,'0'*32,body=result),'stale')
             self.assertEqual(call('_result',key,job['lease'],body=result),'saved')
@@ -87,6 +95,13 @@ class QueueTest(unittest.TestCase):
             self.assertIn('local-check run auto-rust',call('run'))
             second=call('run','auto-rust').split()[0]
             self.assertEqual(json.loads(call('_poll',body=mac))['id'],second)
+            call('lint','--fail-fast',ok=False)
+            fast=call('test','--wake','--fail-fast').split()[0]
+            self.assertEqual(call('test').split()[0],fast)
+            self.assertEqual(call('_poll',body=mac),'null')
+            claim=json.loads(call('_poll',body=dict(mac,failFast=True)))
+            self.assertEqual(claim['id'],fast)
+            self.assertTrue(claim['failFast'])
 
 
 if __name__=='__main__':unittest.main()

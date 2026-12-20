@@ -211,6 +211,102 @@ class Worker(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
+    def test_cpu_headroom_and_pressure(self):
+        quota=runner.CpuPlan.quota
+        self.assertEqual(quota(12,.23,2200,3,1),2)
+        self.assertEqual(quota(4,.20,3000,2,2),1)
+        self.assertEqual(quota(12,.91,3000,1,2),1)
+        self.assertEqual(quota(12,.20,980,2,2),1)
+        for prior in (1,2):
+            self.assertEqual(quota(8,.74,1200,2,prior),prior)
+
+    def test_owned_container_only(self):
+        p=runner.CpuPlan()
+        job=dict(id='a'*16,name='opscheck-'+'e'*14)
+        ids=iter(['', '1'*64, '1'*64, '2'*64, '2'*64])
+        calls=[]
+        def engine(op,*args,**kw):
+            if op=='info':return '12'
+            if op=='ps':
+                self.assertIn('label='+runner.marker_for(self.root/job['id'],job['name']),args)
+                self.assertIn('name=^/?'+job['name']+'-js$',args)
+                return next(ids)
+            self.assertEqual(op,'update')
+            calls.append(args)
+        with patch.object(runner,'dc',side_effect=engine),patch.object(p,'utilization',return_value=.30), \
+                patch.object(runner.os,'cpu_count',return_value=12),patch.object(runner.os,'sched_getaffinity',return_value=range(12),create=True):
+            for free in [2048,2048,2048,2048,960]:
+                p.next=0
+                p.refresh([job],free)
+        self.assertEqual(calls,[('--cpus=2','1'*64),('--cpus=2','2'*64),('--cpus=1','2'*64)])
+
+    def test_incremental_test_failure(self):
+        path=self.root/'checks.log'
+        path.write_bytes(b'FAIL is mentioned in docs\nerror: expected\n> test /tmp/project/modules/module\n')
+        scan=reports.FirstFailure()
+        self.assertIsNone(scan.scan(path))
+        with path.open('ab') as f:f.write(b'\x1b[31msrc/a.test.ts (20 tests | 1 failed)')
+        self.assertIsNone(scan.scan(path))
+        with path.open('ab') as f:f.write('\x1b[0m\n  × sorts by name 12ms\n'.encode())
+        self.assertEqual(scan.scan(path),'Failed test file: modules/module/src/a.test.ts | sorts by name')
+        self.assertIsNone(scan.scan(path))
+        path.write_bytes('❯ a.test.js (1 test | 1 failed)\n × TOKEN=private\n'.encode())
+        self.assertNotIn('private',reports.FirstFailure().scan(path))
+        for line in ['FAIL test/demo.spec.ts','--- FAIL: TestDemo (0.1s)','FAILED test.py::test_it',
+                     'not ok 3 - name','test module::test_name ... FAILED']:
+            path.write_text(line+'\n')
+            self.assertTrue(reports.FirstFailure().scan(path))
+
+    def test_provisional_then_final_notice(self):
+        x=runner.Job(self.job)
+        x.stage='unit'
+        x.out.write_bytes(b'FAIL src/a.test.ts\n')
+        with patch.object(runner,'rpc',side_effect=[OSError(),'saved']) as rpc:
+            reader=reports.FirstFailure()
+            x.inspect_output(reader)
+            self.assertFalse(x.alert_sent)
+            x.retry_alert=0
+            x.inspect_output(reader)
+            x.inspect_output(reader)
+            self.assertEqual(rpc.call_count,2)
+            self.assertEqual(rpc.call_args.args[1],'_alert')
+        self.job['alert']=x.alert
+        notices.track(self.job,'one')
+        self.report('running')
+        self.assertEqual(self.watch('two'),(0,'',''))
+        code,_,note=self.watch()
+        self.assertEqual(code,2)
+        self.assertIn('still running',note)
+        self.assertNotIn('src/a.test.ts',note)
+        self.assertIn('src/a.test.ts',reports.fetch(self.root,self.job)[0])
+        self.assertEqual(self.watch(),(0,'',''))
+        self.report('failed')
+        self.assertIn('failed',self.watch()[2])
+        self.assertEqual(self.watch(),(0,'',''))
+
+    def test_fail_fast_stops_only_this_command_and_cleans(self):
+        x=runner.Job(dict(self.job,failFast=True))
+        def run(job,a,r):
+            job.cmd(job.name+'-js','unit','unused')
+        with patch.dict(runner.projects,demo={'profile':'auto'}),patch.object(runner,'grab'), \
+             patch('auto_runtime.execute',side_effect=run),patch.object(runner.sp,'Popen') as popen, \
+             patch.object(x,'clean') as clean,patch.object(runner,'rpc',return_value='saved') as rpc:
+            proc=popen.return_value
+            proc.poll.return_value=None
+            def timeout(timeout):
+                if timeout==10:return 0
+                popen.call_args.kwargs['stdout'].write(b'FAIL src/demo.test.js\n')
+                popen.call_args.kwargs['stdout'].flush()
+                raise subprocess.TimeoutExpired('unit',timeout)
+            proc.wait.side_effect=timeout
+            result=x.execute()
+            proc.kill.assert_called_once()
+            clean.assert_called_once()
+            self.assertEqual(result['status'],'failed')
+            self.assertIn('reason=fail_fast',result['summary'])
+            self.assertIn('demo.test.js',result['diagnostics'][0])
+            self.assertEqual(rpc.call_args.args[1],'_result')
+
     def test_layout_opt_in(self):
         job=dict(self.job,suite='layout',lease='e'*32)
         project={'profile':'npm'}
@@ -633,6 +729,12 @@ class PoolTests(unittest.TestCase):
 
     def poll(self,now=100,**kwargs):
         return self.w.poll(self.base,dict(self.data,**kwargs),self.projects,lambda:[self.job],lambda j:None,now)
+
+    def test_fail_fast_requires_capable_peer(self):
+        self.job.update(failFast=True)
+        self.assertIsNone(self.poll())
+        self.assertIsNone(self.poll(failFast=1))
+        self.assertTrue(self.poll(failFast=True)['failFast'])
 
     def test_takeover_only_after_lost_lease(self):
         a=self.poll()

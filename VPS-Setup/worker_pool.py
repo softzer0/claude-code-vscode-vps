@@ -15,6 +15,7 @@ def validate(data,projects):
         require(type(data[k]) is int and 0<=data[k]<=limit)
     require(1<=data['slots'] and isinstance(data['projects'],dict) and len(data['projects'])<=256)
     result={k:data[k] for k in ('worker','state','busy','slots','free')}
+    result['failFast']=data.get('failFast') is True
     result['projects']={}
     for name,info in data['projects'].items():
         if name not in projects or info.get('slug')!=projects[name]['slug']:continue
@@ -27,6 +28,7 @@ def validate(data,projects):
     return result
 
 def permits(peer,j):
+    if j.get('failFast') and not peer.get('failFast'):return 0
     suites=peer['projects'].get(j['project'],{})
     key='docker-auto' if re.fullmatch('docker-auto-[a-f0-9]{24}',j['suite']) else j['suite']
     if key.startswith('run-') and '_' in key:key=key.split('_')[0]+'_file'
@@ -66,6 +68,7 @@ def poll(base,data,projects,jobs,save,now=None):
     if low and not candidate:peer['state']='memory'
     if candidate:
         candidate.pop('progress',None)
+        candidate.pop('alert',None)
         candidate.update(status='running',worker=worker,route=worker.split('-')[0],lease=secrets.token_hex(16),
                          expires=now+LEASE,summary='claimed')
         save(candidate)
@@ -78,7 +81,7 @@ def poll(base,data,projects,jobs,save,now=None):
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(peer))
     os.replace(tmp,path)
-    if candidate:return {k:candidate[k] for k in ('id','project','suite','commit','lease','worker')}
+    if candidate:return {k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
     return None
 
 def describe(base,job=None):

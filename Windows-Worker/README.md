@@ -97,6 +97,7 @@ Claude chooses how soon each check should wake its conversation. Ordinary succes
 | In Claude's Bash tool | Effect |
 | --- | --- |
 | `local-check test` | Queue a check with grouped success delivery. |
+| `local-check test --fail-fast` | End this job when a recognized test failure appears. Also works with `check` and combines with `--wake`. |
 | `local-check build --wake` | Wake when this build finishes even if other work is pending. Use this flag with any supported suite. |
 | `local-check notify` | List outstanding subscriptions for this conversation. |
 | `local-check notify JOBID wake` | Prioritize this existing result without running another check. |
@@ -120,7 +121,15 @@ The scheduler checks the VPS at submission and again just before starting. A job
 
 Windows polls trusted SSH aliases and local requests. No incoming network port is needed. The scheduler uses the smaller of available Windows and Docker VM memory and forecasts additional consumption by active checks and the next job. It aims for **1024 MiB** free under expected load. The high estimate must still leave **524 MiB**, allowing 500 MiB for error. It allocates no reserved memory and leaves active jobs running if other applications consume more. These thresholds govern starts and cannot guarantee a minimum during execution.
 
-Estimates start from a project profile or JobMiB. The worker samples Docker container memory approximately every 30 seconds. It groups a job's containers, adds 20 percent or 256 MiB to observed peaks, and keeps six observations per project and suite. Two successful samples are needed to lower a starting estimate. Inspect `jobs` and `waitingForMemory` in Worker.ps1 Status. Up to three jobs run at once by default, with at least twelve seconds between starts. Change maxJobs in hosts.json from one to six. Main containers have one CPU and at most 5 GiB. Other [eligible workers](../mesh.md) can claim queued jobs when the PC is offline.
+Estimates start from a project profile or JobMiB. The worker samples Docker container memory approximately every 30 seconds. It groups a job's containers, adds 20 percent or 256 MiB to observed peaks, and keeps six observations per project and suite. Two successful samples are needed to lower a starting estimate. Inspect `jobs` and `waitingForMemory` in Worker.ps1 Status. Up to three jobs run at once by default, with at least twelve seconds between starts. Change maxJobs in hosts.json from one to six. Main containers start with one CPU and at most 5 GiB. Other [eligible workers](../mesh.md) can claim queued jobs when the PC is offline.
+
+Standalone workers review CPU headroom about every 25 seconds. On Windows, the worker can allow two CPUs per primary test container when CPU usage is below 70%, at least 1536 MiB is available and the engine has enough cores for all active jobs plus host headroom. It returns to one CPU at 85% usage, below 1024 MiB or during preview startup. Linux and macOS use load average and their own available memory estimates. This leaves test concurrency, memory limits, fixture containers and the development VPS limits unchanged. The spare memory shown to the queue also accounts for projected job growth.
+
+### First failure alerts
+
+During a long test run the worker looks for recognizable test failures, including Vitest and Jest file reports. It sends one early alert per job to each subscribed session. Use `local-check logs JOBID` to inspect the provisional failure. The final result still arrives separately and requires acknowledgement. Short runs, buffered output and unfamiliar formats may only produce a final result.
+
+Full runs continue by default. Use `--fail-fast` for a new diagnostic job when the first failure is enough, or `Worker.ps1 Submit -Project NAME -Suite test -FailFast` locally. This ends only the affected job and records a failed result with `reason=fail_fast`. Repeating a pending request keeps its original mode. Only upgraded workers can claim a fail-fast job.
 
 ## Time limits and cleanup
 

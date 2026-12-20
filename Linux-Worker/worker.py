@@ -58,6 +58,7 @@ def serve():
         for marker in r.state.glob('*/podman.pending'):
             if re.fullmatch('[0-9a-f]{16}',marker.parent.name):clean(marker.parent)
         task=None
+        cpu=r.CpuPlan()
         index=0
         last=0
         while True:
@@ -77,7 +78,9 @@ def serve():
                 peer.flush(r,hosts,live)
                 try:status,free=capacity()
                 except Exception:status,free='engine',0
-                if task:status='busy'
+                if task:
+                    cpu.refresh([{'id':job.j['id'],'name':job.name,'suite':job.j['suite']}],free)
+                    status='busy'
                 if hosts:
                     index=(index+1)%len(hosts)
                     ordered=hosts[index:]+hosts[:index]

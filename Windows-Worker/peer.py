@@ -37,11 +37,15 @@ def projects_for(r,host,kind):
     return roster
 
 def poll(r,host,kind,status,busy,slots,free,renew):
-    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind),'state':status,
+    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind),'state':status,'failFast':True,
           'busy':min(6,busy),'slots':slots,'free':min(16777216,max(0,int(free))),'renew':renew}
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if value is None:return None
     j={k:value[k] for k in ('project','suite','commit','id','lease','worker')}
+    if 'failFast' in value:
+        if value['failFast'] is not True or j['suite'] not in ('check','test'):
+            raise ValueError('Invalid fail-fast request')
+        j['failFast']=True
     j['host']=host
     key='docker-auto' if re.fullmatch('docker-auto-[a-f0-9]{24}',j['suite']) else j['suite']
     if key.startswith('run-') and '_' in key:key=key.split('_')[0]+'_file'

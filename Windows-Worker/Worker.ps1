@@ -4,6 +4,7 @@ param(
   [string]$Action='Status',
   [string]$Project,
   [string]$Suite='test',
+  [switch]$FailFast,
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias
 )
@@ -39,7 +40,9 @@ if($Action -eq 'Register'){
 }
 if($Action -eq 'Submit'){
   if(!$Project){throw 'Use -Project with a name from List.'}
-  & $python -B $scriptPath submit $Project $Suite
+  $flags=@()
+  if($FailFast){$flags+='--fail-fast'}
+  & $python -B $scriptPath submit $Project $Suite @flags
 }else{
   & $python -B $scriptPath $Action.ToLowerInvariant()
 }

@@ -45,6 +45,7 @@ def lint_command(pnpm):
  return 'if '+direct+'; then '+cmd+opts+'; else '+cmd+'; fi'
 def valid(j):
  if not isinstance(j,dict) or j.get('project') not in projects:return False
+ if 'failFast' in j and (j['failFast'] is not True or j.get('suite') not in ('test','check')):return False
  profile=projects[j['project']].get('profile','npm')
  if j.get('suite') in ('js','php') and profile!='fullstack' or j.get('suite')=='incident' and profile!='monorepo' or j.get('suite')=='typecheck' and profile in ['static-site','editor']:return False
  if j.get('suite')=='layout' and layout_settings(projects[j['project']]) is None:return False
@@ -213,6 +214,9 @@ def grab(j,archive):
 # A slow monorepo may stay productive for hours. A silent Docker client
 # alone is insufficient evidence of a stall.
 SLOW_STAGES={'unit','test','check','build','layout','targeted-tests','vitest','php','typecheck'}
+class FailFast(Exception):
+ pass
+
 class CheckLimit(Exception):
  def __init__(self,reason,limit,quiet):
   self.reason=reason;self.limit=int(limit);self.quiet=int(quiet)
@@ -235,6 +239,7 @@ class Watch:
   return elapsed,quiet
 
 def describe_error(err):
+ if isinstance(err,FailFast):return 'reason=fail_fast'
  if isinstance(err,CheckLimit):return f'reason={err.reason}, limit_s={err.limit}, quiet_s={err.quiet}'
  if isinstance(err,sp.TimeoutExpired):return 'reason=tool_timeout, limit_s='+str(int(err.timeout))
  if isinstance(err,sp.CalledProcessError):
@@ -244,6 +249,64 @@ def describe_error(err):
 
 def marker_for(folder,name):
  return 'dev.claude-checks.job='+folder.name+'-'+name
+
+class CpuPlan:
+ """Adjust only the primary test container. Admission and test fan-out stay independent."""
+ def __init__(self):
+  self.next=0;self.sample=None;self.applied={}
+ def utilization(self,cores):
+  if os.name!='nt':return os.getloadavg()[0]/cores
+  idle,kernel,user=(ctypes.c_ulonglong() for _ in range(3))
+  if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle),ctypes.byref(kernel),ctypes.byref(user)):
+   raise OSError('CPU counters unavailable')
+  old=self.sample
+  self.sample=(idle.value,kernel.value+user.value)
+  if old is None or self.sample[1]<=old[1]:return None
+  return 1-(idle.value-old[0])/(self.sample[1]-old[1])
+ @staticmethod
+ def quota(cores,busy,free,count,prior):
+  reserve=2 if cores>=6 else 1
+  if count*2>cores-reserve or free<RAM_TARGET or (busy is not None and busy>=.85):return 1
+  if busy is not None and busy<.70 and free>=RAM_TARGET+512:return 2
+  return prior
+ def refresh(self,entries,free,unknown=0):
+  now=time.monotonic()
+  if now<self.next:return
+  self.next=now+25
+  entries=list(entries)
+  if not entries:
+   self.applied.clear();self.sample=None;return
+  try:
+   host=len(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else os.cpu_count() or 1
+   busy=self.utilization(host)
+   if P(docker[0]).name=='podman':
+    engine=int(json.loads(dc('info','--format','json',timeout=5))['host']['cpus'])
+   else:engine=int(dc('info','--format','{{.NCPU}}',timeout=5))
+   cores=min(host,engine)
+   if stage_busy():free=0
+  except Exception:
+   cores,busy=1,1
+  seen={}
+  for item in entries:
+   if item.get('suite')=='layout' or item.get('suite','').startswith('docker-'):continue
+   name=item['name'];key=item['id']
+   if not re.fullmatch('opscheck-[a-f0-9]{14}',name) or not re.fullmatch('[a-f0-9]{16}',key):continue
+   try:
+    # Address the immutable ID after matching both the private job label and exact name.
+    cid=dc('ps','--no-trunc','--filter','label='+marker_for(state/key,name),
+           '--filter','name=^/?'+name+'-js$','--format','{{.ID}}',timeout=5)
+    if not re.fullmatch('[0-9a-f]{64}',cid):
+     item.pop('cpus',None);continue
+    prior=self.applied.get(cid)
+    target=self.quota(cores,busy,free,len(entries)+unknown,prior)
+    if target is None:continue
+    if prior!=target:
+     dc('update','--cpus='+str(target),cid,timeout=6)
+     log(key+' test CPU quota='+str(target))
+    seen[cid]=target;item['cpus']=target
+   except Exception:
+    item.pop('cpus',None)
+  self.applied=seen
 
 def release_owned(folder):
  """Retryable Windows Docker cleanup, scoped to a single recorded job."""
@@ -339,6 +402,25 @@ class Job:
   self.managed=P(docker[0]).name in ('docker.exe','docker')
   self.label=marker_for(self.folder,self.name)
   self.clock=time.monotonic();self.lastbeat=None;self.lastlocal=None;self.laststage=None
+  self.alert=None;self.alert_sent=False;self.retry_alert=0
+ def send_alert(self):
+  if self.j['host']=='local':return True
+  return rpc(self.j,'_alert',input=json.dumps(self.alert).encode(),timeout=8)=='saved'
+ def inspect_output(self,reader):
+  if self.alert_sent:return
+  if self.alert is None:
+   try:detail=reader.scan(self.out)
+   except OSError:return
+   if not detail:return
+   self.alert={'stage':self.stage,'detail':detail}
+   if self.j.get('failFast'):raise FailFast()
+  if time.monotonic()<self.retry_alert:return
+  self.retry_alert=time.monotonic()+30
+  try:
+   self.alert_sent=self.send_alert()
+   if self.alert_sent:log(self.j['id']+' first failure reported')
+  except (sp.SubprocessError,OSError,ValueError):
+   log(self.j['id']+' early alert deferred')
  def cpu(self,name):
   try:
    raw=dc('stats','--no-stream','--format','{{.CPUPerc}}',name,timeout=8)
@@ -351,7 +433,9 @@ class Job:
    self.lastlocal=now;self.laststage=self.stage
    try:
     path=self.folder/'progress.json';tmp=path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(dict(update,time=int(time.time()))));os.replace(tmp,path)
+    snapshot=dict(update,time=int(time.time()))
+    if self.alert:snapshot['alert']=self.alert
+    tmp.write_text(json.dumps(snapshot));os.replace(tmp,path)
    except OSError:pass
   if self.j['host']=='local' or self.lastbeat is not None and now-self.lastbeat<90:return
   self.lastbeat=now
@@ -368,14 +452,16 @@ class Job:
   with self.out.open('ab') as f:
    f.write(('\n--- '+phase+' ---\n').encode());f.flush()
    guard=Watch(time.monotonic(),self.out.stat().st_size,limit)
+   reader=failure_report.FirstFailure(guard.size) if phase in failure_report.TEST_PHASES else None
    proc=sp.Popen(docker+['exec','-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
    try:
     while True:
      try:
-      code=proc.wait(timeout=10)
+      code=proc.wait(timeout=3 if reader and self.j.get('failFast') else 10)
       break
      except sp.TimeoutExpired:
       elapsed,quiet=guard.tick(time.monotonic(),self.out.stat().st_size,lambda:self.cpu(name))
+      if reader:self.inspect_output(reader)
       self.progress(elapsed,quiet)
    finally:
     if proc.poll() is None:
@@ -560,7 +646,7 @@ class Job:
     if projects[j['project']].get('profile')=='fullstack' and j['suite'] in ['php','test','check']:self.php(a)
   except Exception as err:
    reason=describe_error(err)
-   self.status='failed' if isinstance(err,sp.CalledProcessError) and self.stage not in ['source','container','dependencies','composer','unpack','base-image','save-image','dependency-input','waiting-for-image'] else 'error'
+   self.status='failed' if isinstance(err,(sp.CalledProcessError,FailFast)) and self.stage not in ['source','container','dependencies','composer','unpack','base-image','save-image','dependency-input','waiting-for-image'] else 'error'
    with self.out.open('ab') as f:f.write(('\n'+type(err).__name__+' '+self.stage+' '+str(getattr(err,'returncode',''))+'\n').encode())
   finally:
    if self.clean() is False:
@@ -574,6 +660,9 @@ class Job:
   if reason:summary+=', '+reason
   failed=self.status in ('failed','error')
   rows=failure_report.extract(self.out,self.stage) if failed else []
+  if failed and self.alert:
+   rows=([self.alert['detail']]+rows)[:failure_report.MAX_ROWS]
+   while rows and not failure_report.valid(rows):rows.pop()
   hint=failure_report.summary_hint(rows)
   if self.out.exists():
    with self.out.open('rb') as stream:
@@ -612,20 +701,21 @@ def local_job(name,suite):
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
 def serve():
  import msvcrt
- f=(state/'dispatcher-v6.lock').open('a+b');f.seek(0)
+ f=(state/'dispatcher-v7.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
  # During a rolling upgrade, the previous worker may be draining a lengthy
  # check. Take over polling only after its loop has stopped. Count old jobs
  # against the same global limit until their results have landed.
  draining=[];previous=[]
- for old_lock in ('dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock','worker.lock','dispatcher.lock'):
+ for old_lock in ('dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock','worker.lock','dispatcher.lock'):
   if not (state/old_lock).exists():continue
   legacy=(state/old_lock).open('a+b');legacy.seek(0)
   previous.append(legacy)
   try:msvcrt.locking(legacy.fileno(),msvcrt.LK_NBLCK,1)
   except OSError:
    if not (state/'stop').exists() or not (state/'stop-v3').exists():sys.exit('Worker still active')
+   if old_lock=='dispatcher-v6.lock' and not (state/'stop-v6').exists():sys.exit('Worker still active')
    if old_lock=='dispatcher-v5.lock' and not (state/'stop-v5').exists():sys.exit('Worker still active')
    if old_lock=='dispatcher-v4.lock' and not (state/'stop-v4').exists():sys.exit('Worker still active')
    oldfile=state/'legacy-drain.json'
@@ -633,9 +723,9 @@ def serve():
    old=json.loads(oldfile.read_text())
    if time.time()-old['time']<20:sys.exit('Worker still polling')
    draining.extend(k for k in old['active'] if re.fullmatch('[0-9a-f]{16}',k))
-   if old_lock in ('dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock'):break
+   if old_lock in ('dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock'):break
  draining=list(dict.fromkeys(draining))
- plan=MemoryPlan();active={}
+ plan=MemoryPlan();active={};cpu=CpuPlan();inherited=set(draining)
  legacy_file=state/'legacy-drain.json'
  if draining and legacy_file.is_file():
   for entry in json.loads(legacy_file.read_text()).get('jobs',[]):
@@ -644,11 +734,11 @@ def serve():
     if type(entry.get('peak'))==int and 0<entry['peak']<=16384:
      active[entry['id']]['peak']=entry['peak']
  # Keep the legacy stop marker in place until the old executor finishes.
- (state/'stop-v6').unlink(missing_ok=True)
+ (state/'stop-v7').unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
  with cf.ThreadPoolExecutor(max_workers=6) as pool:
   jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
-  while not (state/'stop-v6').exists():
+  while not (state/'stop-v7').exists():
    try:
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
@@ -662,12 +752,15 @@ def serve():
     draining=[k for k in draining if not (state/k/'result.json').exists()]
     live=draining+[j.j['id'] for j in jobs.values()]
     for key in list(active):
-     if key not in live:plan.record(active.pop(key))
+     if key not in live:
+      item=active.pop(key)
+      if key not in inherited:plan.record(item)
     if not draining and legacy_file.exists():legacy_file.unlink(missing_ok=True)
     if time.monotonic()-lastcleanup>=600:
      lastcleanup=time.monotonic();housekeeping(live)
     plan.refresh(active.values())
     ram=mem()
+    cpu.refresh(active.values(),ram,len(live)-len(active))
     snapshot={'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait}
     (state/'status.tmp').write_text(json.dumps(snapshot))
@@ -732,8 +825,16 @@ if __name__=='__main__':
   (state/'stop-v4').touch()
   (state/'stop-v5').touch()
   (state/'stop-v6').touch()
+  (state/'stop-v7').touch()
  elif op=='submit':
-  j=local_job(*sys.argv[2:]);t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'])
+  args=sys.argv[2:]
+  fast=args[-1:]==['--fail-fast']
+  if fast:args=args[:-1]
+  j=local_job(*args)
+  if fast:
+   if j['suite'] not in ('test','check'):sys.exit('Use --fail-fast with test or check')
+   j['failFast']=True
+  t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'])
  elif op=='status':
   if (state/'status.json').exists():
    status=json.loads((state/'status.json').read_text());print(json.dumps(status))

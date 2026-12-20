@@ -48,6 +48,9 @@ def show(j,detail=False):
   summary='stage='+p['stage']+' elapsed='+str(p['elapsed'])+'s quiet='+str(p['quiet'])+'s'
   if age>240:summary+=' last-update='+str(age)+'s ago'
  print(j['id'],j['status'],j['project'],j['suite'],j['commit'],j.get('route','windows'),summary)
+ if j.get('failFast'):print('Fail-fast enabled')
+ if j['status']=='running' and j.get('alert'):
+  print('First failure reported, still running. Use local-check logs '+j['id'])
  if j.get('dockerFile'):print('Test file',j['dockerFile'])
  if j.get('targetFile'):print('Target',j['targetFile'])
  if detail and j.get('worker'):print('Worker',j['worker'])
@@ -62,6 +65,8 @@ def receipt(j):
  except OSError:print('Notification unavailable. Use local-check status '+j['id'])
  show(j)
 cmd=sys.argv[1] if len(sys.argv)>1 else 'status'
+fail_fast=cmd in ('test','check') and '--fail-fast' in sys.argv[2:]
+if fail_fast:sys.argv.remove('--fail-fast')
 scan_sha=None
 target=None
 if cmd=='run':
@@ -145,7 +150,7 @@ if cmd=='notify':
  notices.configure(sys.argv[2:])
  sys.exit(0)
 if cmd in ('test','check','lint','typecheck','build','js','php','incident','layout'):
- if sys.argv[2:] not in ([],['--wake']):stop('Usage: local-check SUITE [--wake]')
+ if sys.argv[2:] not in ([],['--wake']):stop('Usage: local-check SUITE [--wake] [--fail-fast for check or test]')
  if sys.argv[2:] and not os.environ.get('CLAUDE_CODE_SESSION_ID'):stop('Use --wake inside the submitting Claude session.')
 if cmd=='layout-config':
  if len(sys.argv)!=5:stop('Use the Windows layout registration tool.')
@@ -179,13 +184,14 @@ elif cmd=='_claim':
  with locked():
   pending=[j for j in jobs() if j['status'] in ['queued','running']]
   j=pending[0] if pending else None
-  j=next((q for q in pending if (q['status']=='queued' or q.get('expires',0)<time.time()) and q.get('delay',0)<time.time()),None)
+  j=next((q for q in pending if not q.get('failFast') and (q['status']=='queued' or q.get('expires',0)<time.time()) and q.get('delay',0)<time.time()),None)
   if j:
    j.pop('progress',None)
+   j.pop('alert',None)
    j.update(status='running',route='windows',lease=secrets.token_hex(16),expires=int(time.time())+7200)
    save(j);print(json.dumps(dict(public(j),lease=j['lease'])))
   else:print('null')
-elif cmd in ['_archive','_result','_heartbeat','_release']:
+elif cmd in ['_archive','_result','_heartbeat','_release','_alert']:
  with locked():
   j=check_id(sys.argv[2])
   if j['status']!='running' or j.get('lease')!=sys.argv[3]:
@@ -193,17 +199,27 @@ elif cmd in ['_archive','_result','_heartbeat','_release']:
     print('saved' if j.get('lease')==sys.argv[3] and j['status'] in notices.FINAL else 'stale')
     sys.exit(0)
    stop('Stale job')
+  if cmd=='_alert':
+   raw=sys.stdin.buffer.read(4097)
+   if len(raw)>4096:stop('Oversized alert')
+   alert=json.loads(raw)
+   if not failure_report.valid_alert(alert):stop('Invalid alert')
+   if 'alert' not in j:
+    j['alert']=alert
+    save(j)
+   print('saved')
   if cmd=='_result':
    result=json.loads(sys.stdin.buffer.read(failure_report.MAX_WIRE))
    if result['commit']!=j['commit'] or result['status'] not in ['passed','failed','error','no-tests']:stop('Invalid result')
    if not re.fullmatch(r'[a-zA-Z0-9 .,=/:_-]{1,750}',result['summary']):stop('Invalid summary')
    j.update(status=result['status'],summary=result['summary'],finished=int(time.time()))
+   j.pop('alert',None)
    failure_report.store(base,j,result.get('diagnostics',[]))
    failure_report.prune(base)
    save(j);print('saved')
   if cmd=='_release':
    j.update(status='queued',delay=int(time.time())+15,summary='waiting for capacity')
-   for field in ('worker','progress','lease','expires'):j.pop(field,None)
+   for field in ('worker','progress','lease','expires','alert'):j.pop(field,None)
    save(j)
   if cmd=='_heartbeat':
    body=sys.stdin.buffer.read(512)
@@ -248,9 +264,12 @@ else:
  with locked():
   queue=[j for j in jobs() if j['status'] in ['queued','running']]
   for j in queue:
-   if (name,sha,cmd)==(j['project'],j['commit'],j['suite']):receipt(j);sys.exit(0)
+   if (name,sha,cmd)==(j['project'],j['commit'],j['suite']):
+    if bool(j.get('failFast'))!=fail_fast:print('Existing job retained its original failure mode.',file=sys.stderr)
+    receipt(j);sys.exit(0)
   if len(queue)>=20:stop('Queue full. Cancel unneeded queued jobs.')
   j=dict(id=secrets.token_hex(8),created=int(time.time()),project=name,commit=sha,suite=cmd,folder=str(path),status='queued')
+  if fail_fast:j['failFast']=True
   if target:j['targetFile']=target
   if cmd.startswith('docker-') and scan_sha is not None and selected_paths:j['dockerFile']=selected_paths[0]
   scheduler.submit(j,queue,save)

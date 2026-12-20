@@ -37,6 +37,7 @@ The worker pulls committed source over SSH. Your branch can stay local to the de
 | Need | Command in the remote checkout |
 | --- | --- |
 | Prioritize an independent result | `local-check build --wake` |
+| Stop a new run on its first recognized test failure | `local-check test --fail-fast` or `local-check check --fail-fast` |
 | Inspect a failure | `local-check logs JOBID` |
 | Review missed results | `local-check inbox` |
 | Mark a reviewed result as read | `local-check ack JOBID` |

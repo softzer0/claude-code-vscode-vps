@@ -226,6 +226,8 @@ def compact(job):
     if not all(re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',s) for s in parts):
         raise ValueError('Invalid job labels')
     summary=job.get('summary','')
+    if job['status']=='running' and job.get('alert'):
+        parts.append('first failure, still running. local-check logs '+job['id'])
     if job['status'] in ('failed','error'):
         for key in ('stage','reason','failed','seconds'):
             hit=re.search(r'(?:^|, )'+key+r'=([a-zA-Z0-9_/-]{1,32})(?:,|$)',summary)
@@ -247,10 +249,12 @@ def collect(folder):
                 ready.append((job['status'],compact(job),item,early))
             else:
                 pending=True
+                if job['status']=='running' and job.get('alert') and not item.with_suffix('.alerted').exists():
+                    ready.append(('alert',compact(job),item,early))
         except (OSError,ValueError,KeyError,TypeError):
             continue
     if pending:
-        ready=[r for r in ready if r[0] in ('failed','error') or r[3] and r[0]!='cancelled']
+        ready=[r for r in ready if r[0] in ('alert','failed','error') or r[3] and r[0]!='cancelled']
     return ready,pending
 
 
@@ -263,11 +267,17 @@ def deliver(ready, event, wake):
     note='local-check '+ ' | '.join(msg for _,msg,_,_ in ready)
     if wake:
         # asyncRewake uses exit 2 for any wake, including a successful check.
-        print(note+'. Resume work unblocked by these commits.',file=sys.stderr,flush=True)
+        action=' Review the failure now. Wait for final status before ack.' if any(r[0]=='alert' for r in ready) else ' Resume work unblocked by these commits.'
+        print(note+'.'+action,file=sys.stderr,flush=True)
     else:
         print(json.dumps({'hookSpecificOutput':{'hookEventName':event,'additionalContext':note}}),flush=True)
-    for _,_,item,_ in ready:
-        item.unlink(missing_ok=True)
+    for status,_,item,_ in ready:
+        if status=='alert':
+            # The final result still needs its normal wake, receipt and explicit ack.
+            item.with_suffix('.alerted').touch(mode=0o600)
+        else:
+            item.with_suffix('.alerted').unlink(missing_ok=True)
+            item.unlink(missing_ok=True)
 
 
 def watch(session,event,wait=86400):
@@ -280,6 +290,12 @@ def watch(session,event,wait=86400):
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
+            # A pre-upgrade watcher may still hold the final-result lock.
+            with editing(folder):
+                alerts=[r for r in collect(folder)[0] if r[0]=='alert']
+                if alerts:
+                    deliver(alerts,event,True)
+                    return 2
             return 0
         end=time.monotonic()+wait
         while True:

@@ -10,6 +10,20 @@ runner.docker=['/usr/bin/podman','--remote=false']
 base=pathlib.Path.home()/'.local/state/claude-checks'
 
 class LocalJob(runner.Job):
+    def send_alert(self):
+        if self.j['host']!='local':return super().send_alert()
+        if not failure_report.valid_alert(self.alert):return False
+        path=base/(self.j['id']+'.json')
+        with (base/'.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            current=json.loads(path.read_text())
+            if current.get('lease')!=self.j['lease'] or current.get('route')!='vps' or current['status']!='running':
+                return False
+            current.setdefault('alert',self.alert)
+            with tempfile.NamedTemporaryFile(dir=base,delete=False) as f:f.write(json.dumps(current).encode())
+            os.replace(f.name,path)
+        return True
+
     def start(self,net):
         n=self.name+'-js'
         cpu='1'
@@ -22,7 +36,7 @@ class LocalJob(runner.Job):
              'VITEST_MAX_WORKERS=1','TURBO_CONCURRENCY=1','RAYON_NUM_THREADS=1','TURBO_TELEMETRY_DISABLED=1',
              'ASTRO_TELEMETRY_DISABLED=1','GIT_TERMINAL_PROMPT=0','npm_config_audit=false','npm_config_fund=false',
              'NODE_OPTIONS=--max-old-space-size='+str(self.cost*3//4)]
-        runner.dc('run','-d','--init','--name',n,*opts,*[v for s in env for v in ('-e',s)],
+        runner.dc('run','-d','--init','--name',n,'--label',self.label,*opts,*[v for s in env for v in ('-e',s)],
                   'docker.io/library/node:24-bookworm','-ec','mkdir -p /tmp/runner /tmp/project; exec sleep 3600',timeout=240)
         return n
 
@@ -80,6 +94,7 @@ def main():
         current=json.loads(path.read_text())
         if current.get('lease')!=j['lease'] or current['status']!='running' or current.get('route')!='vps':return
         if not result or result['status']=='error':
+            current.pop('alert',None)
             current.update(route='windows',status='queued',summary='VPS capacity or container unavailable')
         else:
             rows=result.pop('diagnostics',[])
