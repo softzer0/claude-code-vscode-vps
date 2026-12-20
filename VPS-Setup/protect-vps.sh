@@ -37,6 +37,7 @@ cfg=home/'.claude/settings.json'
 machine=home/'.vscode-server/data/Machine/settings.json'
 wrapper=home/'.local/bin/claude-limited'
 guard=home/'.local/bin/claude-check-guard'
+usage=home/'.local/bin/claude-usage'
 policy=home/'.claude/CLAUDE.md'
 unit=home/'.config/systemd/user/claudedev.slice'
 def read(p):
@@ -54,7 +55,7 @@ def put(p,text,mode=0o600):
 settings=json.loads(read(cfg) or '{}')
 vscode=json.loads(read(machine) or '{}')
 if vscode.get('claudeCode.claudeProcessWrapper') not in [None,'',str(wrapper)]:raise SystemExit('Existing Claude wrapper. Review before continuing.')
-for p in [guard,unit,wrapper]:
+for p in [guard,unit,wrapper,usage]:
  if p.exists() and 'Claude development guard' not in read(p):raise SystemExit('Existing custom file: '+str(p))
 put(unit,f'''[Unit]
 Description=Claude development guard for Claude Code
@@ -77,6 +78,9 @@ import base64
 guard_src=base64.b64decode('INSERT_GUARD_BASE64',validate=True).decode()
 compile(guard_src,'guard','exec')
 put(guard,guard_src,0o700)
+usage_src=base64.b64decode('INSERT_USAGE_BASE64',validate=True).decode()
+compile(usage_src,'claude-usage','exec')
+put(usage,usage_src,0o700)
 hooks=settings.setdefault('hooks',{})
 pre=hooks.setdefault('PreToolUse',[])
 command='"$HOME/.local/bin/claude-check-guard"'
@@ -86,6 +90,9 @@ if not owned:
 for hook in owned:
  if hook.get('timeout') in (None,5):hook['timeout']=15
 startup=hooks.setdefault('SessionStart',[])
+hint='"$HOME/.local/bin/claude-usage" --cached'
+if not any(h.get('command')==hint for group in startup for h in group.get('hooks',[])):
+ startup.append({'hooks':[{'type':'command','command':hint,'timeout':5}]})
 if not any('.local/bin' in h.get('command','') and 'CLAUDE_ENV_FILE' in h.get('command','') for g in startup for h in g.get('hooks',[])):
  startup.append({'hooks':[{'type':'command','command':"""if [ -n "$CLAUDE_ENV_FILE" ]; then printf '%s\\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$CLAUDE_ENV_FILE"; fi"""}]})
 instructions=read(policy)
@@ -101,7 +108,7 @@ For authorized work, review the diff and commit your own intended changes on the
 Use a sound reversible default when available, record the decision and report it. Ask briefly with a recommendation only for material unresolved product or security decisions, scope or release changes, weakening safeguards, new spending, irreversible account actions, acting publicly as the user, other people's processes or machine settings, or required user-only consent. Keep working on independent tasks while awaiting a decision. Never bypass approval or safety controls.
 <!-- /claude-development-workflow -->
 """
-for label in ('claude-local-tests','claude-development-workflow'):
+for label in ('claude-local-tests','claude-development-workflow','claude-plan-usage'):
  start,end='<!-- '+label+' -->','<!-- /'+label+' -->'
  section=managed[managed.index(start):managed.index(end)+len(end)]
  if start in instructions or end in instructions:

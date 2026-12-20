@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$HOME"
 export PATH="$HOME/.local/bin:$PATH"
 test -x "$HOME/.local/bin/local-check"
+test -x "$HOME/.local/bin/claude-usage"
+claude-usage --cached >/dev/null
 test -f "$HOME/.local/share/claude-checks/worker_pool.py"
 local-check workers
 test -x "$HOME/.local/bin/local-stage"
@@ -17,6 +19,11 @@ python3 - <<'PY'
 import os,pathlib,json,subprocess,re,shutil
 home=pathlib.Path.home()
 policy=(home/'.claude/CLAUDE.md').read_text()
+hooks=json.loads((home/'.claude/settings.json').read_text()).get('hooks',{})
+if ('<!-- claude-plan-usage -->' not in policy or
+    not any(h.get('command')=='"$HOME/.local/bin/claude-usage" --cached'
+            for g in hooks.get('SessionStart',[]) for h in g.get('hooks',[]))):
+ raise SystemExit('Missing usage instructions or SessionStart hint. Run Guard.')
 for key in ['local-check inbox','local-check ack JOBID','local-check docker NAME','local-check logs JOBID','local-format --organize-imports','rerun the failed check yourself']:
  if key not in policy:raise SystemExit('Missing global instructions. Run Guard, Relay and Formatter.')
 if 'docker-config' not in (home/'.local/bin/local-check').read_text():

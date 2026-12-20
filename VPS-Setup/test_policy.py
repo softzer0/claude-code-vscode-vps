@@ -36,6 +36,9 @@ class Policy(unittest.TestCase):
             self.assertIn('product or security decisions',result)
             self.assertIn('rerun the failed check yourself',result)
             self.assertIn('local-check docker NAME',result)
+            self.assertEqual(result.count('<!-- claude-plan-usage -->'),1)
+            self.assertIn('claude-usage',result)
+            self.assertIn('five-hour and seven-day',result)
             self.assertNotIn('Ask before committing',result)
             self.assertEqual(result.count('<!-- claude-development-workflow -->'),1)
             if initial:self.assertIn('User notes',result)
@@ -43,6 +46,7 @@ class Policy(unittest.TestCase):
             self.assertEqual(render(extra),extra)
         self.assertNotIn('Ask before committing',(root/'queue.py').read_text())
         with self.assertRaises(SystemExit):render('Unmatched <!-- claude-local-tests -->')
+        with self.assertRaises(SystemExit):render('Unmatched <!-- claude-plan-usage -->')
 
     def test_global_policy_refresh(self):
         import tempfile

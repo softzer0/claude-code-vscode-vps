@@ -48,6 +48,18 @@ Choose a passphrase for the new key and load it when prompted. Only the public k
 
 If setup stops after account creation, keep the administrator session open. Check `ssh example-dev id` and ensure only claudedev appears. Load the new key with `ssh-add "$HOME\.ssh\example-dev-ed25519"` if needed. After resolving the error, resume with `.\Setup-Vps.ps1 -SshAlias $target -Step Base` and `..\Windows-Worker\Worker.ps1 Register -SshAlias $target`. Never grant sudo or Docker access to resolve a guard failure.
 
+### Claude plan usage
+
+After signing in to Claude Code in VS Code, run `claude-usage` in the remote terminal to see the shared five-hour and weekly balances, UTC resets and suggested pace. The Guard step installs this command and the global instructions. Rerun Guard to update an existing dedicated account. SessionStart reads only the local cache and asks Claude to check when needed.
+
+The command uses the official remote extension's bundled binary and its experimental `get_usage` request. It sends no chat prompt. A private cache is shared for up to five minutes per Linux login and expires at reset. Unsupported logins, insufficient memory or an incompatible extension can leave limits unknown. Compare with `/usage` in VS Code. No timer runs and no wake schedule changes.
+
+The helper divides each remaining window equally among active interactive sessions on this machine. It counts the calling session, live parents marked busy in the last 15 minutes and live parents with messages in the last three minutes, including their subagents. It checks process start times and recent transcript tails locally. It never stores messages. A parent and its agents take one share together. Other machines sharing the same login are outside the count.
+
+Conserve when either per-session share is at most 20 percentage points or the remaining account percentage falls below 65% of the remaining time percentage. At five points or less per session, checkpoint before optional work. These are advisory defaults.
+
+On Windows, run `python -I .\VPS-Setup\claude-usage.py` from the checkout with the official VS Code extension installed. This is an on-demand command with no scheduler. With a custom gateway, `--subscription` explicitly inspects the separate saved Claude.ai login. Its balance does not determine the gateway's budget.
+
 ### GitHub for private repositories
 
 Run this once per Linux login if needed. This uses [GitHub CLI sign-in](https://cli.github.com/manual/gh_auth_login) and [configures Git over HTTPS](https://cli.github.com/manual/gh_auth_setup-git). An existing active account is reused. Confirm the printed identity. No test commits or pushes are required.

@@ -50,6 +50,8 @@ foreach ($name in $selected) {
   if ($name -eq 'Guard') {
     $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
     $scriptText=$scriptText.Replace('INSERT_GUARD_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook)))
+    $usage=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'claude-usage.py')).Replace([string][char]13,'')
+    $scriptText=$scriptText.Replace('INSERT_USAGE_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($usage)))
   }
   if ($name -eq 'Formatter') {
     $source=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'local-format.py')).Replace("`r","")

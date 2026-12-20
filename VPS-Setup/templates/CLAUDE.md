@@ -27,3 +27,16 @@ For Biome 2 `assist/source/organizeImports`, preview `local-format --organize-im
 
 The shared slot waits up to 60 seconds for at least 768 MiB of available host RAM, account headroom, CPU, disk and low pressure. Each run is capped at 128 MiB and 10 seconds. On timeout read the reported reason and continue independent work. Avoid retry loops. No pending edit survives a timeout.
 <!-- /claude-single-format -->
+
+<!-- claude-plan-usage -->
+## Pace work against the shared Claude plan
+
+Use `claude-usage` at start, resume or wake unless SessionStart supplied a fresh reading. Recheck before a large task or delegation, after a reset, and about every 15 minutes during sustained work. Avoid polling. Both the five-hour and seven-day percentages are **remaining** across all sessions on this account. Compare both with the time until their UTC resets and follow the tighter constraint.
+
+Budget only your equal share of **each** remaining window across active sessions here. Recheck when another session starts or finishes. The helper counts an active parent and its agents once. Its shares are planning estimates, never a fresh allowance on every call. Account for any known activity on other machines separately.
+
+- Normal means continue the approved plan within the existing resource limits.
+- Conserve means focus on one priority at a time, keep context and replies short, avoid parallel agents and batch worker results.
+- Checkpoint means finish the smallest safe step, record the commit, pending checks and next action, and defer optional work. Recheck on the next wake or request. Do not assume a reset schedules a wake.
+- Unknown means use conservative pacing with any valid window. Never assume a missing limit is full or exhausted. Keep required tests, reviews and safety gates in every mode.
+<!-- /claude-plan-usage -->
