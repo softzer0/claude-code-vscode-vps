@@ -20,6 +20,13 @@ import os,pathlib,json,subprocess,re,shutil
 home=pathlib.Path.home()
 policy=(home/'.claude/CLAUDE.md').read_text()
 hooks=json.loads((home/'.claude/settings.json').read_text()).get('hooks',{})
+guard=home/'.local/bin/claude-check-guard'
+if ('<!-- claude-github-watchers -->' not in policy or not os.access(guard,os.X_OK)
+    or 'def reserve_watch(' not in guard.read_text()
+    or not any('Bash' in g.get('matcher','').split('|')
+               and any(h.get('command')=='"$HOME/.local/bin/claude-check-guard"' for h in g.get('hooks',[]))
+               for g in hooks.get('PreToolUse',[]))):
+ raise SystemExit('Missing GitHub watcher guard. Run Guard.')
 if ('<!-- claude-plan-usage -->' not in policy or
     not any(h.get('command')=='"$HOME/.local/bin/claude-usage" --cached'
             for g in hooks.get('SessionStart',[]) for h in g.get('hooks',[]))):

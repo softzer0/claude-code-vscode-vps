@@ -9,6 +9,63 @@ root=Path(__file__).resolve().parent
 size=runpy.run_path(str(root/'resource-budget.py'))['size']
 
 class Policy(unittest.TestCase):
+    def test_guard_scopes_watcher_permissions_and_preserves_settings(self):
+        from fnmatch import fnmatchcase
+        import guard as hook
+        import io
+        setup=(root/'protect-vps.sh').read_text(encoding='utf8')
+        block=setup[setup.index('def allow_watchers('):setup.index('pre=hooks.setdefault')]
+        path='/home/sample/.local/bin/claude-check-guard'
+        settings={'permissions':{'allow':['Bash(git status)'],'ask':['Bash(ssh *)'],
+                                 'deny':['Bash(gh auth *)']},'autoMode':{'classifyAllShell':True}}
+        before=json.loads(json.dumps(settings))
+        env=dict(guard=path,settings=settings)
+        for _ in range(2):exec(block,env)
+        rules=settings['permissions']['allow'][1:]
+        self.assertEqual(len(set(rules)),4)
+        self.assertEqual(len(rules),4)
+        note=settings['autoMode']['allow'][-1]
+        self.assertEqual(settings['autoMode']['allow'],['$defaults',note])
+        for part in ('node ~/.local/bin/watch-github.mjs','python3 -I -B -S '+path+' --wait-watch',
+                     '--except LOGIN','--wake-on LOGIN','127.0.0.1','read-only catch-up'):
+            self.assertIn(part,note)
+        before['autoMode']['allow']=['$defaults',note]
+        before['permissions']['allow'].extend(rules)
+        self.assertEqual(before,settings)
+        def permits(cmd):return any(fnmatchcase('Bash('+cmd+')',r) for r in rules)
+        prefix='node ~/.local/bin/watch-github.mjs --repo demo/project'
+        for flag in ['--except','--wake-on']:
+            command=prefix+' '+flag+' alice'
+            self.assertTrue(permits(command))
+            request=dict(tool_name='Bash',tool_input=dict(command=command,run_in_background=True))
+            output=io.StringIO()
+            with patch.object(sys,'platform','linux'),patch.object(hook.os.path,'abspath',return_value=path), \
+                 patch.object(hook,'watch_reason',return_value=None),patch('sys.stdin',io.StringIO(json.dumps(request))), \
+                 patch('sys.stdout',output):
+                hook.main()
+            rewritten=json.loads(output.getvalue())['hookSpecificOutput']['updatedInput']['command']
+            self.assertTrue(permits(rewritten))
+            self.assertIn('--wait-watch --repo demo/project '+flag+' alice',rewritten)
+        for cmd in ['node other.js','gh webhook forward --repo demo/project','python3 -c pass',
+                    prefix,prefix.replace('~/.local/bin','scripts')+' --except alice',
+                    'python3 -I -B -S '+path+' --repo demo/project --except alice']:
+            self.assertFalse(permits(cmd))
+        scoped={}
+        env['allow_watchers'](scoped,path,('demo/project --except alice',))
+        self.assertEqual(len(scoped['permissions']['allow']),2)
+        self.assertIn('--repo demo/project --except alice',scoped['autoMode']['allow'][-1])
+        self.assertNotIn('OWNER/REPO',scoped['autoMode']['allow'][-1])
+        for initial in (['$defaults','Keep this'],['Custom only'],[]):
+            custom={'autoMode':{'allow':initial.copy(),'environment':['Private project'],
+                                'hard_deny':['Keep this restriction']}}
+            snapshot=json.loads(json.dumps(custom['autoMode']))
+            for _ in range(2):env['allow_watchers'](custom,path)
+            snapshot['allow'].append(note)
+            self.assertEqual(snapshot,custom['autoMode'])
+        for invalid in [{'permissions':[]},{'permissions':{'allow':'Bash'}},
+                        {'autoMode':False},{'autoMode':{'allow':'Always'}},{'autoMode':{'allow':[{}]}}]:
+            with self.assertRaises(SystemExit):env['allow_watchers'](invalid,path)
+
     def test_browser_companion(self):
         self.assertEqual(scheduler.budget('demo','layout'),0)
         self.assertEqual(scheduler.budget('demo','docker-runtime'),0)
@@ -30,7 +87,8 @@ class Policy(unittest.TestCase):
             env={'policy':'CLAUDE.md','read':lambda p:text,'put':lambda p,s:changes.append(s)}
             exec(compile(code,'guard-policy','exec'),env)
             return changes[0]
-        for initial in ['', 'User notes\n<!-- claude-local-tests -->\nAsk before committing or pushing.\n<!-- /claude-local-tests -->\n']:
+        old_watch='User notes\n<!-- claude-github-watchers -->\nOld watcher policy\n<!-- /claude-github-watchers -->\n'
+        for initial in ['', old_watch, 'User notes\n<!-- claude-local-tests -->\nAsk before committing or pushing.\n<!-- /claude-local-tests -->\n']:
             result=render(initial)
             self.assertIn('commit your own intended changes',result)
             self.assertIn('product or security decisions',result)
@@ -41,6 +99,21 @@ class Policy(unittest.TestCase):
             self.assertIn('five-hour and seven-day',result)
             self.assertIn('pacing disabled',result)
             self.assertEqual(result.count('<!-- claude-bounded-search -->'),1)
+            self.assertEqual(result.count('<!-- claude-github-watchers -->'),1)
+            self.assertIn('one background GitHub watcher per repository',result)
+            self.assertEqual(result.count('gh extension install cli/gh-webhook'),1)
+            self.assertIn('one forwarder per repository across sessions',result)
+            self.assertIn('Webhooks > Read and write',result)
+            self.assertIn('Never expand token scopes',result)
+            self.assertIn('node ~/.local/bin/watch-github.mjs --repo',result)
+            self.assertIn('only while disconnected',result)
+            self.assertIn('one catch-up',result)
+            self.assertIn('restart its own forwarder with backoff',result)
+            self.assertIn('Restart your own watcher once only',result)
+            self.assertIn('Verify a live connection or delivery',result)
+            self.assertIn('without adding a separate polling loop',result)
+            self.assertIn('After each gap, check assigned issues and PRs',result)
+            self.assertNotIn('Old watcher policy',result)
             self.assertNotIn('Ask before committing',result)
             self.assertEqual(result.count('<!-- claude-development-workflow -->'),1)
             if initial:self.assertIn('User notes',result)
@@ -49,6 +122,17 @@ class Policy(unittest.TestCase):
         self.assertNotIn('Ask before committing',(root/'queue.py').read_text())
         with self.assertRaises(SystemExit):render('Unmatched <!-- claude-local-tests -->')
         with self.assertRaises(SystemExit):render('Unmatched <!-- claude-plan-usage -->')
+
+    def test_guard_installs_managed_watcher(self):
+        setup=(root/'protect-vps.sh').read_text(encoding='utf8')
+        source=(root/'watch-github.mjs').read_bytes()
+        install=setup[setup.index('watcher_src='):setup.index('usage_src=')]
+        rendered=install.replace('INSERT_WATCHER_BASE64',base64.b64encode(source).decode())
+        write=[]
+        exec(rendered,dict(base64=base64,watcher='watcher',put=lambda *args:write.append(args)))
+        self.assertEqual(write,[('watcher',source.decode(),0o700)])
+        self.assertIn('INSERT_WATCHER_BASE64',(root/'Setup-Vps.ps1').read_text())
+        self.assertIn('Claude development guard',source.decode())
 
     def test_global_policy_refresh(self):
         import tempfile

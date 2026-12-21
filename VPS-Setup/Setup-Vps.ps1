@@ -48,6 +48,8 @@ foreach ($name in $selected) {
     $scriptText=$scriptText.Replace('INSERT_POLICY_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($policy)))
   }
   if ($name -eq 'Guard') {
+    $watcher=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'watch-github.mjs')).Replace([string][char]13,'')
+    $scriptText=$scriptText.Replace('INSERT_WATCHER_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($watcher)))
     $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
     $scriptText=$scriptText.Replace('INSERT_GUARD_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook)))
     $usage=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'claude-usage.py')).Replace([string][char]13,'')

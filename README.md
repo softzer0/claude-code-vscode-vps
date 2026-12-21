@@ -51,6 +51,7 @@ The inbox, acknowledgement and follow commands use the active Claude Code sessio
 
 - [VPS provisioning](VPS-Setup/README.md) creates a dedicated development account, sets resource limits and installs the queue, hooks and shared instructions.
 - [Worker pool](mesh.md) connects Windows, Linux and macOS machines over outbound SSH. A worker can serve several development hosts.
+- [GitHub watcher limits](VPS-Setup/README.md#github-watcher-limits) keep background monitoring within the VPS budget while allowing one-shot issue, PR and CI queries.
 - [Runtimes](RUNTIMES.md) handle first-run setup and support operator-defined images for other toolchains.
 - [Browser helper](SSH-Browser-Sign-In/SETUP.md) supports interactive sign-in from a Remote SSH workspace.
 - [Project previews](Windows-Worker/project-previews/README.md) run approved previews on Windows.

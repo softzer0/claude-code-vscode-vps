@@ -37,6 +37,7 @@ cfg=home/'.claude/settings.json'
 machine=home/'.vscode-server/data/Machine/settings.json'
 wrapper=home/'.local/bin/claude-limited'
 guard=home/'.local/bin/claude-check-guard'
+watcher=home/'.local/bin/watch-github.mjs'
 usage=home/'.local/bin/claude-usage'
 policy=home/'.claude/CLAUDE.md'
 unit=home/'.config/systemd/user/claudedev.slice'
@@ -55,7 +56,7 @@ def put(p,text,mode=0o600):
 settings=json.loads(read(cfg) or '{}')
 vscode=json.loads(read(machine) or '{}')
 if vscode.get('claudeCode.claudeProcessWrapper') not in [None,'',str(wrapper)]:raise SystemExit('Existing Claude wrapper. Review before continuing.')
-for p in [guard,unit,wrapper,usage]:
+for p in [guard,unit,wrapper,usage,watcher]:
  if p.exists() and 'Claude development guard' not in read(p):raise SystemExit('Existing custom file: '+str(p))
 put(unit,f'''[Unit]
 Description=Claude development guard for Claude Code
@@ -78,10 +79,44 @@ import base64
 guard_src=base64.b64decode('INSERT_GUARD_BASE64',validate=True).decode()
 compile(guard_src,'guard','exec')
 put(guard,guard_src,0o700)
+watcher_src=base64.b64decode('INSERT_WATCHER_BASE64',validate=True).decode()
+put(watcher,watcher_src,0o700)
 usage_src=base64.b64decode('INSERT_USAGE_BASE64',validate=True).decode()
 compile(usage_src,'claude-usage','exec')
 put(usage,usage_src,0o700)
 hooks=settings.setdefault('hooks',{})
+# The permission check can see either the requested command or the guard's
+# rewritten input. Keep both rules bound to a fixed script and actor filter.
+def allow_watchers(settings,guard,filters=None):
+ import re
+ if not re.fullmatch(r'/[\w./-]+',str(guard)):
+  raise SystemExit('Unexpected guard path for watcher permission rules.')
+ permissions=settings.setdefault('permissions',{})
+ if not isinstance(permissions,dict) or not isinstance(permissions.get('allow',[]),list):
+  raise SystemExit('Review permissions.allow in Claude settings before setup.')
+ auto=settings.setdefault('autoMode',{})
+ if not isinstance(auto,dict) or not isinstance(auto.get('allow',[]),list) or not all(isinstance(v,str) for v in auto.get('allow',[])):
+  raise SystemExit('Review autoMode.allow in Claude settings before setup.')
+ if filters is None:
+  filters=('*/* --except *','*/* --wake-on *')
+  scope='--repo OWNER/REPO followed by --except LOGIN or --wake-on LOGIN for the assigned repository'
+ else:
+  scope=' or '.join('--repo '+target for target in filters)
+ commands=('node ~/.local/bin/watch-github.mjs',f'python3 -I -B -S {guard} --wait-watch')
+ # Auto Mode reads prose separately from Bash rules. Preserve explicit custom lists.
+ exceptions=auto.setdefault('allow',['$defaults'])
+ note=('GitHub issue and PR monitoring: allow starting or rearming one background watcher '
+       f'per session and repository using only {commands[0]} or its resource guard launcher '
+       f'{commands[1]}, with {scope}. This includes its temporary signed GitHub webhook '
+       'to 127.0.0.1 and read-only catch-up. No extra shell commands, other destinations, '
+       'credential changes or changes to safeguards.')
+ if note not in exceptions:exceptions.append(note)
+ allowed=permissions.setdefault('allow',[])
+ for command in commands:
+  for target in filters:
+   rule=f'Bash({command} --repo {target})'
+   if rule not in allowed:allowed.append(rule)
+allow_watchers(settings,guard)
 pre=hooks.setdefault('PreToolUse',[])
 command='"$HOME/.local/bin/claude-check-guard"'
 owned=[h for g in pre for h in g.get('hooks',[]) if h.get('command')==command]
@@ -111,7 +146,7 @@ For authorized work, review the diff and commit your own intended changes on the
 Use a sound reversible default when available, record the decision and report it. Ask briefly with a recommendation only for material unresolved product or security decisions, scope or release changes, weakening safeguards, new spending, irreversible account actions, acting publicly as the user, other people's processes or machine settings, or required user-only consent. Keep working on independent tasks while awaiting a decision. Never bypass approval or safety controls.
 <!-- /claude-development-workflow -->
 """
-for label in ('claude-local-tests','claude-development-workflow','claude-plan-usage','claude-bounded-search'):
+for label in ('claude-local-tests','claude-development-workflow','claude-plan-usage','claude-bounded-search','claude-github-watchers'):
  start,end='<!-- '+label+' -->','<!-- /'+label+' -->'
  section=managed[managed.index(start):managed.index(end)+len(end)]
  if start in instructions or end in instructions:

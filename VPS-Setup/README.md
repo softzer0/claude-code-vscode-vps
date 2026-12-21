@@ -89,6 +89,16 @@ gh api repos/OWNER/REPOSITORY --jq .permissions.push
 
 Replace the last repository with your own. A false value means read-only access for that account. The installer preserves existing hooks, adds ~/.local/bin to ~/.bashrc and adds a Claude [SessionStart hook](https://code.claude.com/docs/en/hooks) for noninteractive shells. In a fresh session check `command -v gh node pnpm local-check local-format`. No alias or separate token file is needed. Existing Claude and VS Code settings are backed up beside the files before changes. Review any custom wrapper or JSON with comments manually if setup stops.
 
+### Optional repository webhook access
+
+Base installs `gh` if missing. The forwarding extension is separate. Reuse the existing GitHub login when it can manage repository webhooks. Git push access and listing hooks alone do not establish that permission.
+
+- The [GitHub account](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks#creating-a-repository-webhook) needs permission to manage webhooks, normally repository owner or admin access.
+- For a [fine-grained token](https://docs.github.com/en/rest/repos/webhooks#create-a-repository-webhook), select only the repositories to monitor and set **Repository permissions > Webhooks > Read and write**. This covers creating the forwarder and removing its own hook.
+- For a [classic token or OAuth login](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps), existing `repo` access covers repository hooks, as does `public_repo` for public repositories. The narrower `admin:repo_hook` scope covers the full hook lifecycle. No organization webhook scope is needed for a repository.
+
+If access is unavailable, keep bounded polling or use one-shot reads. Setup never expands token permissions or creates GitHub hooks.
+
 ## 3. Prepare a checkout
 
 In the remote terminal, use a new directory such as ~/development/project. Clone your own repository. Do not copy credentials from another server. The optional Development.code-workspace template expects a project directory named project next to it. Change that relative folder name if needed. Its browser preferences apply only to this workspace.
@@ -127,6 +137,38 @@ These are conservative defaults. A 4 GiB host with 3 GiB available and two idle 
 Save and reload the SSH window. Start a new Claude session. For the Claude GUI process tree, claudedev.slice further limits RAM to 60% of that account budget up to 4 GiB, CPU to 65% of that CPU budget and tasks to half the limit up to 512. In a remote terminal check `cat /proc/self/cgroup` and `systemctl show "user-$(id -u).slice" -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax`. Standalone CLI users can run `~/.local/bin/claude-limited claude` when installed.
 
 The guard adds instructions in ~/.claude/CLAUDE.md and a PreToolUse Bash hook in ~/.claude/settings.json. The hook recognizes common heavy commands and skips ordinary search strings, quoted message bodies and simple Python fixture edits. It is a resource safeguard with limited shell parsing. Keep automatic tasks disabled. Run `python -B test_guard.py` on Windows to check the command fixtures without executing their contents. Keep credentials and deployment groups away from this user.
+
+### GitHub watcher limits
+
+For development, prefer [GitHub CLI webhook forwarding](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing) with [existing webhook access](#optional-repository-webhook-access). Check `gh webhook forward --help` and install the official extension once with `gh extension install cli/gh-webhook` if missing. Coordinate one forwarder per repository across machines and sessions.
+
+The Guard step installs a one-shot watcher under the Linux login. Run it as a background task in Claude with Node and GitHub CLI installed. Replace the example repository and login. Use the installed path each time so project scripts with their own timers stay inactive.
+
+```bash
+node ~/.local/bin/watch-github.mjs --repo OWNER/REPO --except LOGIN
+```
+
+Guard adds [Claude Code permission rules](https://code.claude.com/docs/en/permissions) in `~/.claude/settings.json` for this command and its queued launcher. Put `--repo OWNER/REPO` first and follow it with `--except LOGIN` or `--wake-on LOGIN`. These rules apply across projects accessible to that login. They leave other scripts, raw GitHub CLI commands, the resource checks and existing permission rules alone. Organization policies, explicit ask or deny rules and `autoMode.classifyAllShell` can still require review.
+
+Guard also adds one [Auto Mode rule](https://code.claude.com/docs/en/auto-mode-config) to `autoMode.allow` for starting or rearming this watcher. It covers its temporary signed webhook on loopback and read-only catch-up. New lists retain `$defaults`, and existing lists keep their entries. This rule cannot override a hard denial. To inspect the effective list, run `claude auto-mode config` as the remote user.
+
+Use `--wake-on LOGIN` instead of `--except LOGIN` to follow one actor. Both skip bot logins. An optional `--title TEXT` restricts matches. On the first handoff pass `--since` with a UTC timestamp from just before the interruption. Subsequent starts reuse a private checkpoint under `~/.local/state/claude-watches/github` keyed by repository and filters.
+
+The watcher verifies the CLI connection announcement and active webhook registration, then checks the gap once. It makes no periodic GitHub requests while connected. After a disconnect it retries forwarding with backoff up to five minutes and checks activity every five minutes until forwarding resumes. A reconnect within the same CLI process also triggers catch-up. It listens only on loopback and verifies webhook signatures. A silent network failure can take time for the CLI to detect.
+
+Recovery checks recent issues, pull requests, comments and reviews. A busy repository can exceed the 20-request recovery budget. If the watcher reports an incomplete check it keeps the previous checkpoint. Review activity directly from the reported time. If retries stall, confirm your own watcher and forwarder exited before restarting once.
+
+[GitHub does not automatically redeliver failed events](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks). When a watcher deliberately exits to wake a session, start it again if monitoring is still needed. After each gap, verify the connection and check assigned issues and pull requests directly for missed activity, including older items outside the polling window.
+
+The Guard step enables these limits on new VPSes and updates existing managed installations. Claude can keep one GitHub watcher per repository and up to three per session. Across the Linux login, the guard allows one watcher per 256 MiB of the shared memory budget and per 40 tasks, using the smaller count, between one and eight. With a 1 GiB soft limit and 160 tasks that means four total. Without finite cgroup limits the fallback is four.
+
+New starts pause under pressure, below 64 MiB of estimated headroom in the shared Claude group or with fewer than 24 task slots available. The estimate discounts inactive file cache. Against a lower soft limit, it also credits half of reclaimable kernel cache up to 48 MiB, only with at least 96 MiB free under a finite hard limit and less than 1% memory stall time over ten seconds. This leaves systemd limits unchanged. A refusal describes the Claude group, which can be full even when the host has free RAM.
+
+The hook recognizes common direct launches of `watch-github.mjs`, `gh run watch`, `gh pr checks --watch` and `gh webhook forward`. Give an explicit `--repo OWNER/REPO` when supported. Implicit targets share one default slot in the session. The guard counts an existing watcher and its own webhook forwarder once. A reservation protects concurrent starts for up to 20 seconds. The installed helper acknowledges its unique reservation after acquiring the repository lock. The guard then counts the live process and allows an immediate restart once it exits, even after a quick wake. No background service is required.
+
+For the literal Bash command shown above, the Claude guard runs a small launcher in the same task. When the soft budget is tight and hard-limit headroom permits, the launcher waits up to two minutes and rechecks local resource counters every two seconds before starting Node. It counts toward the watcher limit, spaces launches five seconds apart and makes no GitHub requests while waiting. A timeout ends the task with a reason. High pressure, exhausted task slots and duplicates can still prevent admission.
+
+When several titles matter, use one repository watcher and filter the events in the session. Retire only your own obsolete tasks. Check missed activity with one-shot commands like `gh pr view` or `gh run view` while a slot is unavailable. The hook leaves existing processes running. Direct terminal launches, arbitrary scripts and approvals delayed beyond the reservation window can escape this best-effort check. The systemd limits remain in force.
 
 Inside a clean Git checkout run `local-check test` and later `local-check status JOBID`. See the [worker reference](../Windows-Worker/README.md) for suites, results and offline behavior. If the worker is unavailable, leave the request queued.
 

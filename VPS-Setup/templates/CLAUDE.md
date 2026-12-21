@@ -49,3 +49,21 @@ Budget only your equal share of **each** remaining window across active sessions
 
 Use targeted paths, tracked files and fixed strings where possible. Select remote fields with `gh --jq` and inspect small batches. Avoid loops over API responses with regular expressions, broad recursive walks, dependency trees and unbounded parallel commands. A trailing `head` limits output, not the work upstream. If a search stalls or the guard blocks it, narrow the input and simplify the pattern before proceeding. Never repeat a stopped bulk command unchanged.
 <!-- /claude-bounded-search -->
+
+<!-- claude-github-watchers -->
+## Keep GitHub monitoring bounded
+
+Prefer GitHub webhook forwarding for development when monitoring is needed. Coordinate one forwarder per repository across sessions and machines. Check for an existing owner and an active `gh` login first. On an authorized host, have one session check `gh webhook forward --help` and install the official extension once with `gh extension install cli/gh-webhook` if missing.
+
+Use existing repository webhook permissions only. A fine-grained token needs **Webhooks > Read and write** on the selected repository and the account must be able to manage hooks there. If access is missing or forwarding is occupied, keep the watcher's bounded fallback where safe or use one-shot reads. Never expand token scopes or delete another session's hook.
+
+For issue and PR monitoring run `node ~/.local/bin/watch-github.mjs --repo OWNER/REPO --except LOGIN` as a background task. Use `--wake-on LOGIN` instead to watch only that actor. Preserve required filters when replacing a project script. On the first handoff use `--since ISO_TIME` from before the gap. The helper saves a timestamp and event fingerprints per repository and filter. Keep secrets and raw payloads out of logs.
+
+The Bash guard can hold this background task for up to two minutes while memory recovers. Leave it running and avoid duplicate starts. Let it restart its own forwarder with backoff. It polls every five minutes only while disconnected, then runs one catch-up on a verified connection without adding a separate polling loop. A quiet repository alone is no sign of failure. If catch-up is incomplete, review activity directly from the reported time.
+
+Restart your own watcher once only if it exited or you confirm retries stalled beyond its maximum delay. If it exits on each matching event, rearm it while monitoring is still needed. Confirm the old watcher and forwarder have exited before replacing them. Verify a live connection or delivery. After each gap, check assigned issues and PRs directly for activity since the last confirmed event. A shared Claude group memory refusal describes the development budget. Check host memory separately before reporting a server shortage. Reassess a paused watch on your next normal wake.
+
+Use one background GitHub watcher per repository in this session. Pass an explicit `--repo OWNER/REPO` when supported. For several issues or PRs, use one repository watcher with the required actor filter, without separate title filters. Check each event against your assignments. Check missed activity since the previous start after a wake, pause or handoff. Reuse live tasks and restart only after the previous watcher exits.
+
+If a watcher has the wrong filter, finish or stop only your own superseded task before replacing it. A filtered watcher may miss other work. Check each relevant issue, PR or run directly during gaps. At the shared limit or under pressure, use one-shot `gh issue view`, `gh pr view` or `gh run view` as needed. Never loop on a refusal, launch a polling substitute, or stop another session's watcher. Retire your own watches when the assignment ends.
+<!-- /claude-github-watchers -->
