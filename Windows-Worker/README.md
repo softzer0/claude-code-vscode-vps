@@ -127,6 +127,12 @@ Estimates start from the project profile or JobMiB. The worker samples Docker us
 
 Standalone workers review CPU headroom about every 25 seconds. On Windows, the worker can allow two CPUs per primary test container when CPU usage is below 70%, at least 1536 MiB is available and the engine has enough cores for all active jobs plus host headroom. It returns to one CPU at 85% usage, below 1024 MiB or during preview startup. Linux and macOS use load average and their own available memory estimates. This leaves test concurrency, memory limits, fixture containers and the development VPS limits unchanged. The spare memory shown to the queue also accounts for projected job growth.
 
+### Test counts in job results
+
+The worker adds the Vitest, Jest and Node test summaries from every package and test stage in the job. Counts cover the complete log, even when the error excerpt is short. A failed or stopped run includes only packages that printed a summary before it stopped. Reruns count as separate executions. The command exit status determines the result.
+
+The `cache` field describes environment preparation. `cache=legacy` means the worker used a project-specific setup. It says nothing about whether tests were skipped.
+
 ### First failure alerts
 
 During a long test run the worker looks for recognizable test failures, including Vitest and Jest file reports. It sends one early alert per job to each subscribed session. Use `local-check logs JOBID` to inspect the provisional failure. The final result still arrives separately and requires acknowledgement. Short runs, buffered output and unfamiliar formats may only produce a final result.

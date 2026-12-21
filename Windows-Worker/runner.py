@@ -199,10 +199,60 @@ class MemoryPlan:
        'projectedMiB':remaining,'hostMiB':host,'dockerMiB':vm,'at':int(time.time())}
   return ok
 
-def diagnostics(data,failed=False):
+# Vitest and Jest print a summary per package. Accept plain output and
+# pnpm/Turbo package prefixes. Only numeric fields cross the worker boundary.
+_TEST_PREFIX=r'^(?:[\w@./-]+(?: [\w./-]+|:[\w.-]+)?:[ \t]+)?'
+_TEST_ROW=re.compile(_TEST_PREFIX+r'Tests[ \t]*:?[ \t]+(?=\d{1,9}\s)')
+_TEST_FIELD=re.compile(r'(?:^|[,|]\s*)([0-9]{1,9})\s+(passed|failed|skipped|todo)\b')
+_NODE_ROW=re.compile(_TEST_PREFIX+r'(?:ℹ|#) (pass|fail|skipped|todo) ([0-9]{1,9})\b')
+_NODE_STATUS={'pass':'passed','fail':'failed','skipped':'skipped','todo':'todo'}
+
+def test_totals(lines):
+ totals={}
+ active=True
+ for raw in lines:
+  line=failure_report.ANSI.sub('',raw).strip()
+  if failure_report.MARK.fullmatch(line):
+   stage=line[4:-4]
+   active=stage in failure_report.TEST_PHASES or stage.endswith(('-test','-tests')) or stage.startswith(('plugins/','tools/'))
+   continue
+  if not active:continue
+  row=_TEST_ROW.match(line)
+  if row:
+   for count,status in _TEST_FIELD.findall(line[row.end():]):
+    totals[status]=totals.get(status,0)+int(count)
+  else:
+   node=_NODE_ROW.match(line)
+   if node:
+    status=_NODE_STATUS[node[1]]
+    totals[status]=totals.get(status,0)+int(node[2])
+ return totals
+
+def summary_lines(stream):
+ # Large individual output records cannot be summaries. Discard the whole
+ # record, including continuations that might resemble a second summary.
+ while raw:=stream.readline(16384):
+  if len(raw)==16384 and not raw.endswith(b'\n'):
+   while raw and not raw.endswith(b'\n'):raw=stream.readline(16384)
+   continue
+  if any(token in raw for token in (b'Tests',b'--- ',b'# ',b'\xe2\x84\xb9')):
+   yield raw.decode('utf8','replace')
+
+def log_diagnostics(path,stage,failed,hint):
+ with path.open('rb') as stream:
+  totals=test_totals(summary_lines(stream))
+  # Bound detailed failure context separately from whole-job test counts.
+  stream.seek(max(0,stream.tell()-65536))
+  data=stream.read(65536).decode('utf8','replace')
+ if failed:data=data.rsplit('\n--- '+stage+' ---\n',1)[-1]
+ return diagnostics(data,failed,totals,hint)
+
+def diagnostics(data,failed=False,totals=None,hint=''):
  # Emit counts and source locations only. Do not relay assertion values or raw output.
+ if totals is None:totals=test_totals(data.splitlines())
+ info=[tag+'='+str(totals[tag]) for tag in ('passed','failed','skipped','todo') if tag in totals]
+ if hint:return ', '+', '.join(info+[hint])
  data=re.sub(r'\x1b\[[0-9;]*m','',data)
- info=[]
  reports=re.findall(r'(?im)^(No|\d+) layout problems? in (\d+) screenshots?',data)
  if reports:
   errors,shots=reports[-1]
@@ -210,15 +260,9 @@ def diagnostics(data,failed=False):
  if failed:
   for page,width in list(dict.fromkeys(re.findall(r'(?m)^FAIL ([a-zA-Z0-9_-]{1,80}) at ([0-9]{2,5})px:',data)))[:3]:
    info.append(page+' at '+width+'px')
- for tag in ['passed','failed','skipped']:
-  hits=re.findall(r'(?m)^\s*Tests\s*:?[ \t]+[^\n]*?\b(\d+) '+tag+r'\b',data)
-  if hits:info.append(tag+'='+str(int(hits[-1])))
- for tag in ['pass','fail']:
-  hits=re.findall(r'(?m)^(?:ℹ|#) '+tag+r' (\d+)\b',data)
-  if hits:info.append('node-'+tag+'='+str(sum(map(int,hits))))
  tasks=re.findall(r'Tasks:\s+(\d+) successful, (\d+) total',data)
  if tasks:info.append('tasks='+'/'.join(tasks[-1]))
- paths=re.findall(r'(?m)(?:❯ |^|/tmp/project/)([a-zA-Z0-9_./-]{1,100}\.(?:[cm]?[jt]sx?|php))[:(](\d{1,7})',data)
+ paths=re.findall(r'(?m)(?:❯ |^FAIL[ \t]+|^|/tmp/project/)([a-zA-Z0-9_./-]{1,100}\.(?:[cm]?[jt]sx?|php))[:(](\d{1,7})',data)
  for path,line in (dict.fromkeys(paths) if failed else []):
   if len(info)>=9:break
   if not path.startswith(('/','node_modules/')) and '..' not in path:info.append(path+':'+line)
@@ -432,7 +476,7 @@ def housekeeping(active):
 class Job:
  def __init__(self,j):
   self.j=j;self.name='opscheck-'+secrets.token_hex(7);self.net=self.name+'-db';self.network=False
-  self.containers=[];self.stage='source';self.status='passed';self.counts=[];self.killed=False
+  self.containers=[];self.stage='source';self.status='passed';self.killed=False
   self.folder=state/j['id'];self.folder.mkdir(exist_ok=True)
   self.out=self.folder/'checks.log'
   self.managed=P(docker[0]).name in ('docker.exe','docker')
@@ -701,11 +745,7 @@ class Job:
    while rows and not failure_report.valid(rows):rows.pop()
   hint=failure_report.summary_hint(rows)
   if self.out.exists():
-   with self.out.open('rb') as stream:
-    stream.seek(max(0,self.out.stat().st_size-65536))
-    data=re.sub(r'\x1b\[[0-9;]*m','',stream.read().decode('utf8','replace'))
-   if failed:data=data.rsplit('\n--- '+self.stage+' ---\n',1)[-1]
-   summary+=(', '+hint if hint else diagnostics(data,failed))
+   summary+=log_diagnostics(self.out,self.stage,failed,hint)
   summary=re.sub(r'[^a-zA-Z0-9 .,=/:_-]','_',summary)[:750]
   result={'commit':j['commit'],'status':self.status,'summary':summary}
   peer.persist(self.folder,j,result)
@@ -735,32 +775,35 @@ def local_job(name,suite):
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
+DISPATCH_VERSION=9
+STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
+
 def serve():
  import msvcrt
- f=(state/'dispatcher-v8.lock').open('a+b');f.seek(0)
+ f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
  # During a rolling upgrade, the previous worker may be draining a lengthy
  # check. Take over polling only after its loop has stopped. Count old jobs
  # against the same global limit until their results have landed.
  draining=[];previous=[]
- for old_lock in ('dispatcher-v7.lock','dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock','worker.lock','dispatcher.lock'):
+ older=[f'dispatcher-v{v}.lock' for v in range(DISPATCH_VERSION-1,2,-1)]
+ for old_lock in older+['worker.lock','dispatcher.lock']:
   if not (state/old_lock).exists():continue
   legacy=(state/old_lock).open('a+b');legacy.seek(0)
   previous.append(legacy)
   try:msvcrt.locking(legacy.fileno(),msvcrt.LK_NBLCK,1)
   except OSError:
    if not (state/'stop').exists() or not (state/'stop-v3').exists():sys.exit('Worker still active')
-   if old_lock=='dispatcher-v7.lock' and not (state/'stop-v7').exists():sys.exit('Worker still active')
-   if old_lock=='dispatcher-v6.lock' and not (state/'stop-v6').exists():sys.exit('Worker still active')
-   if old_lock=='dispatcher-v5.lock' and not (state/'stop-v5').exists():sys.exit('Worker still active')
-   if old_lock=='dispatcher-v4.lock' and not (state/'stop-v4').exists():sys.exit('Worker still active')
+   if old_lock in older:
+    version=old_lock.removeprefix('dispatcher-').removesuffix('.lock')
+    if not (state/('stop-'+version)).exists():sys.exit('Worker still active')
    oldfile=state/'legacy-drain.json'
    if not oldfile.exists():oldfile=state/'status.json'
    old=json.loads(oldfile.read_text())
    if time.time()-old['time']<20:sys.exit('Worker still polling')
    draining.extend(k for k in old['active'] if re.fullmatch('[0-9a-f]{16}',k))
-   if old_lock in ('dispatcher-v7.lock','dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock'):break
+   if old_lock in older:break
  draining=list(dict.fromkeys(draining))
  plan=MemoryPlan();active={};cpu=CpuPlan();inherited=set(draining)
  legacy_file=state/'legacy-drain.json'
@@ -771,11 +814,11 @@ def serve():
     if type(entry.get('peak'))==int and 0<entry['peak']<=16384:
      active[entry['id']]['peak']=entry['peak']
  # Keep the legacy stop marker in place until the old executor finishes.
- (state/'stop-v8').unlink(missing_ok=True)
+ (state/STOP_MARKER).unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
  with cf.ThreadPoolExecutor(max_workers=6) as pool:
   jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
-  while not (state/'stop-v8').exists():
+  while not (state/STOP_MARKER).exists():
    try:
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
@@ -857,12 +900,7 @@ if __name__=='__main__':
  if op=='serve':serve()
  elif op=='stop':
   (state/'stop').touch()
-  (state/'stop-v3').touch()
-  (state/'stop-v4').touch()
-  (state/'stop-v5').touch()
-  (state/'stop-v6').touch()
-  (state/'stop-v7').touch()
-  (state/'stop-v8').touch()
+  for v in range(3,DISPATCH_VERSION+1):(state/f'stop-v{v}').touch()
  elif op=='submit':
   args=sys.argv[2:]
   fast=args[-1:]==['--fail-fast']

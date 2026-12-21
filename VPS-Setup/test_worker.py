@@ -344,6 +344,48 @@ class Worker(unittest.TestCase):
                            'SITE_TEMP=/tmp/layout-output','--cap-drop=ALL','--user','1000:1000']:
                 self.assertIn(marker,args)
 
+    def test_package_totals_include_early_results_in_receipt_and_relay(self):
+        job=runner.Job(dict(self.job,lease='e'*32))
+        def run(job,archive,r):
+            job.stage='unit'
+            job.out.write_bytes(
+                b'--- dependencies ---\nTests  88 passed (88)\n--- unit ---\n'
+                b'\x1b[32m Tests \x1b[0m 13 passed | 5 skipped (18)\r\n'
+                b'Test Files  4 passed (4)\n'+b'noise\n'*12000+
+                b'Tests  24 passed | 6 skipped (30)\n'
+                b'Tests  7 passed (7)\n')
+        with patch.dict(runner.projects,demo={'profile':'auto'}),patch.object(runner,'grab'), \
+             patch('auto_runtime.execute',side_effect=run),patch.object(job,'clean'), \
+             patch.object(runner,'rpc',return_value='saved') as rpc:
+            result=job.execute()
+        self.assertEqual(result['status'],'passed')
+        self.assertIn('passed=44, skipped=11',result['summary'])
+        self.assertEqual(result['summary'],json.loads((job.folder/'result.json').read_text())['summary'])
+        self.assertEqual(result['summary'],json.loads(rpc.call_args.kwargs['input'])['summary'])
+
+    def test_mixed_reports_and_failure_detail(self):
+        path=self.root/'checks.log'
+        path.write_text(
+            '--- vitest ---\n@demo/lib:test: Tests  9 passed | 1 skipped (10)\n'
+            '--- scripts ---\n# pass 3\n# fail 0\n# skipped 2\n'
+            '\u2139 pass 4\n\u2139 fail 0\n'
+            '--- unit ---\npackages/api test: Tests: 2 failed, 6 passed, 1 todo, 9 total\n'
+            'FAIL src/api.test.js:14:2 private assertion\n',encoding='utf8')
+        out=runner.log_diagnostics(path,'unit',True,'')
+        self.assertIn('passed=22, failed=2, skipped=3, todo=1',out)
+        self.assertIn('src/api.test.js:14',out)
+        self.assertNotIn('private',out)
+        hint=runner.log_diagnostics(path,'unit',True,'TS1234')
+        self.assertIn('passed=22, failed=2, skipped=3, todo=1, TS1234',hint)
+
+    def test_summary_ignores_malformed_records_and_missing_totals(self):
+        path=self.root/'checks.log'
+        path.write_bytes(b'--- check ---\nTests  1 passed (1)\n'+b'x'*16384+
+                         b'Tests  99 skipped (99)\nTests '+b'7'*6000+b' passed\n'
+                         b'--- build ---\nTests  100 passed (100)\n')
+        self.assertEqual(runner.log_diagnostics(path,'build',False,''),', passed=1')
+        self.assertEqual(runner.diagnostics('Test Files  3 passed (3)\nTests did not finish'),'')
+
     def test_layout_summary(self):
         out=runner.diagnostics('FAIL apps at 360px: clipped: private value\n2 layout problems in 232 screenshots',True)
         self.assertIn('apps at 360px',out)
