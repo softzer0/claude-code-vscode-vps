@@ -86,21 +86,38 @@ def estimate(profile,suite,history=()):
   cfg=profile.get('runtimes',{}).get(suite[4:].split('_')[0],{})
   return 4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
  if suite=='php' or kind=='fullstack' and suite in ('check','test'):initial=max(initial,2560)
- samples=[(p,ok) for p,ok in history if type(p)==int and 0<p<=16384][-6:]
+ samples=[(p,ok) for row in history if isinstance(row,(list,tuple)) and len(row)==2
+          for p,ok in [row] if type(p)==int and 0<p<=16384 and type(ok)==bool][-6:]
  if not samples:return initial
  peak=max(p for p,_ in samples)
  safe=peak+max(256,(peak+4)//5)
- floor=max(384,initial//2) if sum(ok for _,ok in samples)>=2 else initial
+ passed=sum(ok for _,ok in samples)
+ floor=max(384,initial//2) if passed>=2 else initial
+ # Lint often performs a single scan. Require a successful observation before
+ # discounting the project profile, and keep all measured peaks as a lower bound.
+ if suite=='lint' and passed and not profile.get('jobMiB'):
+  floor=min(floor,1536)
  return max(floor,((safe+127)//128)*128)
+
+def growth_budget(running):
+ # Compare active containers with the normal and high estimates separately.
+ high=sum(max(0,need-used) for need,used in running)
+ normal=sum(max(0,(need*5+5)//6-used) for need,used in running)
+ return normal,high
+
+def admissible(free,running):
+ # Largest padded estimate that fits both tests, including integer rounding.
+ normal,high=growth_budget(running)
+ return max(0,min((free-normal-RAM_TARGET)*6//5,free-high-RAM_TARGET+RAM_MARGIN))
 
 def fit(host,vm,cost,running):
  # Both readings already include current usage. Charge only projected growth.
- growth=sum(max(0,need-used) for need,used in running)
+ expected,growth=growth_budget(running)
  free=min(host,vm)
  remaining=free-cost-growth
  # Estimates include a 20% (or larger) high-side margin. Avoid counting
  # this as normal consumption while keeping the worst-case floor explicit.
- normal=free-(cost*5+5)//6-sum(max(0,(need*5+5)//6-used) for need,used in running)
+ normal=free-(cost*5+5)//6-expected
  return normal>=RAM_TARGET and remaining>=RAM_TARGET-RAM_MARGIN,remaining,growth
 
 def memory_samples(raw):
@@ -119,18 +136,21 @@ class MemoryPlan:
   recent=[]
   # One file per project/suite, stored privately outside the portable kit.
   path=self.history(j)
-  if path.exists():
-   try:recent=json.loads(path.read_text())
-   except (ValueError,OSError):pass
+  try:recent=json.loads(path.read_text())
+  except (ValueError,OSError):pass
+  if not isinstance(recent,list):recent=[]
   return estimate(projects[j['project']],j['suite'],recent)
  def history(self,j):
-  key=hashlib.sha256((j['project']+'/'+j['suite']).encode()).hexdigest()[:20]
+  # The VPS advertises one cost for all file targets of a given runtime.
+  suite=peer.suite_key(j['suite'])
+  key=hashlib.sha256((j['project']+'/'+suite).encode()).hexdigest()[:20]
   return state/('ram-'+key+'.json')
  def refresh(self,active,force=False):
   if not active:
    self.samples={};self.sampled=-100;return
   now=time.monotonic()
-  if not force and now-self.sampled<30:return
+  interval=10 if any(item['suite']=='lint' for item in active) else 30
+  if not force and now-self.sampled<interval:return
   try:
    values=memory_samples(dc('stats','--no-stream','--format','{{.Name}} {{.MemUsage}}',timeout=10))
   except Exception:values={}
@@ -146,16 +166,32 @@ class MemoryPlan:
    result=json.loads((state/item['id']/'result.json').read_text())
    recent=json.loads(path.read_text()) if path.exists() else []
    # Incomplete checks may raise estimates but cannot lower them.
+   if not isinstance(recent,list):recent=[]
    recent.append([item['peak'],result['status']=='passed'])
    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(recent[-6:]));os.replace(tmp,path)
   except (OSError,ValueError,KeyError):pass
  def start(self,j,name):
   return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,
               estimate=self.predict(j),used=0,peak=0)
+ @staticmethod
+ def running(active,unknown):
+  return [(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown
+ def capacity(self,host,active,unknown=0):
+  free=host
+  if self.wait and time.time()-self.wait['at']<40:
+   free=min(host,self.wait['dockerMiB'])
+  return admissible(free,self.running(active,unknown))
+ def local_candidate(self,queue,free):
+  # Follow the same oldest-fitting policy as the SSH coordinator.
+  for path in queue:
+   job=json.loads(path.read_text())
+   if not valid(job) or job.get('host')!='local':raise ValueError('Invalid local request')
+   if self.predict(job)<=free:return path,job
+  return None,None
  def can_start(self,j,active,unknown=0):
   self.refresh(active,force=True)
   cost=self.predict(j)
-  running=[(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown
+  running=self.running(active,unknown)
   vm=dockmem()
   host=mem()
   ok,remaining,growth=fit(host,vm,cost,running)
@@ -701,20 +737,21 @@ def local_job(name,suite):
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
 def serve():
  import msvcrt
- f=(state/'dispatcher-v7.lock').open('a+b');f.seek(0)
+ f=(state/'dispatcher-v8.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
  # During a rolling upgrade, the previous worker may be draining a lengthy
  # check. Take over polling only after its loop has stopped. Count old jobs
  # against the same global limit until their results have landed.
  draining=[];previous=[]
- for old_lock in ('dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock','worker.lock','dispatcher.lock'):
+ for old_lock in ('dispatcher-v7.lock','dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock','worker.lock','dispatcher.lock'):
   if not (state/old_lock).exists():continue
   legacy=(state/old_lock).open('a+b');legacy.seek(0)
   previous.append(legacy)
   try:msvcrt.locking(legacy.fileno(),msvcrt.LK_NBLCK,1)
   except OSError:
    if not (state/'stop').exists() or not (state/'stop-v3').exists():sys.exit('Worker still active')
+   if old_lock=='dispatcher-v7.lock' and not (state/'stop-v7').exists():sys.exit('Worker still active')
    if old_lock=='dispatcher-v6.lock' and not (state/'stop-v6').exists():sys.exit('Worker still active')
    if old_lock=='dispatcher-v5.lock' and not (state/'stop-v5').exists():sys.exit('Worker still active')
    if old_lock=='dispatcher-v4.lock' and not (state/'stop-v4').exists():sys.exit('Worker still active')
@@ -723,7 +760,7 @@ def serve():
    old=json.loads(oldfile.read_text())
    if time.time()-old['time']<20:sys.exit('Worker still polling')
    draining.extend(k for k in old['active'] if re.fullmatch('[0-9a-f]{16}',k))
-   if old_lock in ('dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock'):break
+   if old_lock in ('dispatcher-v7.lock','dispatcher-v6.lock','dispatcher-v5.lock','dispatcher-v4.lock','dispatcher-v3.lock'):break
  draining=list(dict.fromkeys(draining))
  plan=MemoryPlan();active={};cpu=CpuPlan();inherited=set(draining)
  legacy_file=state/'legacy-drain.json'
@@ -734,11 +771,11 @@ def serve():
     if type(entry.get('peak'))==int and 0<entry['peak']<=16384:
      active[entry['id']]['peak']=entry['peak']
  # Keep the legacy stop marker in place until the old executor finishes.
- (state/'stop-v7').unlink(missing_ok=True)
+ (state/'stop-v8').unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
  with cf.ThreadPoolExecutor(max_workers=6) as pool:
   jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
-  while not (state/'stop-v7').exists():
+  while not (state/'stop-v8').exists():
    try:
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
@@ -761,7 +798,8 @@ def serve():
     plan.refresh(active.values())
     ram=mem()
     cpu.refresh(active.values(),ram,len(live)-len(active))
-    snapshot={'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
+    free=plan.capacity(ram,active.values(),len(live)-len(active))
+    snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait}
     (state/'status.tmp').write_text(json.dumps(snapshot))
     os.replace(state/'status.tmp',state/'status.json')
@@ -773,21 +811,17 @@ def serve():
     if h=='local':
      if not ready:time.sleep(2);continue
      queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
-     if queue:j=json.loads(queue[0].read_text())
+     selected,j=plan.local_candidate(queue,free)
     elif time.time()>nextpoll.get(h,0):
      nextpoll[h]=time.time()+25
      try:
       status='ready' if ready else ('preview' if stage_busy() else 'busy')
-      growth=sum(max(0,max(v['estimate'],v['peak'])-v['used']) for v in active.values())
-      usable=ram-growth-4096*max(0,len(live)-len(active))
-      free=min(usable-RAM_TARGET+RAM_MARGIN,(usable-RAM_TARGET)*6//5)
-      if plan.wait and time.time()-plan.wait['at']<40:free=min(free,plan.wait['dockerMiB']-growth-RAM_TARGET)
-      if free<384:status='memory'
+      if ready and free<128:status='memory'
       try:
        if dc('info','--format','{{.Name}}',timeout=7)!='docker-desktop':status='engine'
       except Exception:status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
-      j=peer.poll(sys.modules[__name__],h,'windows',status,len(live),limit,free,renew)
+      j=peer.poll(sys.modules[__name__],h,'windows',status,len(live),limit,free,renew,plan=plan)
      except Exception:
       if time.time()-lastfailure.get(h,0)>300:log(h+' unavailable');lastfailure[h]=time.time()
       nextpoll[h]=time.time()+60
@@ -808,13 +842,15 @@ def serve():
      if h!='local':rpc(j,'_release')
      log('Docker Desktop unavailable');time.sleep(20);continue
     if folder.exists() and not prepare_retry(j,folder):continue
-    if h=='local':queue[0].unlink()
+    if h=='local':selected.unlink()
     job=Job(j);active[j['id']]=plan.start(j,job.name)
     jobs[pool.submit(job.execute)]=job;laststart=time.time()
    except Exception as e:log('poll failure: '+type(e).__name__);time.sleep(8)
  for item in active.values():
   if item['id'] not in draining:plan.record(item)
- (state/'status.json').unlink(missing_ok=True)
+ status_file=state/'status.json'
+ if status_file.exists() and json.loads(status_file.read_text()).get('pid')==os.getpid():
+  status_file.unlink(missing_ok=True)
  log('worker stopped')
 if __name__=='__main__':
  op=sys.argv[1] if len(sys.argv)>1 else 'status'
@@ -826,6 +862,7 @@ if __name__=='__main__':
   (state/'stop-v5').touch()
   (state/'stop-v6').touch()
   (state/'stop-v7').touch()
+  (state/'stop-v8').touch()
  elif op=='submit':
   args=sys.argv[2:]
   fast=args[-1:]==['--fail-fast']

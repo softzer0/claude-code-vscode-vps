@@ -188,7 +188,7 @@ def reload_profiles(stages):
 
 
 def stopping():
-    return (r.state/'stop-v7').exists() or (HOME/'stop').exists()
+    return (r.state/'stop-v8').exists() or (HOME/'stop').exists()
 
 
 def serve():

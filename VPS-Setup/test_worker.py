@@ -472,6 +472,45 @@ class Worker(unittest.TestCase):
         self.assertLess(runner.estimate(profile,'check',[(1400,True)]*2),4096)
         self.assertEqual(runner.estimate(dict(profile='npm',jobMiB=2048),'test'),2048)
 
+    def test_lint_learns_only_from_its_own_success(self):
+        profile={'profile':'monorepo'}
+        samples=[[557,False],[891,True]]
+        for history in ([],samples[:1],[None,{},[5],['230',True],[555,'false']]):
+            self.assertEqual(runner.estimate(profile,'lint',history),4096)
+        self.assertEqual(runner.estimate(profile,'lint',samples),1536)
+        self.assertEqual(runner.estimate(profile,'check',samples),4096)
+        self.assertEqual(runner.estimate(dict(profile,jobMiB=3072),'lint',samples),3072)
+        self.assertGreaterEqual(runner.estimate(profile,'lint',samples+[[3000,False]]),3600)
+        self.assertEqual(runner.estimate(profile,'lint',samples+[[300,False]]*6),4096)
+
+    def test_advertised_capacity_matches_final_check(self):
+        for running in [[],[(4096,2000)],[(2432,2900),(1536,850)],[(3072,0),(4096,0)]]:
+            for host,vm in [(6000,2457),(5103,4800),(13999,14444),(1800,1700),(300,1000)]:
+                free=runner.admissible(min(host,vm),running)
+                for cost in {128,640,1536,4096,free+1,max(free,1)}:
+                    self.assertEqual(cost<=free,runner.fit(host,vm,cost,running)[0])
+        plan=runner.MemoryPlan()
+        self.assertEqual(plan.capacity(6000,[],unknown=1),runner.admissible(6000,[(4096,0)]))
+        plan.wait=dict(at=runner.time.time(),dockerMiB=2000)
+        self.assertLess(plan.capacity(6000,[]),1536)
+        plan.wait['at']-=45
+        self.assertGreater(plan.capacity(6000,[]),4096)
+
+    def test_local_requests_pick_oldest_fit_and_leave_queue_intact(self):
+        plan=runner.MemoryPlan()
+        paths=[self.root/(str(i)+'.request') for i in range(3)]
+        for i,path in enumerate(paths):
+            job=dict(self.job,suite='lint' if i else 'check',host='local',lease='0'*32,id=str(i)*16)
+            path.write_text(json.dumps(job))
+        plan.history(dict(self.job,suite='lint')).write_text('[[891,true]]')
+        with patch.dict(runner.projects,{'demo':dict(profile='monorepo')}):
+            self.assertEqual(plan.local_candidate(paths,1535),(None,None))
+            self.assertEqual(plan.local_candidate(paths,1536)[0],paths[1])
+            self.assertEqual(plan.local_candidate(paths,4096)[0],paths[0])
+            self.assertTrue(all(path.exists() for path in paths))
+            plan.history(dict(self.job,suite='lint')).write_text('null')
+            self.assertEqual(plan.local_candidate(paths,1536),(None,None))
+
     def test_staging_admission(self):
         self.assertFalse(runner.stage_busy())
         path=self.root/'project-previews'/'status.json'
@@ -729,6 +768,30 @@ class PoolTests(unittest.TestCase):
 
     def poll(self,now=100,**kwargs):
         return self.w.poll(self.base,dict(self.data,**kwargs),self.projects,lambda:[self.job],lambda j:None,now)
+
+    def test_poll_and_start_use_matching_suite_estimates(self):
+        import peer
+        plan=runner.MemoryPlan()
+        cfg={'demo':dict(slug='examples/project',profile='monorepo',workerHosts=['dev'])}
+        lint=dict(self.job,id='b'*16,suite='lint')
+        older=dict(self.job,suite='check')
+        with patch.object(runner,'state',self.base),patch.object(runner,'projects',cfg):
+            plan.history(lint).write_text('[[557,false],[891,true]]')
+            plan.history(older).write_text('[[2000,true],[2010,true]]')
+            ad=peer.projects_for(runner,'dev','windows',plan)
+            self.assertEqual(ad['demo']['suites']['lint'],1536)
+            self.assertEqual(ad['demo']['suites']['check'],plan.predict(older))
+            self.assertEqual(ad['demo']['suites']['check'],2432)
+            self.assertEqual(peer.projects_for(runner,'dev','linux')['demo']['suites']['lint'],4096)
+            data=dict(self.data,free=1536,projects=ad)
+            chosen=self.w.poll(self.base,data,cfg,lambda:[older,lint],lambda j:None,100)
+            self.assertEqual(chosen['id'],lint['id'])
+            self.assertEqual(older['status'],'queued')
+            with patch.object(runner,'mem',return_value=2600),patch.object(runner,'dockmem',return_value=2600):
+                self.assertTrue(plan.can_start(chosen,[]))
+                self.assertFalse(plan.can_start(older,[]))
+            self.assertEqual(plan.history(dict(lint,suite='run-rust_'+'a'*24)),
+                             plan.history(dict(lint,suite='run-rust_file')))
 
     def test_fail_fast_requires_capable_peer(self):
         self.job.update(failFast=True)

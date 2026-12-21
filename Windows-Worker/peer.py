@@ -10,7 +10,12 @@ def identity(state,kind):
     if not re.fullmatch('[0-9a-f]{16}',key):raise ValueError('Invalid local worker ID')
     return kind+'-'+key
 
-def projects_for(r,host,kind):
+def suite_key(suite):
+    if re.fullmatch('docker-auto-[a-f0-9]{24}',suite):return 'docker-auto'
+    if suite.startswith('run-') and '_' in suite:return suite.split('_')[0]+'_file'
+    return suite
+
+def projects_for(r,host,kind,plan=None):
     roster={}
     for name,cfg in list(r.projects.items()):
         if not cfg.get('slug'):continue
@@ -32,12 +37,17 @@ def projects_for(r,host,kind):
         for k,v in cfg.get('runtimes',{}).items():
             if kind!='windows' and v.get('fixtures'):continue
             names.append('run-'+k+('_file' if '{file}' in v['argv'] else ''))
-        costs={s:min(65536,max(128,r.estimate(cfg,s))) for s in names}
+        # A static overestimate here prevents eligible work from ever reaching
+        # the local memory check. Use the same per-suite history on both sides.
+        def cost(suite):
+            if plan is None:return r.estimate(cfg,suite)
+            return plan.predict({'project':name,'suite':suite})
+        costs={s:min(65536,max(128,cost(s))) for s in names}
         roster[name]={'slug':cfg['slug'],'profile':profile,'suites':costs}
     return roster
 
-def poll(r,host,kind,status,busy,slots,free,renew):
-    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind),'state':status,'failFast':True,
+def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
+    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,
           'busy':min(6,busy),'slots':slots,'free':min(16777216,max(0,int(free))),'renew':renew}
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if value is None:return None
@@ -47,8 +57,7 @@ def poll(r,host,kind,status,busy,slots,free,renew):
             raise ValueError('Invalid fail-fast request')
         j['failFast']=True
     j['host']=host
-    key='docker-auto' if re.fullmatch('docker-auto-[a-f0-9]{24}',j['suite']) else j['suite']
-    if key.startswith('run-') and '_' in key:key=key.split('_')[0]+'_file'
+    key=suite_key(j['suite'])
     if (status!='ready' or j['worker']!=data['worker'] or not r.valid(j)
         or key not in data['projects'].get(j['project'],{}).get('suites',{})):raise ValueError('Unexpected worker claim')
     return j
