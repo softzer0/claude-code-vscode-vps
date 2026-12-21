@@ -124,8 +124,112 @@ test('filters and signatures apply to live events, cursor and dedup survive a re
     if (path.startsWith('issues/comments?')) return [{ ...msg.comment, issue_url: 'issues/3', user: msg.sender }];
     return [];
   });
-  assert.equal(found.length, 2);
+  assert.deepEqual(found.map(x => x.kind), ['issue_comment']);
   assert.deepEqual(record(JSON.parse(JSON.stringify(saved)), found, saved.since + 1000), []);
+});
+
+function webhook(type, action, detail = {}) {
+  const raw = Buffer.from(JSON.stringify({ repository: { full_name: cfg.repo },
+    action, sender: { login: 'alice' }, pull_request: issue, ...detail }));
+  const signature = 'sha256=' + createHmac('sha256', 'test').update(raw).digest('hex');
+  return delivery(cfg, type, raw, signature, 'test');
+}
+
+test('offline poll, rearm and catch-up keep every match at the inclusive cutoff', async () => {
+  const at = Date.parse(now);
+  const comments = Array.from({ length: 257 }, (_, id) => ({
+    id, issue_url: 'issues/3', user: { login: 'alice' }, created_at: now,
+  }));
+  const api = async path => {
+    if (path.startsWith('issues?')) return [issue];
+    if (!path.startsWith('issues/comments?')) return [];
+    const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
+    return comments.slice((page - 1) * 100, page * 100);
+  };
+  let state = { since: at - 300000, seen: [] };
+  const scan = async through => record(state, await changes(cfg, state.since, api), through);
+  const batch = await scan(at);
+  assert.equal(batch.length, 257);
+  state = JSON.parse(JSON.stringify(state));
+  assert.deepEqual(await scan(at), []);
+  comments.push({ ...comments[0], id: 257 });
+  assert.equal((await scan(at + 1000)).length, 1);
+  assert.deepEqual(record(state, [batch[0]], state.since), []);
+  assert.equal(state.seen.length, 258);
+  record(state, [], at + 300000);
+  assert.equal(state.seen.length, 258);
+  record(state, [], at + 301000);
+  assert.equal(state.seen.length, 1);
+  record(state, [], at + 302000);
+  assert.deepEqual(state.seen, []);
+});
+
+test('legacy fingerprints survive migration and expire only after successful recovery', () => {
+  const at = Date.parse(now);
+  const prior = webhook('pull_request', 'opened');
+  const live = webhook('pull_request', 'reopened');
+  const state = { since: at - 3600000, seen: [prior.key] };
+  assert.deepEqual(record(state, [live, live], state.since, at), [live]);
+  assert.equal(state.since, at - 3600000);
+  const restored = JSON.parse(JSON.stringify(state));
+  // Even a reconnect much later must compare first, then prune.
+  assert.deepEqual(record(restored, [prior, live], at + 3600000), []);
+  assert.deepEqual(restored.seen, []);
+});
+
+test('branch creation, pushes and PR head changes never wake a watcher', async () => {
+  for (const [type, action] of [['create', 'created'], ['push', 'created'],
+    ['pull_request', 'synchronize'], ['pull_request', 'edited']]) {
+    assert.equal(webhook(type, action), undefined);
+  }
+  // The PR author matches the filter. A changed timestamp alone used to wake them.
+  const actor = { login: 'alice' };
+  const pr = { ...issue, user: actor, pull_request: {} };
+  const state = { since: Date.parse(now) - 5000, seen: [] };
+  const api = async path => {
+    if (path.startsWith('issues?')) return [pr];
+    if (path.startsWith('issues/3/timeline?')) {
+      assert.match(path, /exclude=committed/);
+      return ['committed', 'head_ref_force_pushed', 'referenced'].map(event =>
+        ({ event, actor, created_at: now }));
+    }
+    return [];
+  };
+  const clock = timer();
+  let scans = 0;
+  const watch = recovery(async () => {
+    scans++;
+    assert.deepEqual(record(state, await changes(cfg, state.since, api), Date.parse(now)), []);
+  }, assert.fail, clock);
+  await clock.tick();
+  await watch.ready();
+  assert.equal(scans, 2);
+  assert.equal(state.since, Date.parse(now));
+  assert.equal(clock.size(), 0);
+  watch.stop();
+});
+
+test('recovery keeps real PR transitions and reviews, deduplicated against live deliveries', async () => {
+  const actor = { login: 'alice' };
+  const review = { id: 930, user: actor, submitted_at: now };
+  const actions = ['ready_for_review', 'review_requested', 'closed', 'reopened'];
+  const events = actions.map(event => ({ event, actor, created_at: now }));
+  const state = { since: Date.parse(now), seen: [] };
+  const recovered = await changes(cfg, state.since, async path => {
+    if (path.startsWith('issues?')) return [{ ...issue, pull_request: {} }];
+    if (path.startsWith('issues/3/timeline?')) return [
+      ...events, { event: 'reviewed', ...review }, { event: 'committed', actor, created_at: now },
+      { event: 'closed', actor: { login: 'bob' }, created_at: now },
+    ];
+    return [];
+  });
+  assert.deepEqual(recovered.map(x => x.kind), [...actions, 'pull_request_review']);
+  const live = actions.map(action => webhook('pull_request', action));
+  live.push(webhook('pull_request_review', 'submitted', { review }));
+  assert.deepEqual(record(state, live, state.since), live);
+  assert.deepEqual(record(state, recovered, state.since), []);
+  assert.equal(webhook('issues', 'opened', { issue }).kind, 'opened');
+  assert.equal(webhook('pull_request', 'opened').kind, 'opened');
 });
 
 test('bounded catch-up finds old threads on later pages, reviews and inline comments', async () => {
@@ -136,7 +240,7 @@ test('bounded catch-up finds old threads on later pages, reviews and inline comm
     }
     if (path.startsWith('pulls/comments?')) return [{ id: 37, user: { login: 'alice' },
       created_at: now, pull_request_url: 'pulls/3' }];
-    if (path.startsWith('pulls/3/reviews?')) return [{ id: 38, user: { login: 'alice' }, submitted_at: now }];
+    if (path.startsWith('issues/3/timeline?')) return [{ event: 'reviewed', id: 38, user: { login: 'alice' }, submitted_at: now }];
     return [];
   });
   assert.deepEqual(results.map(x => x.kind), ['pull_request_review', 'pull_request_review_comment']);

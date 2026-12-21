@@ -14,8 +14,7 @@ import { parseArgs, promisify } from 'node:util';
 
 const run = promisify(execFile);
 const events = ['issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment'];
-const actions = new Set(['opened', 'reopened', 'closed', 'created', 'submitted', 'synchronize',
-  'ready_for_review', 'review_requested']);
+const transitions = new Set(['reopened', 'closed', 'ready_for_review', 'review_requested']);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const second = () => Math.floor(Date.now() / 1000) * 1000;
 const clean = text => String(text ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 160);
@@ -138,16 +137,24 @@ export function delivery(config, type, raw, signature, secret) {
   try { data = JSON.parse(raw); } catch { return; }
   const item = data?.issue ?? data?.pull_request;
   const login = data?.sender?.login;
-  if (data?.repository?.full_name?.toLowerCase() !== config.repo || !item?.number ||
-      !actions.has(data.action) || !config.matches(login, item.title)) return;
-  const detail = data.comment ?? data.review;
-  const updated = candidate(item, login, 'updated', item.updated_at, item.updated_at);
-  if (!detail && data.action !== 'opened') return updated;
-  const hit = detail ? candidate(item, login, type, detail.id, detail.submitted_at || detail.created_at)
-    : candidate(item, login, 'opened', item.id, item.created_at);
-  // The same comment or review may also surface as a changed PR during recovery.
-  if (item.updated_at) hit.related = updated.key;
-  return hit;
+  if (!item?.number || data?.repository?.full_name?.toLowerCase() !== config.repo ||
+      !config.matches(login, item.title)) return;
+  if (type === 'issue_comment' || type === 'pull_request_review_comment') {
+    if (data.action === 'created' && data.comment) {
+      return candidate(item, login, type, data.comment.id, data.comment.created_at);
+    }
+    return;
+  }
+  if (type === 'pull_request_review') {
+    if (data.action === 'submitted' && data.review) {
+      return candidate(item, login, type, data.review.id, data.review.submitted_at);
+    }
+    return;
+  }
+  if (data.action === 'opened') return candidate(item, login, 'opened', item.id, item.created_at);
+  if (!transitions.has(data.action)) return;
+  const at = data.action === 'closed' ? item.closed_at ?? item.updated_at : item.updated_at;
+  return candidate(item, login, data.action, at, at);
 }
 
 // Read by update time, including old issues with new comments. Bound catch-up on busy repos.
@@ -170,14 +177,19 @@ export async function changes(config, since, api) {
   for (const item of await list('issues?state=all&sort=updated&direction=desc&' + query)) {
     items.set(item.number, item);
     found.push(candidate(item, item.user?.login, 'opened', item.id, item.created_at));
-    if (item.closed_at) found.push(candidate(item, item.closed_by?.login ?? item.user?.login,
-      'updated', item.updated_at, item.closed_at));
-    if (item.pull_request) {
-      for (const review of await list('pulls/' + item.number + '/reviews')) {
-        found.push(candidate(item, review.user?.login, 'pull_request_review', review.id, review.submitted_at));
+    if (!item.pull_request) {
+      if (item.closed_at) found.push(candidate(item, item.closed_by?.login ?? item.user?.login,
+        'closed', item.closed_at, item.closed_at));
+      continue;
+    }
+    // updated_at locates active threads but also changes on every push. Recover
+    // only explicit activity, using one timeline in place of the reviews list.
+    for (const row of await list('issues/' + item.number + '/timeline?exclude=committed')) {
+      if (row.event === 'reviewed') {
+        found.push(candidate(item, row.user?.login, 'pull_request_review', row.id, row.submitted_at));
+      } else if (transitions.has(row.event)) {
+        found.push(candidate(item, row.actor?.login, row.event, row.created_at, row.created_at));
       }
-      // A changed PR can also mean a push or a draft becoming ready.
-      found.push(candidate(item, item.user?.login, 'updated', item.updated_at, item.updated_at));
     }
   }
   for (const [path, kind] of [['issues', 'issue_comment'], ['pulls', 'pull_request_review_comment']]) {
@@ -195,16 +207,19 @@ export async function changes(config, since, api) {
   return found.filter(x => x.at >= since && config.matches(x.login, x.title));
 }
 
-export function record(state, entries, through) {
-  const seen = new Set(state.seen);
+export function record(state, entries, through, observed = through) {
+  // Previous checkpoints stored bare fingerprints. Give them one full overlap on upgrade.
+  const seen = new Map(state.seen.map(row => typeof row === 'string' ? [row, observed] : row));
   const fresh = [];
   for (const x of entries) {
-    if (!seen.has(x.key)) fresh.push(x);
-    seen.add(x.key);
-    if (x.related) seen.add(x.related);
+    if (seen.has(x.key)) continue;
+    fresh.push(x);
+    seen.set(x.key, Number.isFinite(x.at) ? Math.max(observed, x.at) : observed);
   }
-  state.seen = Array.from(seen).slice(-256);
+  // Compare the entire gap before pruning. Only a successful scan moves the cursor.
+  // Keep the inclusive boundary and one extra poll interval for late deliveries.
   state.since = Math.max(state.since, through);
+  state.seen = Array.from(seen).filter(([, at]) => at >= state.since - pollDelay);
   return fresh;
 }
 
@@ -233,7 +248,7 @@ async function main(config) {
   function log(text) { console.error(config.repo + ': ' + text); }
   function accept(entries, through) {
     if (stopped) return;
-    const fresh = record(state, entries, through);
+    const fresh = record(state, entries, through, second());
     save();
     if (fresh.length) {
       const x = fresh[0];

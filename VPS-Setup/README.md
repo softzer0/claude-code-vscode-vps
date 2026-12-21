@@ -202,7 +202,11 @@ Use `--wake-on LOGIN` instead of `--except LOGIN` to follow one actor. Both skip
 
 The watcher verifies the CLI connection announcement and active webhook registration, then checks the gap once. It makes no periodic GitHub requests while connected. After a disconnect it retries forwarding with backoff up to five minutes and checks activity every five minutes until forwarding resumes. A reconnect within the same CLI process also triggers catch-up. It listens only on loopback and verifies webhook signatures. A silent network failure can take time for the CLI to detect.
 
-Recovery checks recent issues, pull requests, comments and reviews. A busy repository can exceed the 20-request recovery budget. If the watcher reports an incomplete check it keeps the previous checkpoint. Review activity directly from the reported time. If retries stall, confirm your own watcher and forwarder exited before restarting once.
+A branch creation or commit push alone never wakes Claude. A PR webhook can still arrive when a branch changes. The watcher ignores that delivery. During catch-up it uses the PR's update time to find the thread, then checks its timeline for reviews, review requests, readiness changes, closures and reopens. New issues, new PRs, conversation comments and inline review comments remain covered.
+
+Polling, catch-up and live deliveries share a record of event fingerprints. Each scan checks the entire batch against that record before discarding old entries. The watcher keeps every fingerprint in the recovery window plus five minutes for delayed deliveries, even after a restart. A batch of matches wakes Claude once and reports the number of additional matches.
+
+A busy repository can exceed the 20-request recovery budget. If the watcher reports an incomplete check it keeps the previous checkpoint. Review activity directly from the reported time. If retries stall, confirm your own watcher and forwarder exited before restarting once.
 
 [GitHub does not automatically redeliver failed events](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks). When a watcher deliberately exits to wake a session, start it again if monitoring is still needed. After each gap, verify the connection and check assigned issues and pull requests directly for missed activity, including older items outside the polling window.
 

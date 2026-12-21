@@ -59,6 +59,8 @@ Use existing repository webhook permissions only. A fine-grained token needs **W
 
 For issue and PR monitoring run `node ~/.local/bin/watch-github.mjs --repo OWNER/REPO --except LOGIN` as a background task. Use `--wake-on LOGIN` instead to watch only that actor. Preserve required filters when replacing a project script. On the first handoff use `--since ISO_TIME` from before the gap. The helper saves a timestamp and event fingerprints per repository and filter. Keep secrets and raw payloads out of logs.
 
+Wake for issue and PR activity, including comments, review requests and reviews. Keep branch creation and commit-only pushes quiet, even on an open PR or during catch-up. Do not start a separate commit watcher unless requested.
+
 The Bash guard can hold this background task for up to two minutes while memory recovers. Leave it running and avoid duplicate starts. Let it restart its own forwarder with backoff. It polls every five minutes only while disconnected, then runs one catch-up on a verified connection without adding a separate polling loop. A quiet repository alone is no sign of failure. If catch-up is incomplete, review activity directly from the reported time.
 
 Restart your own watcher once only if it exited or you confirm retries stalled beyond its maximum delay. If it exits on each matching event, rearm it while monitoring is still needed. Confirm the old watcher and forwarder have exited before replacing them. Verify a live connection or delivery. After each gap, check assigned issues and PRs directly for activity since the last confirmed event. A shared Claude group memory refusal describes the development budget. Check host memory separately before reporting a server shortage. Reassess a paused watch on your next normal wake.
