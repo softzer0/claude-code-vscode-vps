@@ -162,7 +162,9 @@ For repeated installs keep an optional, private `VPS-Setup/mcp-profiles.local.js
 
 For a private factory include a `footer` string. For a later install, pipe this file into `~/.local/bin/claude-mcp-pool --configure` on the SSH host. Use `--restore` with the same file before removing the entry to switch back.
 
-Only sessions using the same Unix login, checkout, guarded slice, command, version and matching environment share a host. Claude's session-specific messaging credentials are removed. Each client has a separate Unix socket connection, with no TCP listener. Sharing assumes a trusted account. A process crash can affect every attached client. Startup failure before connecting falls back to the original command. A broken connection never replays a request. The host exits three seconds after the final client disconnects.
+Only sessions using the same Unix login, checkout, guarded slice, command, version and matching environment share a host. Claude's session-specific messaging credentials are removed. Each client has a separate Unix socket connection, with no TCP listener. Sharing assumes a trusted account. A process crash can affect every attached client. A broken connection never replays a request. The host exits three seconds after the final client disconnects.
+
+The launcher reuses an existing host first. For a new one, it waits up to eight seconds for a slot and connection. Imports run one at a time per login. A launch needs 320 MiB of headroom below the lower of the Claude memory limits, 512 MiB available on the host and less than 5% memory pressure over ten seconds. While starting, it stops an unattached host if headroom falls below 96 MiB or host availability drops below 384 MiB, if pressure rises, or if the launch times out. It never starts a second private server on failure. If MCP is deferred, Claude can continue without that integration. Reconnect it when there is room.
 
 Reconnect the MCP server in each Claude session to adopt changes. Check the sockets in `/run/user/$(id -u)/claude-mcp`. To opt out restore the original MCP command and reconnect.
 

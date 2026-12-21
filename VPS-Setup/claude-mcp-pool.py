@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -64,6 +65,65 @@ def dial(address):
         raise
 
 
+START_TIMEOUT = 8
+MIB = 1024 * 1024
+
+
+class Deferred(OSError):
+    """Skip an optional server without stalling the interactive client."""
+
+
+def check_room(starting, group=None, meminfo=Path('/proc/meminfo')):
+    # Scope() has verified the enclosing user slice. Its soft cap can stall
+    # every conversation long before the host runs out of memory.
+    if group is None:
+        relative = Path(Path('/proc/self/cgroup').read_text().strip().removeprefix('0::'))
+        group = Path('/sys/fs/cgroup') / relative.parent.relative_to('/')
+    used = int((group / 'memory.current').read_text())
+    bounds = [(group / name).read_text().strip() for name in ('memory.high', 'memory.max')]
+    free = min([int(n) for n in bounds if n.isdigit()] or [1 << 62]) - used
+    available = next((int(row.split()[1]) // 1024 for row in meminfo.read_text().splitlines()
+                      if row.startswith('MemAvailable:')), 0)
+    psi = (group / 'memory.pressure').read_text().splitlines()[0]
+    stalls = float(dict(pair.split('=') for pair in psi.split()[1:])['avg10'])
+    # Allow for the Node import and the Claude process still initializing.
+    if free < (320 if starting else 96) * MIB or available < (512 if starting else 384) or stalls >= 5:
+        raise Deferred('Insufficient memory headroom')
+
+
+def launch(command, address, env, deadline):
+    # No client can attach before the first dial because the per-key lock is
+    # held. Reap only the process we just started if it never becomes ready.
+    check_room(True)
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    proc = subprocess.Popen(command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    attached = False
+    try:
+        check_at = 0
+        while proc.poll() is None and time.monotonic() < deadline:
+            if time.monotonic() >= check_at:
+                check_room(False)
+                check_at = time.monotonic() + 0.2
+            try:
+                client = dial(address)
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.05)
+                continue
+            attached = True
+            return client
+        raise OSError('MCP host unavailable')
+    finally:
+        if not attached and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1)
+
+
 def connect(args):
     # Only the operator-specified module is eligible. Never infer compatibility.
     node = Path(shutil.which('node') or '').resolve(strict=True)
@@ -76,9 +136,10 @@ def connect(args):
     options = [str(entry), args.sha256, args.version, args.factory, args.footer]
     key = identity(folder, [prefix, str(node), options, args.command, entry.stat().st_mtime_ns], env)
     address = key.with_suffix('.sock')
-    # Serialize cold launches, including two clients starting in the same tick.
+    # Existing clients can always reuse a running host. Serialize new imports
+    # across profiles so two different servers cannot spend the same headroom.
     with key.with_suffix('.lock').open('a') as lock:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + START_TIMEOUT
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -96,15 +157,17 @@ def connect(args):
                 raise
             address.unlink()
         # A separate scope survives the first client's exit, inside the same cap.
-        proc = subprocess.Popen(prefix + [str(node), '--optimize-for-size', str(HOST), str(address), *options],
-                                env=env, start_new_session=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while proc.poll() is None and time.monotonic() < deadline:
-            try:
-                return dial(address)
-            except (FileNotFoundError, ConnectionRefusedError):
-                time.sleep(0.05)
-        raise OSError('MCP host unavailable')
+        with (folder / '.launch').open('a') as admission:
+            while True:
+                try:
+                    fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    time.sleep(0.05)
+            command = prefix + [str(node), '--optimize-for-size', str(HOST), str(address), *options]
+            return launch(command, address, env, deadline)
 
 
 def bridge(sock):
@@ -197,12 +260,19 @@ def main():
         parser.error('Expected -- node ENTRY [ARGS...]')
     if checksum(args.command[1]) != args.sha256:
         parser.error('MCP module changed. Review the new build or restore the original configuration.')
+    def cancelled(signum, frame):
+        raise SystemExit(128 + signum)
+
+    # Let launch() clean up on cancellation. Never start a second private
+    # runtime after a slow, failed or refused shared launch.
+    signal.signal(signal.SIGTERM, cancelled)
+    signal.signal(signal.SIGHUP, cancelled)
     try:
         sock = connect(args)
-    except (ValueError, OSError, IndexError):
-        # No data crossed the wire yet. Never replay tool requests after a disconnect.
-        print('MCP pool unavailable, starting the original private server.', file=sys.stderr)
-        os.execvp('node', args.command)
+    except Deferred:
+        raise SystemExit('MCP deferred for memory pressure. Reconnect when memory is available.') from None
+    except (ValueError, OSError, IndexError, subprocess.TimeoutExpired):
+        raise SystemExit('MCP host unavailable. Check the managed configuration before reconnecting.') from None
     with sock:
         bridge(sock)
 

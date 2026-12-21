@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 CPU = runpy.run_path(str(ROOT / 'claude-cpu.py'))
@@ -59,6 +60,51 @@ class Allocation(unittest.TestCase):
 
 @unittest.skipUnless(LINUX, 'Linux Unix-domain transport')
 class Pool(unittest.TestCase):
+    def test_cold_launch_checks_local_soft_cap_and_host_pressure(self):
+        pool = runpy.run_path(str(ROOT / 'claude-mcp-pool.py'))
+        with tempfile.TemporaryDirectory() as d:
+            group = Path(d)
+            meminfo = group / 'meminfo'
+            meminfo.write_text('MemAvailable: 1000000 kB\n')
+            (group / 'memory.high').write_text(str(1024 << 20))
+            (group / 'memory.max').write_text(str(1152 << 20))
+            (group / 'memory.pressure').write_text('some avg10=0.00 avg60=0.00\n')
+            def room(used, starting=True):
+                (group / 'memory.current').write_text(str(used << 20))
+                pool['check_room'](starting, group, meminfo)
+            room(704)
+            with self.assertRaises(pool['Deferred']): room(758)
+            room(885, False)
+            with self.assertRaises(pool['Deferred']): room(960, False)
+            (group / 'memory.high').write_text('max')
+            with self.assertRaises(pool['Deferred']): room(900)
+            (group / 'memory.pressure').write_text('some avg10=12.5 avg60=1.0\n')
+            with self.assertRaises(pool['Deferred']): room(100)
+            (group / 'memory.pressure').write_text('some avg10=0.00 avg60=0.00\n')
+            meminfo.write_text('MemAvailable: 200000 kB\n')
+            with self.assertRaises(pool['Deferred']): room(100)
+
+    def test_slow_host_is_reaped_and_never_falls_back(self):
+        pool = runpy.run_path(str(ROOT / 'claude-mcp-pool.py'))
+        launch = pool['launch']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pid = root / 'pid'
+            cmd = [sys.executable, '-c',
+                   'import os,time,sys;open(sys.argv[1],"w").write(str(os.getpid()));time.sleep(30)', str(pid)]
+            with patch.dict(launch.__globals__, check_room=lambda starting: None):
+                with self.assertRaises(OSError):
+                    launch(cmd, root / 'unavailable.sock', os.environ, time.monotonic() + 1)
+            self.assertTrue(pid.is_file())
+            with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
+            def failed(args):
+                raise TimeoutError
+            argv = ['launcher','--sha256','hash','--factory','start','--version','1','--','node','entry']
+            with patch.dict(pool['main'].__globals__, connect=failed, checksum=lambda _: 'hash'), \
+                 patch.object(sys, 'argv', argv), patch('signal.signal'), patch('os.execvp') as private:
+                with self.assertRaisesRegex(SystemExit, 'MCP host unavailable'): pool['main']()
+                private.assert_not_called()
+
     def test_identity_and_permissions(self):
         pool = runpy.run_path(str(ROOT / 'claude-mcp-pool.py'))
         with tempfile.TemporaryDirectory() as d:
@@ -113,11 +159,12 @@ class Pool(unittest.TestCase):
             self.assertEqual(json.loads(path.read_bytes()), initial)
 
     def test_shared_host_independent_clients(self):
-        # Only substitute systemd and the runtime directory in the Linux test container.
+        # Supply the development slice and runtime directory in the isolated test container.
         script = """
 import runpy,sys
 main = runpy.run_path(sys.argv.pop(1))['main']
 main.__globals__['scope'] = lambda: []
+main.__globals__['check_room'] = lambda starting: None
 main.__globals__['private_dir'] = lambda root: root.__class__.cwd()
 main()
 """
