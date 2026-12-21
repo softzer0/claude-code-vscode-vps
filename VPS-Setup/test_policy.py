@@ -109,6 +109,7 @@ class Policy(unittest.TestCase):
             self.assertIn('only while disconnected',result)
             self.assertIn('one catch-up',result)
             self.assertIn('restart its own forwarder with backoff',result)
+            self.assertIn('Planned update',result)
             self.assertIn('Restart your own watcher once only',result)
             self.assertIn('Verify a live connection or delivery',result)
             self.assertIn('without adding a separate polling loop',result)
@@ -127,12 +128,58 @@ class Policy(unittest.TestCase):
         setup=(root/'protect-vps.sh').read_text(encoding='utf8')
         source=(root/'watch-github.mjs').read_bytes()
         install=setup[setup.index('watcher_src='):setup.index('usage_src=')]
-        rendered=install.replace('INSERT_WATCHER_BASE64',base64.b64encode(source).decode())
+        installer=(root/'install-watcher.py').read_text(encoding='utf8')
+        rendered=install.replace('INSERT_WATCHER_INSTALLER',installer).replace('INSERT_WATCHER_BASE64',base64.b64encode(source).decode())
         write=[]
-        exec(rendered,dict(base64=base64,watcher='watcher',put=lambda *args:write.append(args)))
-        self.assertEqual(write,[('watcher',source.decode(),0o700)])
+        import tempfile,hashlib,shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)
+            watcher=home/'.local/bin/watch-github.mjs'
+            env=dict(base64=base64,watcher=watcher,home=home,shutil=shutil,put=lambda *args:write.append(args))
+            with patch('shutil.which',return_value=None):
+                exec(rendered,env)
+            self.assertEqual(write,[(watcher,source.decode(),0o700)])
+            write.clear()
+            with patch('shutil.which',return_value='node'), patch('subprocess.run') as run:
+                run.side_effect=subprocess.CalledProcessError(1,'node')
+                with self.assertRaises(subprocess.CalledProcessError):exec(rendered,env)
+                self.assertFalse(write)
+                run.side_effect=None
+                exec(rendered,env)
+                self.assertEqual(run.call_args.kwargs['input'],source)
+                self.assertTrue(run.call_args.kwargs['check'])
+            self.assertEqual(write,[(watcher,source.decode(),0o700),
+                (watcher.with_name('watch-github.mjs.reload'),hashlib.sha256(source).hexdigest()+'\n',0o600)])
         self.assertIn('INSERT_WATCHER_BASE64',(root/'Setup-Vps.ps1').read_text())
         self.assertIn('Claude development guard',source.decode())
+
+    @unittest.skipUnless(sys.platform=='linux','Linux installation permissions')
+    def test_watcher_only_update(self):
+        import tempfile,os,hashlib
+        if not os.getuid():self.skipTest('Requires a non-root development login')
+        installer=runpy.run_path(str(root/'install-watcher.py'))
+        update=installer['update_installed_watcher']
+        source=(root/'watch-github.mjs').read_text()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp)), \
+             patch('shutil.which',return_value='node'), \
+             patch('subprocess.run') as run:
+            watcher=Path(tmp)/'.local/bin/watch-github.mjs'
+            watcher.parent.mkdir(mode=0o700,parents=True)
+            with self.assertRaises(SystemExit):update(source)
+            watcher.write_text('custom watcher')
+            with self.assertRaises(SystemExit):update(source)
+            watcher.write_text(source+'\n// old')
+            marker=watcher.with_name(watcher.name+'.reload')
+            marker.symlink_to(watcher)
+            with self.assertRaises(SystemExit):update(source)
+            marker.unlink()
+            update(source)
+            run.assert_called_once()
+            self.assertEqual(watcher.read_text(),source)
+            self.assertEqual(marker.read_text(),hashlib.sha256(source.encode()).hexdigest()+'\n')
+            before=marker.stat().st_ino
+            update(source)
+            self.assertEqual(marker.stat().st_ino,before)
 
     def test_global_policy_refresh(self):
         import tempfile

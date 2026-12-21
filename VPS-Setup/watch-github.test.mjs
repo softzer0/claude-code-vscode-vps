@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -247,9 +247,35 @@ test('bounded catch-up finds old threads on later pages, reviews and inline comm
   await assert.rejects(changes(cfg, Date.parse(now), async () => Array(100).fill(issue)), /limit/);
 });
 
+test('a deliberate stop or startup error cannot request maintenance', {
+  skip: process.platform !== 'linux', timeout: 10000,
+}, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'watcher-stop-'));
+  const cmd = join(home, '.local/bin/watch-github.mjs');
+  mkdirSync(join(home, '.local/bin'), { recursive: true, mode: 0o700 });
+  writeFileSync(cmd, readFileSync(new URL('./watch-github.mjs', import.meta.url)), { mode: 0o700 });
+  const start = () => spawn(process.execPath, [cmd, ...args], { env: { HOME: home, PATH: home } });
+  const p = start();
+  t.after(() => { if (p.exitCode === null) p.kill(); rmSync(home, { recursive: true, force: true }); });
+  let output = '';
+  p.stderr.on('data', data => { output += data; });
+  const done = once(p, 'close');
+  for (let i = 0; i < 100 && !output.includes('Forwarder unavailable'); i++) await wait(40);
+  assert.match(output, /Forwarder unavailable/);
+  p.kill('SIGTERM');
+  assert.deepEqual(await done, [0, null]);
+  assert.match(output, /Stop requested by SIGTERM/);
+  writeFileSync(join(home, '.local/state/claude-watches/github', cfg.scope + '.json'), 'invalid');
+  const failed = start();
+  failed.stderr.on('data', data => { output += data; });
+  assert.deepEqual(await once(failed, 'close'), [1, null]);
+  assert.match(output, /Could not start watcher/);
+  assert.doesNotMatch(output, /Planned update/);
+});
+
 // Exercise the real subprocess, state, activation and local listener with no GitHub credentials.
 test('Linux CLI checks activation, reconnects, receives signed deliveries and cleans up', {
-  skip: process.platform !== 'linux', timeout: 30000,
+  skip: process.platform !== 'linux', timeout: 50000,
 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'watcher-test-'));
   const fake = join(home, 'gh');
@@ -299,8 +325,17 @@ if (cmd === 'api') {
   }, 40);
 }
 `, { mode: 0o700 });
-  const cmd = fileURLToPath(new URL('./watch-github.mjs', import.meta.url));
-  const p = spawn(process.execPath, [cmd, ...args], {
+  const cmd = join(home, '.local/bin/watch-github.mjs');
+  const original = readFileSync(fileURLToPath(new URL('./watch-github.mjs', import.meta.url)), 'utf8');
+  mkdirSync(join(home, '.local/bin'), { recursive: true, mode: 0o700 });
+  const publish = (path, body) => {
+    writeFileSync(path + '.tmp', body, { mode: 0o700 });
+    renameSync(path + '.tmp', path);
+  };
+  const announce = source => publish(cmd + '.reload', createHash('sha256').update(source).digest('hex') + '\n');
+  publish(cmd, original);
+  announce(original);
+  const p = spawn(process.execPath, [cmd, ...args, '--since', '2021-01-01T00:00:00Z'], {
     cwd: home, env: { HOME: home, PATH: home + ':' + process.env.PATH },
   });
   let output = '';
@@ -329,10 +364,36 @@ if (cmd === 'api') {
   await until(() => output.split('Catch-up complete').length === 4);
   assert.equal(read().match(/read /g)?.length, 9);
   assert.doesNotMatch(read(), /early/);
+  const reload = typeof process.execve === 'function';
+  if (reload) {
+    const checkpoint = join(home, '.local/state/claude-watches/github', cfg.scope + '.json');
+    const before = JSON.parse(readFileSync(checkpoint));
+    const updated = original + '\nconsole.error("Reloaded version", process.pid, options(process.argv.slice(2)).scope);\n';
+    announce(original);
+    await wait(80);
+    publish(cmd, updated);
+    announce('wrong version');
+    await wait(100);
+    assert.doesNotMatch(output, /Planned update/);
+    announce(updated);
+    await until(() => output.includes('Planned update'));
+    await until(() => read().split('hooks no').length === 4);
+    assert.ok(output.includes('Reloaded version ' + p.pid + ' ' + cfg.scope));
+    const after = JSON.parse(readFileSync(checkpoint));
+    assert.deepEqual(after, before);
+    writeFileSync(join(home, 'active'), 'yes');
+    await until(() => output.split('Catch-up complete').length === 5);
+    announce(updated);
+    await wait(100);
+    assert.equal(output.match(/Planned update/g)?.length, 1);
+    assert.equal(read().match(/read /g)?.length, 12);
+    assert.equal(output.includes('Woken:'), false);
+  }
   writeFileSync(join(home, 'send'), 'yes');
   assert.deepEqual(await done, [0, null]);
   assert.match(output, /#88 issue_comment by Alice/);
   assert.match(read(), /deleted repos\/demo\/project\/hooks\/321/);
-  assert.equal(read().match(/deleted /g)?.length, 2);
+  assert.equal(read().match(/deleted /g)?.length, reload ? 3 : 2);
+  assert.equal(output.match(/Woken:/g)?.length, 1);
   assert.doesNotMatch(output, /secret|sha256=|Could not confirm removal/);
 });

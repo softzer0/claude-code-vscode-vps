@@ -206,6 +206,16 @@ A branch creation or commit push alone never wakes Claude. A PR webhook can stil
 
 Polling, catch-up and live deliveries share a record of event fingerprints. Each scan checks the entire batch against that record before discarding old entries. The watcher keeps every fingerprint in the recovery window plus five minutes for delayed deliveries, even after a restart. A batch of matches wakes Claude once and reports the number of additional matches.
 
+#### Updating an active watcher
+
+To update only the watcher for an existing managed login, run `./Setup-Vps.ps1 -SshAlias $target -Step Watcher` from this directory in PowerShell 7. This leaves Claude sessions, settings and resource limits alone.
+
+On an existing installation, both this step and Guard check the new script with Node and publish its SHA-256 digest in `~/.local/bin/watch-github.mjs.reload` after installation. A managed watcher that sees a matching change logs `Planned update`, closes its forwarder and reloads in the same Claude background task. It keeps the repository, filters and checkpoint, reconnects and checks the gap. No extra Claude turn or periodic update check is required. An unchanged install does nothing.
+
+Existing watchers without reload support pick up this behavior on their next normal start. The provisioned Linux Node runtime supports in-place updates. On an older runtime without `process.execve`, the next normal start picks up the new script. An ordinary stop signal still stops the task. An update failure or unexpected exit needs investigation and stays subject to the restart limit.
+
+#### Recovery and resource limits
+
 A busy repository can exceed the 20-request recovery budget. If the watcher reports an incomplete check it keeps the previous checkpoint. Review activity directly from the reported time. If retries stall, confirm your own watcher and forwarder exited before restarting once.
 
 [GitHub does not automatically redeliver failed events](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks). When a watcher deliberately exits to wake a session, start it again if monitoring is still needed. After each gap, verify the connection and check assigned issues and pull requests directly for missed activity, including older items outside the polling window.

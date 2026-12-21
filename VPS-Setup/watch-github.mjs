@@ -2,7 +2,7 @@
 // Claude development guard. One-shot GitHub watcher for a Linux SSH login.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createLock } from 'node:net';
 import { homedir } from 'node:os';
@@ -33,6 +33,8 @@ export function options(args) {
   const title = v.title || '';
   return {
     repo, scope: digest(JSON.stringify([repo, actor, !!v.except, title])),
+    // A live update resumes the saved cursor. Never replay the initial handoff time.
+    resume: ['--repo', repo, v.except ? '--except' : '--wake-on', actor, ...(title ? ['--title=' + title] : [])],
     start: v.since ? Math.floor(Date.parse(v.since) / 1000) * 1000 : second(),
     matches(login, subject) {
       return !!login && !login.endsWith('[bot]') && (login.toLowerCase() === actor) !== !!v.except &&
@@ -223,6 +225,47 @@ export function record(state, entries, through, observed = through) {
   return fresh;
 }
 
+// Only the managed installation can request a reload. A signal, a file edit or
+// a stale marker cannot authorize one. Observe the directory across atomic renames.
+function updates(log, reload) {
+  const dir = join(homedir(), '.local/bin');
+  const script = join(dir, 'watch-github.mjs');
+  const marker = 'watch-github.mjs.reload';
+  if (process.argv[1] !== script) return;
+  if (typeof process.execve !== 'function') {
+    log('In-place updates unavailable. The next normal launch will use the installed version.');
+    return;
+  }
+  function owned(path, directory = false) {
+    const stat = lstatSync(path);
+    return stat.uid === process.getuid() && !(stat.mode & 0o022) &&
+      (directory ? stat.isDirectory() : stat.isFile());
+  }
+  function version() {
+    if (!owned(dir, true) || !owned(script)) throw Error('Unsafe installation');
+    return digest(readFileSync(script));
+  }
+  function requested() {
+    const path = join(dir, marker);
+    if (!owned(path) || lstatSync(path).size !== 65) return;
+    const next = readFileSync(path, 'utf8').trim();
+    if (next !== running && next === version()) return next;
+  }
+  let running;
+  try {
+    running = version();
+    const listener = watch(dir, { persistent: false }, (event, file) => {
+      if (event !== 'rename' || file !== marker) return;
+      try {
+        const next = requested();
+        if (next) reload(() => requested() === next);
+      } catch { log('Ignored an unreadable update marker.'); }
+    });
+    listener.on('error', () => log('Update monitor failed. Continue watching GitHub until the next launch.'));
+    return listener;
+  } catch { log('Update monitor unavailable. Continue watching GitHub until the next launch.'); }
+}
+
 async function main(config) {
   process.umask(0o077);
   // One subscription per login and repository. Linux abstract sockets vanish on exit.
@@ -244,7 +287,8 @@ async function main(config) {
     return stdout ? JSON.parse(stdout) : null;
   };
   let child, owned, stopped = false, connected = false, epoch = 0, failures = 0;
-  let retry, activationTimeout, pendingEvent;
+  let retry, activationTimeout, pendingEvent, cleaning, monitor;
+  let cancelled = false;
   function log(text) { console.error(config.repo + ': ' + text); }
   function accept(entries, through) {
     if (stopped) return;
@@ -313,20 +357,41 @@ async function main(config) {
       try { process.kill(-proc.pid, 'SIGTERM'); } catch { /* already exited */ }
     }
   }
-  async function finish(code) {
+  async function finish(code, update) {
     if (stopped) return;
     stopped = true;
+    monitor?.close();
     epoch++;
     recover.stop();
     clearTimeout(retry);
     clearTimeout(activationTimeout);
     server.close();
+    if (update) log('Planned update. Reloading this task in place.');
+    const closed = update && child ? new Promise(resolve => {
+      const timer = setTimeout(() => resolve(false), 8000);
+      child.once('close', () => { clearTimeout(timer); resolve(true); });
+    }) : true;
     terminate(child);
-    await cleanup();
+    await (cleaning ?? cleanup());
+    const ready = await closed;
     lock.close();
+    if (update && !cancelled) {
+      try {
+        if (!ready || !update()) throw Error('Update interrupted');
+        // Keep Claude's original background task, stdio and resource limits.
+        process.execve(process.execPath, [process.execPath, process.argv[1], ...config.resume]);
+      } catch {
+        log('Update failed. Check the installation before rearming.');
+        process.exit(1);
+      }
+    }
     process.exit(code);
   }
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(sig, () => void finish(0));
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(sig, () => {
+    cancelled = true;
+    log('Stop requested by ' + sig + '.');
+    void finish(0);
+  });
   function down() {
     if (connected) log('Forwarding interrupted. Fallback armed.');
     connected = false;
@@ -395,7 +460,10 @@ async function main(config) {
       clearTimeout(activationTimeout);
       if (connected && Date.now() - started >= 600000) failures = 0;
       down();
-      await cleanup();
+      cleaning = cleanup();
+      await cleaning;
+      cleaning = undefined;
+      if (stopped) return;
       if (pendingEvent) {
         accept([pendingEvent], state.since);
         pendingEvent = undefined;
@@ -405,6 +473,7 @@ async function main(config) {
     proc.once('error', ended);
     proc.once('close', ended);
   }
+  monitor = updates(log, check => void finish(0, check));
   log('Starting webhook watcher.');
   await start();
 }

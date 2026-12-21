@@ -5,7 +5,7 @@ param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias,
   [Parameter(Mandatory)]
-  [ValidateSet('Guard','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','Plugins','Verify','Base','All')]
+  [ValidateSet('Guard','Watcher','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','Plugins','Verify','Base','All')]
   [string]$Step,
   [switch]$SkipClaudeWake,
   [switch]$SkipClaudeCode
@@ -18,6 +18,18 @@ $selected = switch ($Step) {
   default { $Step }
 }
 $options=@('-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','BatchMode=yes','-o','ConnectTimeout=12',$SshAlias)
+if ($Step -eq 'Watcher' -or $selected -contains 'Guard') {
+  $installer=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'install-watcher.py')).Replace([string][char]13,'')
+  $watcher=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'watch-github.mjs')).Replace([string][char]13,'')
+  $watcherData=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($watcher))
+}
+# Existing managed watchers only. This step cannot provision a login or change the guard.
+if ($Step -eq 'Watcher') {
+  $apply="import base64`n$installer`nupdate_installed_watcher(base64.b64decode('$watcherData',validate=True).decode())"
+  $apply | ssh -T @options 'python3 -I -B -'
+  if ($LASTEXITCODE) { throw 'Watcher update failed.' }
+  return
+}
 $check='test "$(id -un)" = claudedev && test "$(id -Gn)" = claudedev && ! test -w /var/run/docker.sock && ! sudo -n true >/dev/null 2>&1'
 & ssh -T @options $check
 if($LASTEXITCODE){throw 'Use the dedicated claudedev login created by New-DevVps.ps1. Check SSH access, account groups, sudo and Docker permissions.'}
@@ -52,8 +64,7 @@ foreach ($name in $selected) {
       $body=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $item.Value)).Replace([string][char]13,'')
       $scriptText=$scriptText.Replace("INSERT_$($item.Key)_BASE64",[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body)))
     }
-    $watcher=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'watch-github.mjs')).Replace([string][char]13,'')
-    $scriptText=$scriptText.Replace('INSERT_WATCHER_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($watcher)))
+    $scriptText=$scriptText.Replace('INSERT_WATCHER_INSTALLER',$installer).Replace('INSERT_WATCHER_BASE64',$watcherData)
     $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
     $scriptText=$scriptText.Replace('INSERT_GUARD_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook)))
     $usage=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'claude-usage.py')).Replace([string][char]13,'')
