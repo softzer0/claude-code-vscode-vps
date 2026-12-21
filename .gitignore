@@ -16,3 +16,4 @@ Linux-Worker/projects.json*
 *.key
 .vscode/
 public/
+VPS-Setup/mcp-profiles.local.json

@@ -48,6 +48,10 @@ foreach ($name in $selected) {
     $scriptText=$scriptText.Replace('INSERT_POLICY_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($policy)))
   }
   if ($name -eq 'Guard') {
+    foreach($item in @{'CPU'='claude-cpu.py';'POOL'='claude-mcp-pool.py';'HOST'='claude-mcp-host.mjs'}.GetEnumerator()) {
+      $body=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $item.Value)).Replace([string][char]13,'')
+      $scriptText=$scriptText.Replace("INSERT_$($item.Key)_BASE64",[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body)))
+    }
     $watcher=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'watch-github.mjs')).Replace([string][char]13,'')
     $scriptText=$scriptText.Replace('INSERT_WATCHER_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($watcher)))
     $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
@@ -88,4 +92,9 @@ foreach ($name in $selected) {
   }
   $scriptText | ssh -T @options $command
   if ($LASTEXITCODE -ne 0) { throw "$name failed. Resolve the reported issue and rerun that step." }
+  $profiles = Join-Path $PSScriptRoot 'mcp-profiles.local.json'
+  if ($name -in 'Guard','Plugins' -and (Test-Path -LiteralPath $profiles -PathType Leaf)) {
+    [IO.File]::ReadAllText($profiles) | ssh -T @options '"$HOME/.local/bin/claude-mcp-pool" --configure'
+    if ($LASTEXITCODE) { throw 'Review the pinned MCP plugin profiles before continuing.' }
+  }
 }

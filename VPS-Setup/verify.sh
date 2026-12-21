@@ -3,6 +3,9 @@ set -euo pipefail
 [[ $(id -u) != 0 ]] || exit 1
 cd "$HOME"
 export PATH="$HOME/.local/bin:$PATH"
+systemctl --user is-active --quiet claude-cpu.service
+test -x "$HOME/.local/bin/claude-mcp-pool"
+test -f "$HOME/.local/bin/claude-mcp-host.mjs"
 test -x "$HOME/.local/bin/local-check"
 test -x "$HOME/.local/bin/claude-usage"
 claude-usage --cached >/dev/null

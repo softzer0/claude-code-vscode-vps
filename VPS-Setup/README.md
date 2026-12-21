@@ -48,6 +48,12 @@ Choose a passphrase for the new key and load it when prompted. Only the public k
 
 If setup stops after account creation, keep the administrator session open. Check `ssh example-dev id` and ensure only claudedev appears. Load the new key with `ssh-add "$HOME\.ssh\example-dev-ed25519"` if needed. After resolving the error, resume with `.\Setup-Vps.ps1 -SshAlias $target -Step Base` and `..\Windows-Worker\Worker.ps1 Register -SshAlias $target`. Never grant sudo or Docker access to resolve a guard failure.
 
+### CPU allocation while you work
+
+Guard enables `claude-cpu.service` under the SSH login. Every four seconds it samples spare CPU, available memory, CPU use by other processes in the account, and Linux pressure counters for CPU, memory and I/O. Three consecutive healthy samples allow Claude to use up to 90% of the account CPU budget. Moderate load returns it to 65%. Under pressure it drops to three quarters of that baseline on the next sample. The outer account limit, memory limits and task count stay fixed.
+
+Check `systemctl --user status claude-cpu.service` and `systemctl --user show claudedev.slice -p CPUQuotaPerSecUSec`. Run `systemctl --user disable --now claude-cpu.service` to restore the fixed baseline. Running Guard again re-enables it.
+
 ### Claude plan usage
 
 After signing in to Claude Code in VS Code, run `claude-usage` in the remote terminal to see the shared five-hour and weekly balances, UTC resets and suggested pace. The Guard step installs this command and the global instructions. Rerun Guard to update an existing dedicated account. SessionStart reads only the local cache and asks Claude to check when needed.
@@ -120,6 +126,46 @@ The extension installer requires the default stable VS Code Server location and 
 
 From PowerShell in VPS-Setup, `./Setup-Vps.ps1 -SshAlias $target -Step Plugins` installs six user plugins from their marketplaces. Review install-plugins.sh first. The list includes Figma, Frontend Design, SEOcc, Unslop Anything, Humanizer and Modern Web Guidance. Each service requires its own authorization. Use the Verify step to check the installed plugins and login state. The All step includes the plugins. Base works without them.
 
+### Optional shared MCP runtime
+
+Guard installs `~/.local/bin/claude-mcp-pool` and its Node host. Only opt in a trusted Node server that can create a **new independent server for every connection**. Most stdio commands cannot do this. Leave them unchanged. Use Node 22.15+ with `module.registerHooks` support.
+
+A compatible ES module exports an async factory that takes `{ stdin, stdout, env, cwd, version }` and returns a handle with `close()`. It must use the supplied streams, keep all dialogs, approvals and client state on the instance, and never depend on Claude's session ID or messaging socket. Audit the module and its dependencies for shared mutable state, process-wide handlers and writes to global environment variables. Keep the module and its locked dependencies in a trusted, versioned directory outside the checkout.
+
+For a reviewed server whose usual command is `node /absolute/server.mjs`, set its MCP configuration as follows. Substitute the actual login path, version, factory and the digest from `sha256sum /absolute/server.mjs`.
+
+```json
+{
+  "command": "/home/claudedev/.local/bin/claude-mcp-pool",
+  "args": ["--sha256", "<64 lowercase hex digits>", "--version", "1.0.0",
+           "--factory", "startStdioServer", "--", "node", "/absolute/server.mjs"]
+}
+```
+
+For an audited bundled CLI with a private factory, `--footer` before `--` accepts the exact final line that starts its CLI. The host replaces only that line in memory with a factory export. Supply the original command and arguments after `--`. A changed entry digest stops startup until reviewed. Recheck the configuration after plugin upgrades.
+
+For repeated installs keep an optional, private `VPS-Setup/mcp-profiles.local.json` next to the setup script on your provisioning machine. Guard and Plugins apply matching entries if the plugin is already installed. The helper checks the plugin version directory, original command, arguments and entry digest before changing just that server. Unlisted plugins and missing versions are skipped. The local profile stays out of Git. An example for a plugin whose command is `node ${CLAUDE_PLUGIN_ROOT}/server.mjs mcp` follows.
+
+```json
+[
+  {
+    "plugin": "marketplace/plugin/1.0.0",
+    "server": "example",
+    "module": "server.mjs",
+    "args": ["mcp"],
+    "version": "1.0.0",
+    "factory": "startStdioServer",
+    "sha256": "<64 lowercase hex digits>"
+  }
+]
+```
+
+For a private factory include a `footer` string. For a later install, pipe this file into `~/.local/bin/claude-mcp-pool --configure` on the SSH host. Use `--restore` with the same file before removing the entry to switch back.
+
+Only sessions using the same Unix login, checkout, guarded slice, command, version and matching environment share a host. Claude's session-specific messaging credentials are removed. Each client has a separate Unix socket connection, with no TCP listener. Sharing assumes a trusted account. A process crash can affect every attached client. Startup failure before connecting falls back to the original command. A broken connection never replays a request. The host exits three seconds after the final client disconnects.
+
+Reconnect the MCP server in each Claude session to adopt changes. Check the sockets in `/run/user/$(id -u)/claude-mcp`. To opt out restore the original MCP command and reconnect.
+
 ## 6. Check protection before resuming work
 
 The administrator step measures the lowest available RAM over four samples in three seconds and estimates idle CPU from /proc/stat. It accounts for CPU affinity and existing parent CPU and RAM limits. It sizes the dedicated [systemd user slice](https://man7.org/linux/man-pages/man5/user@.service.5.html) **once during provisioning**. Every SSH window, VS Code Server process, terminal, extension and Claude session under that user shares one budget. Multiple windows do not multiply it.
@@ -134,7 +180,7 @@ The administrator step measures the lowest available RAM over four samples in th
 
 These are conservative defaults. A 4 GiB host with 3 GiB available and two idle cores gets 1984 MiB and one core for the account. Persistent settings live under /etc/systemd/system/user-UID.slice.d/90-claude-dev.conf. The user setup verifies actual [cgroup resource controls](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html) before installing the tools. It stops if delegation is missing or the limits disagree. Running out of memory can terminate work in this account. Services outside this slice and future changes to server load remain independent.
 
-Save and reload the SSH window. Start a new Claude session. For the Claude GUI process tree, claudedev.slice further limits RAM to 60% of that account budget up to 4 GiB, CPU to 65% of that CPU budget and tasks to half the limit up to 512. In a remote terminal check `cat /proc/self/cgroup` and `systemctl show "user-$(id -u).slice" -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax`. Standalone CLI users can run `~/.local/bin/claude-limited claude` when installed.
+Save and reload the SSH window. Start a new Claude session. For the Claude GUI process tree, claudedev.slice further limits RAM to 60% of that account budget up to 4 GiB, CPU to a 65% baseline within that CPU budget and tasks to half the limit up to 512. In a remote terminal check `cat /proc/self/cgroup` and `systemctl show "user-$(id -u).slice" -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax`. Standalone CLI users can run `~/.local/bin/claude-limited claude` when installed.
 
 The guard adds instructions in ~/.claude/CLAUDE.md and a PreToolUse Bash hook in ~/.claude/settings.json. The hook recognizes common heavy commands and skips ordinary search strings, quoted message bodies and simple Python fixture edits. It is a resource safeguard with limited shell parsing. Keep automatic tasks disabled. Run `python -B test_guard.py` on Windows to check the command fixtures without executing their contents. Keep credentials and deployment groups away from this user.
 

@@ -76,6 +76,22 @@ export GOMAXPROCS=1 TURBO_CONCURRENCY=1 VITEST_MAX_WORKERS=1
 exec /usr/bin/systemd-run --user --quiet --scope --collect --expand-environment=no --slice=claudedev.slice -- "$@"
 ''',0o700)
 import base64
+cpu=home/'.local/bin/claude-cpu'
+pool=home/'.local/bin/claude-mcp-pool'
+host=home/'.local/bin/claude-mcp-host.mjs'
+service=unit.with_name('claude-cpu.service')
+for p in [cpu,pool,host,service]:
+ if p.exists() and 'Claude development guard' not in read(p):raise SystemExit('Existing custom file: '+str(p))
+cpu_src=base64.b64decode('INSERT_CPU_BASE64',validate=True).decode()
+pool_src=base64.b64decode('INSERT_POOL_BASE64',validate=True).decode()
+host_src=base64.b64decode('INSERT_HOST_BASE64',validate=True).decode()
+cpu_mod={'__name__':'provision'}
+exec(compile(cpu_src,'claude-cpu','exec'),cpu_mod)
+compile(pool_src,'claude-mcp-pool','exec')
+put(cpu,cpu_src,0o700)
+put(host,host_src)
+put(pool,pool_src,0o700)
+put(service,cpu_mod['unit'](unit.name,claude_cpu,account_cpu))
 guard_src=base64.b64decode('INSERT_GUARD_BASE64',validate=True).decode()
 compile(guard_src,'guard','exec')
 put(guard,guard_src,0o700)
@@ -169,6 +185,9 @@ vscode['claudeCode.claudeProcessWrapper']=str(wrapper)
 put(machine,json.dumps(vscode,indent=2,ensure_ascii=False)+'\n')
 PY
 systemctl --user daemon-reload
+systemctl --user enable claude-cpu.service
+systemctl --user restart claude-cpu.service
+systemctl --user is-active --quiet claude-cpu.service
 "$HOME/.local/bin/claude-limited" /bin/sh -ec '
 group=$(cut -d: -f3 /proc/self/cgroup)
 case "$group" in */claudedev.slice/*) ;; *) exit 1 ;; esac
@@ -179,6 +198,9 @@ num(){ sed -n "s/^$1=\\([0-9]*\\).*/\\1/p" "$cfg"; }
 test "$(cat memory.max)" = "$(( $(num MemoryMax)*1048576 ))"
 test "$(cat memory.high)" = "$(( $(num MemoryHigh)*1048576 ))"
 read quota period < cpu.max
-test "$((quota*100))" = "$(( $(num CPUQuota)*period ))"
+base=$(num CPUQuota)
+account=$(sed -n "s/^CPUQuota=\\([0-9]*\\).*/\\1/p" "/etc/systemd/system/user-$(id -u).slice.d/90-claude-dev.conf")
+test "$((quota*100))" -ge "$((base*3/4*period))"
+test "$((quota*100))" -le "$((account*9/10*period))"
 test "$(cat pids.max)" = "$(num TasksMax)"'
 echo "Guard verified. Save work and reload the SSH window before starting a new Claude session."
