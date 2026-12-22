@@ -1,6 +1,6 @@
 """Detect supported project roots and prepare dependency layers on the selected worker."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 import hashlib
 import io
@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import tarfile
+import tempfile
 import time
 import tomllib
 
@@ -47,6 +48,8 @@ class Plan:
     command: str
     env: list
     manager: str = ''
+    resolve: str = ''
+    lockfile: str = ''
 
 
 def archive_index(tf):
@@ -86,6 +89,30 @@ def inventory(archive):
 
 
 NODE_LOCKS = {'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lock', 'bun.lockb', 'npm-shrinkwrap.json'}
+DEP_GROUPS = ('dependencies','devDependencies','optionalDependencies','peerDependencies')
+
+
+def check_resolution_inputs(files, pn):
+    """Only ordinary registry versions and local pnpm workspace ranges may be resolved."""
+    for path,data in files.items():
+        if path != 'package.json' and not path.endswith('/package.json'):
+            continue
+        pkg = json.loads(data)
+        if pkg.get('overrides') or (pn and pkg.get('pnpm')):
+            raise Unsupported('Custom dependency overrides need a committed lockfile or registered runtime.')
+        for group in DEP_GROUPS:
+            for name,spec in pkg.get(group,{}).items():
+                if pn and isinstance(spec,str) and spec.startswith('workspace:'):
+                    spec = spec.removeprefix('workspace:')
+                if (not re.fullmatch(r'(?:@[\w.~-]+/)?[\w.~-]+',name,re.ASCII)
+                        or not isinstance(spec,str) or not re.fullmatch(r'[\w .*~^<>=|+-]{0,256}',spec,re.ASCII)):
+                    raise Unsupported('Automatic lock generation requires public registry versions or simple workspace ranges.')
+
+
+def check_lock_source(data):
+    if any(re.search(rb'(?:git\+|git://|git@|file:|https?://(?!registry\.npmjs\.org/))', line)
+           for line in data.splitlines() if b'resolved' in line or b'tarball' in line):
+        raise Unsupported('A lockfile uses a nonstandard dependency source. Use a registered runtime.')
 
 
 def node(files, suite, explicit):
@@ -93,13 +120,18 @@ def node(files, suite, explicit):
     locks = set(files) & NODE_LOCKS
     if len(locks) > 1 or locks - {'pnpm-lock.yaml', 'package-lock.json'}:
         raise Unsupported('Select one supported root lockfile, package-lock.json or pnpm-lock.yaml.')
-    pn = 'pnpm-lock.yaml' in files
+    pn = 'pnpm-lock.yaml' in locks or (not locks and (
+        'pnpm-workspace.yaml' in files or pkg.get('packageManager','').split('@')[0]=='pnpm'
+        or explicit in ('pnpm','modular')))
     pm = 'pnpm' if pn else 'npm'
-    if not locks and (any(pkg.get(x) for x in ('dependencies','devDependencies','optionalDependencies','peerDependencies','workspaces'))
-                      or 'pnpm-workspace.yaml' in files):
-        raise Unsupported('Commit the npm or pnpm lockfile before requesting a check.')
+    generate = not locks and (any(pkg.get(x) for x in DEP_GROUPS) or bool(pkg.get('workspaces'))
+                              or 'pnpm-workspace.yaml' in files)
+    if not locks and not generate and explicit == 'node-test':
+        # Native tests with no dependencies need no package manager.
+        pn = False
+        pm = 'npm'
     manager = pkg.get('packageManager', pm)
-    if manager.split('@')[0] != pm:
+    if (locks or generate or explicit != 'node-test') and manager.split('@')[0] != pm:
         raise Unsupported('The package manager and lockfile disagree. Check packageManager.')
     if explicit == 'auto' and not pkg.get('scripts', {}).get(suite):
         raise Unsupported('Missing root package script for this suite. Select an existing script or a registered runtime.')
@@ -124,9 +156,12 @@ def node(files, suite, explicit):
             raise Unsupported('Custom workspace configuration needs a registered runtime.')
         inputs['pnpm-workspace.yaml'] = workspace
     inputs.update({k: files[k] for k in locks})
-    if any(re.search(rb'(?:git\+|git://|git@|file:|https?://(?!registry\.npmjs\.org/))', line)
-           for k in locks for line in files[k].splitlines() if b'resolved' in line or b'tarball' in line):
-        raise Unsupported('A lockfile uses a nonstandard dependency source. Use a registered runtime.')
+    for k in locks:
+        check_lock_source(files[k])
+    resolve = lockfile = ''
+    if generate:
+        check_resolution_inputs(inputs, pn)
+        lockfile = 'pnpm-lock.yaml' if pn else 'package-lock.json'
     if pn:
         version = '10.29.1'
         if manager != pm:
@@ -134,13 +169,19 @@ def node(files, suite, explicit):
             if not match:
                 raise Unsupported('Automatic preparation supports pnpm 10. Use a registered runtime for other releases.')
             version = match[1]
-        install = ('npm install -g --prefix /tmp/tools --ignore-scripts pnpm@' + version +
-                   ' && pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile'
-                   ' --child-concurrency=1 --network-concurrency=4 --reporter=append-only')
+        bootstrap = 'npm install -g --prefix /tmp/tools --ignore-scripts pnpm@'+version
+        flags = (' --ignore-scripts --ignore-pnpmfile'
+                 ' --child-concurrency=1 --network-concurrency=4 --reporter=append-only')
+        install = bootstrap+' && pnpm install --frozen-lockfile'+flags if locks or generate else bootstrap
+        if generate:
+            resolve = bootstrap+' && pnpm install --lockfile-only --no-frozen-lockfile'+flags
     else:
-        install = 'npm ci --ignore-scripts --no-audit --no-fund' if locks else ''
-        if explicit == 'backend' and install:
-            install += ' --legacy-peer-deps'
+        flags = ' --ignore-scripts --no-audit --no-fund'
+        if explicit == 'backend':
+            flags += ' --legacy-peer-deps'
+        install = 'npm ci'+flags if locks or generate else ''
+        if generate:
+            resolve = 'npm install --package-lock-only'+flags
     major = '24'
     for k in ('.nvmrc', '.node-version'):
         if k in files:
@@ -148,7 +189,7 @@ def node(files, suite, explicit):
             if wanted not in ('20','22','24'):
                 raise Unsupported('Unsupported Node version. Select a compatible runtime.')
             major = wanted
-    return Plan('node', 'node:'+major+'-bookworm', inputs, install, '', [NODE_PATH], pm)
+    return Plan('node', 'node:'+major+'-bookworm', inputs, install, '', [NODE_PATH], pm, resolve, lockfile)
 
 
 def python_plan(names, files, suite):
@@ -344,6 +385,57 @@ def keep_recent(r, scope, key):
         r.log('Worker cache maintenance deferred')
 
 
+def upload_inputs(job,r,name,plan):
+    job.stage='dependency-input'
+    r.dc('exec','-i','-w','/tmp/project',name,'tar','--no-same-owner','--no-same-permissions',
+         '-xf','-',input=payload(plan),timeout=60)
+
+
+def resolve_node_lock(job,r,plan,base,project,scope):
+    """Called under the project lock. Keep the most recent resolution per package."""
+    # Image garbage collection or a base image refresh must not change versions.
+    identity=cache_key(plan,[plan.image,plan.resolve],project).encode()
+    package=hashlib.sha256(plan.lockfile.encode()).hexdigest()[:24]
+    path=r.state/('node-lock-'+scope+'-'+package+'.cache')
+    limit=24*1024*1024-sum(map(len,plan.files.values()))
+    raw=None
+    if path.is_file() and not path.is_symlink():
+        with path.open('rb') as stream:
+            if stream.readline(66)==identity+b'\n':
+                digest=stream.readline(66)
+                data=stream.read(limit+1)
+                if digest==hashlib.sha256(data).hexdigest().encode()+b'\n':
+                    raw=data
+    save=None
+    if raw is None:
+        # Only metadata is present. Install from the resulting lock in a fresh container.
+        name=start(job,r,plan,base,True,identity.decode())
+        try:
+            upload_inputs(job,r,name,plan)
+            job.cmd(name,'dependencies',plan.resolve,timeout=600)
+            raw=r.run(r.docker+['exec','-w','/tmp/project',name,'head','-c',str(limit+1),
+                                '--',plan.lockfile],stdout=subprocess.PIPE,check=True,timeout=45).stdout
+        finally:
+            r.dc('rm','-f','-v',name,timeout=45)
+        save=(path,identity+b'\n'+hashlib.sha256(raw).hexdigest().encode()+b'\n'+raw)
+    if not raw or len(raw)>limit:
+        raise Unsupported('Generated lockfile is empty or too large. Use a registered runtime.')
+    check_lock_source(raw)
+    job.node_lock='generated' if save else 'reused'
+    return replace(plan,files={**plan.files,plan.lockfile:raw}),save
+
+
+def save_resolution(path,body):
+    tmp=tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
+    try:
+        with tmp:
+            tmp.write(body)
+        os.replace(tmp.name,path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
 def prepare(job,r,plan):
     spec=job.j
     project=[spec['host'],spec['project'],r.projects[spec['project']].get('slug','')]
@@ -362,6 +454,9 @@ def prepare(job,r,plan):
             base=inspect(r,ref)
             if not base:
                 raise Unsupported('Base image unavailable. Check the worker registry connection.')
+        save=None
+        if plan.resolve:
+            plan,save=resolve_node_lock(job,r,plan,base,project,scope)
         key=cache_key(plan,base,project)
         if not plan.install:
             job.cache='base'
@@ -372,9 +467,7 @@ def prepare(job,r,plan):
         if not cached:
             name=start(job,r,plan,base,True,key)
             try:
-                job.stage='dependency-input'
-                r.dc('exec','-i','-w','/tmp/project',name,'tar','--no-same-owner','--no-same-permissions',
-                     '-xf','-',input=payload(plan),timeout=60)
+                upload_inputs(job,r,name,plan)
                 job.cmd(name,'dependencies',plan.install,timeout=1500)
                 job.stage='save-image'
                 job.progress(0,0)
@@ -385,6 +478,8 @@ def prepare(job,r,plan):
             if not cached:
                 raise Unsupported('Could not verify the prepared image.')
             job.cache='created'
+        if save:
+            save_resolution(*save)
         name=start(job,r,plan,cached,False,key)
         keep_recent(r,scope,key)
         return name
@@ -443,7 +538,11 @@ def node_test_dependencies(entries, read, folder):
     plan = node(inputs, 'test', 'node-test')
     if root and plan.install:
         plan.files = {root+k: v for k,v in plan.files.items()}
-        plan.install = 'cd '+shlex.quote('./'+root[:-1])+' && '+plan.install
+        cd = 'cd '+shlex.quote('./'+root[:-1])+' && '
+        plan.install = cd+plan.install
+        if plan.resolve:
+            plan.resolve = cd+plan.resolve
+            plan.lockfile = root+plan.lockfile
     return plan
 
 

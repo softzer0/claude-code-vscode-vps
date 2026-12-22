@@ -780,6 +780,7 @@ class Job:
   summary='stage='+self.stage+', seconds='+str(int(time.time()-start))
   if hasattr(self,'runtime'):summary+=', runtime='+self.runtime
   if hasattr(self,'cache'):summary+=', cache='+self.cache
+  if hasattr(self,'node_lock'):summary+=', lock='+self.node_lock
   if hasattr(self,'setup_hint'):summary+=', '+self.setup_hint
   if reason:summary+=', '+reason
   failed=self.status in ('failed','error')

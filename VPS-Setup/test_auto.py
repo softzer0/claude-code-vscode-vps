@@ -147,6 +147,103 @@ class Detection(unittest.TestCase):
         self.assertIn('cargo build --offline --locked',rust.command)
         self.assertNotIn('cargo build',rust.install)
 
+    def test_automatic_lock_selection_and_precedence(self):
+        for pm,lock in [('npm','package-lock.json'),('pnpm','pnpm-lock.yaml')]:
+            with self.subTest(pm=pm):
+                data={'package.json':json.dumps({'packageManager':pm,'scripts':{'test':'node --test'},
+                      'dependencies':{'@example/lib':'^1.0.0'}}),'test.test.mjs':'source'}
+                plan=self.detect(data)
+                self.assertEqual(plan.lockfile,lock)
+                self.assertEqual(plan.manager,pm)
+                self.assertIn('--ignore-scripts',plan.resolve)
+                self.assertIn('--package-lock-only' if pm=='npm' else '--lockfile-only',plan.resolve)
+                self.assertIn('npm ci' if pm=='npm' else '--frozen-lockfile',plan.install)
+                self.assertNotIn(b'source',auto.payload(plan))
+                targeted=self.detect(data,native_target='test.test.mjs')
+                self.assertEqual(targeted.resolve,plan.resolve)
+                self.assertEqual(targeted.install,plan.install)
+                committed=self.detect({**data,lock:'existing'})
+                self.assertFalse(committed.resolve)
+                self.assertEqual(committed.files[lock],b'existing')
+                self.assertEqual(committed.install,plan.install)
+        self.assertFalse(self.detect({'package.json':'{"scripts":{"test":"node --test"}}'}).resolve)
+        tools={'package.json':'{"packageManager":"pnpm@10.29.1","scripts":{"test":"node --test"}}'}
+        self.assertNotIn('pnpm install',self.detect(tools).install)
+        self.assertFalse(self.detect(tools,native_target='package.json').install)
+
+    def test_workspace_lock_generation_and_sources(self):
+        target='packages/a/sample.test.js'
+        data={'package.json':'{}','pnpm-workspace.yaml':"packages:\n  - packages/*\n",
+              'packages/a/package.json':'{"dependencies":{"lib":"workspace:*"}}',target:''}
+        plan=self.detect(data,native_target=target)
+        self.assertEqual(plan.lockfile,'pnpm-lock.yaml')
+        self.assertIn('--no-frozen-lockfile',plan.resolve)
+        self.assertIn('--ignore-pnpmfile',plan.resolve)
+        for spec in ['git+ssh://example.invalid/x','file:../dir','https://example.invalid/dep','owner/repo']:
+            with self.subTest(spec=spec):
+                bad={**data,'packages/a/package.json':json.dumps({'devDependencies':{'lib':spec}})}
+                self.assertRaisesRegex(auto.Unsupported,'registry versions',self.detect,bad,native_target=target)
+        self.assertRaises(auto.Unsupported,self.detect,{**data,'.npmrc':'registry=https://example.invalid'},native_target=target)
+        self.assertRaises(auto.Unsupported,self.detect,{**data,'yarn.lock':''},native_target=target)
+
+    def test_lock_survives_image_eviction_and_tracks_inputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls=[]
+            job=SimpleNamespace(j={'project':'demo','host':'vps'},name='demo',managed=True,
+                                containers=[],label='label',cmd=lambda n,stage,line,**kw:calls.append(line),
+                                progress=lambda *args:None)
+            r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],
+                              dc=lambda *a,**kw:None,run=lambda *a,**kw:SimpleNamespace(stdout=b'{"lockfileVersion":3}'))
+            src={'package.json':'{"scripts":{"test":"node --test"},"devDependencies":{"lib":"1"}}',
+                 'file.test.js':'original'}
+            def prepare(source,base='base',hit=False):
+                calls.clear()
+                plan=self.detect(source,native_target='file.test.js')
+                # The fourth distinct image also looks up the oldest tag for eviction.
+                responses=iter([base,'cached'] if hit else [base,None,'cached'])
+                with patch.object(auto,'inspect',side_effect=lambda *args:next(responses,None)):
+                    auto.prepare(job,r,plan)
+                self.assertNotIn(plan.lockfile,plan.files)
+                return job.node_lock,list(calls)
+            original=self.detect(src)
+            self.assertEqual(prepare(src),('generated',[original.resolve,original.install]))
+            self.assertEqual(prepare({**src,'file.test.js':'updated'},hit=True),('reused',[]))
+            self.assertEqual(prepare(src,base='refreshed'),('reused',[original.install]))
+            changed={**src,'package.json':src['package.json'].replace('"1"','"2"')}
+            self.assertEqual(prepare(changed),('generated',[original.resolve,original.install]))
+            self.assertEqual(len(list(Path(root).glob('node-lock-*.cache'))),1)
+            self.assertEqual(prepare({**changed,'.npmrc':'legacy-peer-deps=true'})[0],'generated')
+
+    def test_bad_generated_lock_is_never_installed(self):
+        with tempfile.TemporaryDirectory() as root:
+            plan=self.detect({'package.json':'{"scripts":{"test":"node --test"},"dependencies":{"lib":"1"}}'})
+            calls=[]
+            job=SimpleNamespace(j={'host':'vps','project':'demo'},name='demo',managed=True,
+                                containers=[],label='label',cmd=lambda n,p,line,**kw:calls.append(line))
+            r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],dc=lambda *a,**kw:None,
+                              run=lambda *a,**kw:SimpleNamespace(stdout=b'{"resolved":"https://example.invalid/pkg"}'))
+            with patch.object(auto,'inspect',return_value='base'):
+                self.assertRaisesRegex(auto.Unsupported,'nonstandard',auto.prepare,job,r,plan)
+            self.assertEqual(calls,[plan.resolve])
+            self.assertFalse(list(Path(root).glob('node-lock-*.cache')))
+
+    def test_failed_frozen_install_does_not_publish_generated_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            plan=self.detect({'package.json':'{"scripts":{"test":"node --test"},"dependencies":{"lib":"1"}}'})
+            def cmd(n,phase,line,**kwargs):
+                if line==plan.install:
+                    raise subprocess.CalledProcessError(1,'install')
+            calls=[]
+            job=SimpleNamespace(j={'host':'vps','project':'demo'},name='demo',managed=True,
+                                containers=[],label='label',cmd=cmd)
+            r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],
+                              dc=lambda *a,**kw:calls.append(a[0]),run=lambda *a,**kw:SimpleNamespace(stdout=b'{}'))
+            with patch.object(auto,'inspect',side_effect=['base',None]):
+                self.assertRaises(subprocess.CalledProcessError,auto.prepare,job,r,plan)
+            self.assertEqual(calls.count('rm'),2)
+            self.assertNotIn('commit',calls)
+            self.assertFalse(list(Path(root).glob('node-lock-*.cache')))
+
     def test_no_commit_on_install_failure(self):
         with tempfile.TemporaryDirectory() as root:
             calls=[]
@@ -268,13 +365,16 @@ class Detection(unittest.TestCase):
         data['package.json']='{"workspaces":["tools/**","!tools/a/*"]}'
         self.assertFalse(self.detect(data,native_target=target).install)
         data[target]='{"scripts":{"test":"node --test"},"dependencies":{"lib":"1"}}'
-        self.assertRaisesRegex(auto.Unsupported,'Commit the npm',self.detect,data,native_target=target)
+        plan=self.detect(data,native_target=target)
+        self.assertEqual(plan.lockfile,'tools/a/b/package-lock.json')
+        self.assertNotIn('package-lock.json',plan.files)
+        self.assertTrue(plan.resolve.startswith('cd ./tools/a/b && npm install --package-lock-only'))
         self.assertFalse(self.detect({'single.test.cjs':''},native_target='single.test.cjs').install)
 
-    def test_native_node_rejects_unsafe_or_missing_inputs(self):
+    def test_native_node_rejects_unsafe_inputs(self):
         target='pkg/sample.test.js'
         data={target:'','pkg/package.json':'{"dependencies":{"lib":"1"}}'}
-        for extra in [{},{'pkg/package.json':None},{'pkg/package-lock.json':None},
+        for extra in [{'pkg/package.json':None},{'pkg/package-lock.json':None},
                       {'pkg/package-lock.json':'{}','pkg/pnpm-lock.yaml':'x'},
                       {'pkg/package-lock.json':'{"resolved":"https://example.invalid/lib"}'},
                       {'pkg/package-lock.json':'{}','pkg/.npmrc':'//private/:_authToken=secret'},

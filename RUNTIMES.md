@@ -6,7 +6,7 @@ New projects default to `auto`. Register a trusted repository once on the worker
 
 | Project root | Dependency input | Available checks |
 | --- | --- | --- |
-| Node.js | `package.json` plus `package-lock.json` or `pnpm-lock.yaml`. A package without dependencies needs no lockfile. Simple workspace patterns and pnpm 10 are supported. | Matching root scripts for test, build, check, lint and typecheck |
+| Node.js | `package.json` and an optional `package-lock.json` or `pnpm-lock.yaml`. The worker can generate a missing lock. Simple workspace patterns and pnpm 10 are supported. | Matching root scripts for test, build, check, lint and typecheck |
 | Python | Public wheels from simple `requirements.txt`, `requirements-dev.txt`, `requirements-test.txt` and static project, test and dev dependencies in `pyproject.toml`. Standard-library tests can run without a manifest. | test and check run declared pytest or unittest discovery |
 | Go | One `go.mod`, with `go.sum` for dependencies. No workspace or replacements. | test, build, lint via vet, check via vet and tests |
 | Rust | One `Cargo.toml` package and a committed `Cargo.lock` with crates.io dependencies | test, build and check using locked offline Cargo |
@@ -26,9 +26,17 @@ local-check run node-test tools/example/test/runner.test.mjs
 
 The first selects the package's native suite. Its test script must be `node --test` or use a simple glob such as `node --test test/*.test.mjs`. The second runs one `.test` or `.spec` JavaScript file under its nearest package. Tests run serially in an offline container with a 1 GiB limit. The worker checks the target against the commit and invokes Node directly. A job needs at least one passing test to succeed.
 
-For packages with dependencies, commit `package-lock.json` or `pnpm-lock.yaml` beside the package manifest or at the root of its declared workspace. The worker prepares the dependencies on first use with `npm ci` or pnpm 10's frozen install and disables lifecycle scripts. A package run and a single-file run share the same cached image. Independent nested packages use their own dependency inputs. Dependency-free packages with no lockfile use just the Node base image.
+Package and single-file runs share the same dependency image. Independent nested packages use their own manifests. The worker looks for `package-lock.json` or `pnpm-lock.yaml` beside the package manifest or at the root of its declared workspace. Native tests with neither dependencies nor a lockfile need only the Node base image.
 
 Check the target and counts with `local-check status JOBID`. For tests needing install scripts, private packages or custom commands, use the configured project suite, such as `local-check js` where listed, or a prepared runtime. Runtime-only registrations keep their explicit allowlist. An existing custom `node-test` profile takes precedence.
+
+## Node projects without a lockfile
+
+Automatic root checks and `node-test` prefer a committed lockfile. If one is missing, the worker resolves public registry dependencies in a disposable container. It uses npm by default and selects pnpm 10 from `packageManager`, `pnpm-workspace.yaml` or a pnpm project profile. A fresh container installs the result with `npm ci` or `pnpm install --frozen-lockfile`. Lifecycle scripts stay disabled. The worker saves a generated lock only after successful preparation and leaves the checkout unchanged.
+
+`local-check status JOBID` shows `lock=generated` or `lock=reused` for worker-generated locks. The worker keeps the latest successful lock for each package and manager in private worker state, scoped by project and SSH alias. Image eviction leaves it intact. Changes to `package.json`, workspace manifests, configuration, Node major version or the install recipe can trigger a new resolution. A source-only edit reuses the lock.
+
+Different workers can resolve different versions. Commit a lockfile when workers and CI must agree. Custom overrides, private sources and install scripts may need a committed lock or an explicit runtime.
 
 ## Cache behavior
 
