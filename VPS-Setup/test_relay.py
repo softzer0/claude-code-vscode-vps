@@ -145,7 +145,31 @@ class QueueTest(unittest.TestCase):
             expected=b'data '+digest+b'\n'+winner
             self.assertIn(expected,replies)
             self.assertEqual(exchange(job,lookup),expected)
+            # Confirming only the digest must refresh last use just like a download.
+            locks=root/'.local/state/claude-checks/node-locks'
+            path=next(locks.glob('*/'+identity.decode()))
+            os.utime(path,(1,1))
             self.assertEqual(exchange(other,b'get '+identity+b' '+digest+b'\n'),b'match\n')
+            self.assertGreater(path.stat().st_mtime,1)
+            # A new publication must force a sweep even inside the normal interval.
+            (locks/'.sweep').touch()
+            new_key=b'd'*64
+            self.assertEqual(exchange(job,b'put '+new_key+b' '+digest+b'\n'+winner),b'match\n')
+            self.assertFalse((locks/'.sweep').exists())
+            old=path.with_name('e'*64)
+            old.write_bytes(path.read_bytes())
+            outside=root/'outside'
+            outside.mkdir()
+            outside_file=outside/('c'*64)
+            outside_file.write_bytes(path.read_bytes())
+            (locks/('f'*64)).symlink_to(outside,target_is_directory=True)
+            path.with_name('9'*64).symlink_to(outside_file)
+            for entry in (old,path,outside_file):
+                os.utime(entry,(1,1))
+            self.assertEqual(call('_poll',body=dict(mac,state='busy')),'null')
+            self.assertFalse(old.exists())
+            self.assertTrue(path.exists())  # The other lease still pins this exact lock.
+            self.assertTrue(outside_file.exists() and path.with_name('9'*64).is_symlink())
             self.assertEqual(exchange(job,b'get '+b'b'*64+b' -\n'),b'miss\n')
             call('_release',job['id'],job['lease'])
             exchange(job,lookup,ok=False)

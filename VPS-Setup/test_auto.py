@@ -220,7 +220,7 @@ class Detection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             base=Path(root)
             scope=['sample','example/sample']
-            owner=lambda:scope
+            owner=lambda key:scope
             first=b'{"lockfileVersion":3,"version":"1.0.0"}\n'
             other=b'{"lockfileVersion":3,"version":"1.1.0"}\n'
             digest=hashlib.sha256(first).hexdigest().encode()

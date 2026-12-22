@@ -38,6 +38,10 @@ The VPS queue shares a generated lock across its registered workers. Each projec
 
 The first worker to finish a successful frozen install publishes its lock over the existing SSH connection. If another worker prepared different versions concurrently, it switches to the published lock before running tests. Each worker keeps its own image. An active job lease is required for the exchange. Locks stay under `~/.local/state/claude-checks/node-locks/` on new coordinators and survive worker image cleanup.
 
+Worker polls check the shared cache hourly and on the next poll after a new lock is published. A download or checksum match refreshes the last-use time. Unused locks expire after 30 days. If the queue exceeds 128 locks or 256 MiB across all projects, it removes the least recently used entries first. Active job leases protect their selected locks, so the cache can temporarily exceed either limit. Abandoned uploads expire after 24 hours. Cleanup resumes when worker polling resumes.
+
+Cleanup leaves committed lockfiles and worker caches alone. If a branch returns after eviction, a worker can supply its saved lock or resolve dependencies again. Commit a lockfile to preserve exact versions beyond cache retention.
+
 `local-check status JOBID` reports `lock=generated`, `lock=shared` (downloaded from the VPS) or `lock=reused` (local copy). Compare `lockId` to check that jobs used the same lock. Update the queue and all workers together. If the queue cannot confirm the lock, the job stops before testing. A directly submitted local job uses only its worker cache.
 
 Commit a lockfile when separate VPS queues or CI must agree. Custom overrides, private sources and install scripts may require a committed lock or an explicit runtime.

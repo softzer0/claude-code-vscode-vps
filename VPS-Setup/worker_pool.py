@@ -1,5 +1,5 @@
 """Serialized by the SSH queue lock. The coordinator never runs project commands."""
-import json, os, re, secrets, time
+import hashlib, json, os, re, secrets, stat, time
 
 LEASE=300
 OFFLINE=120
@@ -74,6 +74,8 @@ def poll(base,data,projects,jobs,save,now=None):
         save(candidate)
         peer['busy']+=1
         if peer['busy']>=peer['slots']:peer['state']='busy'
+    try:prune_node_locks(base,projects,pending,now)
+    except OSError:pass  # Maintenance must not prevent dispatch or lease renewal.
     directory=base/'workers'
     require(directory.resolve()==directory)
     directory.mkdir(mode=0o700,exist_ok=True)
@@ -84,15 +86,75 @@ def poll(base,data,projects,jobs,save,now=None):
     if candidate:return {k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
     return None
 
+LOCK_TTL=30*86400
+LOCK_COUNT=128
+LOCK_BYTES=256*1024*1024
+LOCK_KEY=re.compile(r'[0-9a-f]{64}')
+
+
+def lock_scope(owner):
+    return hashlib.sha256(json.dumps(owner).encode()).hexdigest()
+
+
+def prune_node_locks(base,projects,pending,now):
+    """Called under the queue lock, once an hour or after a new publication."""
+    root=base/'node-locks'
+    if not root.is_dir() or root.resolve()!=root:return
+    stamp=root/'.sweep'
+    if stamp.is_symlink():return
+    if stamp.exists() and 0<=now-stamp.stat().st_mtime<3600:return
+    # A lease pins only its selected dependency graph, not the entire project.
+    pinned=set()
+    for j in pending:
+        project=j['project']
+        if (j['status']=='running' and j.get('expires',0)>now and LOCK_KEY.fullmatch(j.get('nodeLock',''))
+                and project in projects):
+            pinned.add(root/lock_scope((project,projects[project]['slug']))/j['nodeLock'])
+    stamp.touch(mode=0o600)
+    os.utime(stamp,(now,now))
+    entries=[]
+    directories=[]
+    for directory in root.iterdir():
+        if not LOCK_KEY.fullmatch(directory.name) or directory.is_symlink() or not directory.is_dir():
+            continue
+        directories.append(directory)
+        for path in directory.iterdir():
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode):continue
+            if re.fullmatch(r'\.upload-[a-z0-9_]{8}',path.name) and now-info.st_mtime>86400:
+                path.unlink(missing_ok=True)
+            elif LOCK_KEY.fullmatch(path.name) and info.st_nlink==1:
+                entries.append((info.st_mtime,path,info.st_size))
+    count=len(entries)
+    total=sum(item[2] for item in entries)
+    for used,path,size in sorted(entries):
+        if now-used<LOCK_TTL and count<=LOCK_COUNT and total<=LOCK_BYTES:break
+        if path in pinned:continue
+        # Check the worker-specific digest header before deleting an old entry.
+        try:
+            with path.open('rb') as stream:
+                if not re.fullmatch(rb'[a-f0-9]{64}\n',stream.readline(66)):continue
+            path.unlink()
+        except OSError:
+            continue
+        count-=1
+        total-=size
+    busy={path.parent for path in pinned}
+    for directory in directories:
+        if directory not in busy:
+            try:directory.rmdir()  # Empty generated scopes only.
+            except OSError:pass
+
+
 def node_lock(base,authorize,source,out):
     """Exchange only a generated lock for the leased job's project, never source or commands."""
-    import hashlib, shutil, tempfile
+    import shutil, tempfile
     maximum=24*1024*1024
-    owner=authorize()
     header=re.fullmatch(rb'(get|put) ([a-f0-9]{64}) (-|[a-f0-9]{64})\n',source.readline(140))
     if not header:raise ValueError('Bad lock header')
     method,key,digest=header.groups()
-    scope=hashlib.sha256(json.dumps(owner).encode()).hexdigest()
+    owner=authorize(key.decode())
+    scope=lock_scope(owner)
     directory=base/'node-locks'/scope
     if directory.resolve()!=directory:raise ValueError('Unsafe lock directory')
     path=directory/key.decode()
@@ -101,7 +163,7 @@ def node_lock(base,authorize,source,out):
         directory.mkdir(parents=True,exist_ok=True,mode=0o700)
         # Stream outside the global queue lock. A hard link publishes the first
         # verified upload atomically and cannot replace another worker's choice.
-        tmp=tempfile.NamedTemporaryFile(dir=directory,delete=False)
+        tmp=tempfile.NamedTemporaryFile(dir=directory,prefix='.upload-',delete=False)
         try:
             with tmp:
                 tmp.write(digest+b'\n')
@@ -115,11 +177,15 @@ def node_lock(base,authorize,source,out):
                     hasher.update(chunk)
                     tmp.write(chunk)
                 if not size or hasher.hexdigest().encode()!=digest:raise ValueError('Bad lock digest')
-            if authorize()!=owner:raise ValueError('Job changed')
+            if authorize(key.decode())!=owner:raise ValueError('Job changed')
             try:
                 os.link(tmp.name,path)
             except FileExistsError:
                 pass
+            else:
+                # Request a budget check at the next poll, even during a busy hour.
+                try:(directory.parent/'.sweep').unlink(missing_ok=True)
+                except OSError:pass
         finally:
             os.unlink(tmp.name)
     if path.is_symlink():raise ValueError('Unsafe lock path')
@@ -131,6 +197,8 @@ def node_lock(base,authorize,source,out):
     with path.open('rb') as f:
         stored=f.readline(66)
         if not re.fullmatch(rb'[0-9a-f]{64}\n',stored):raise ValueError('Invalid lock digest')
+        # A matching local digest is a cache hit too. Do not rely on filesystem atime.
+        os.utime(path)
         if stored==digest+b'\n':
             out.write(b'match\n')
         else:

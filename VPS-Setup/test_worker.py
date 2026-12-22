@@ -900,6 +900,76 @@ class PoolTests(unittest.TestCase):
     def poll(self,now=100,**kwargs):
         return self.w.poll(self.base,dict(self.data,**kwargs),self.projects,lambda:[self.job],lambda j:None,now)
 
+    def cached_lock(self,key,used,size=100,scope=None):
+        scope=scope or self.w.lock_scope(('demo','examples/project'))
+        path=self.base/'node-locks'/scope/key
+        path.parent.mkdir(parents=True,exist_ok=True)
+        body=b'{' + b' '*(size-67) + b'}'
+        path.write_bytes(self.w.hashlib.sha256(body).hexdigest().encode()+b'\n'+body)
+        os.utime(path,(used,used))
+        return path
+
+    def test_lock_sweep_age_and_poll_interval(self):
+        now=2_000_000_000
+        old=self.cached_lock('a'*64,now-self.w.LOCK_TTL)
+        fresh=self.cached_lock('b'*64,now-self.w.LOCK_TTL+2)
+        self.poll(now,state='busy')
+        self.assertFalse(old.exists())
+        self.poll(now+5,state='busy')
+        self.assertTrue(fresh.exists())
+        self.poll(now+3600,state='busy')
+        self.assertFalse(fresh.parent.exists())
+
+    def test_lock_sweep_pins_only_active_project_and_lease(self):
+        now=2_000_000_000
+        active=self.cached_lock('a'*64,now-self.w.LOCK_TTL-10)
+        same_key=self.cached_lock('a'*64,now-self.w.LOCK_TTL-10,scope='f'*64)
+        sibling=self.cached_lock('b'*64,now-self.w.LOCK_TTL-10)
+        self.job.update(status='running',nodeLock=active.name,worker=self.data['worker'],
+                        lease='1'*32,expires=now-1)
+        self.poll(now,state='busy',renew={self.job['id']:self.job['lease']})
+        self.assertTrue(active.exists())
+        self.assertFalse(same_key.exists())
+        self.assertFalse(sibling.exists())
+        self.poll(now+3600,state='busy')
+        self.assertFalse(active.exists())
+
+    def test_lock_sweep_lru_under_byte_and_count_pressure(self):
+        now=2_000_000_000
+        active=self.cached_lock('a'*64,now-1000)
+        oldest=self.cached_lock('b'*64,now-500)
+        newest=self.cached_lock('c'*64,now-100,scope='d'*64)
+        self.job.update(status='running',nodeLock=active.name,expires=now+7200)
+        with patch.object(self.w,'LOCK_COUNT',2):
+            self.poll(now,state='busy')
+        self.assertTrue(active.exists() and newest.exists())
+        self.assertFalse(oldest.exists())
+        with patch.object(self.w,'LOCK_BYTES',99):
+            self.poll(now+3600,state='busy')
+            self.assertTrue(active.exists())
+            self.assertFalse(newest.exists())
+            self.job['status']='passed'
+            self.poll(now+7200,state='busy')
+            self.assertFalse(active.exists())
+
+    def test_lock_sweep_protects_unknown_files_and_fresh_uploads(self):
+        now=2_000_000_000
+        other=self.cached_lock('a'*64,now-self.w.LOCK_TTL)
+        other.write_bytes(b'unrelated data')
+        expired=other.with_name('.upload-abc12345')
+        fresh=other.with_name('.upload-abc12346')
+        for path in (other,expired,fresh,other.with_name('notes.txt')):
+            path.touch()
+            used=now-60 if path==fresh else now-self.w.LOCK_TTL
+            os.utime(path,(used,used))
+        self.poll(now,state='busy')
+        self.assertFalse(expired.exists())
+        self.assertTrue(fresh.exists() and other.exists() and other.with_name('notes.txt').exists())
+
+    def test_lock_sweep_failure_does_not_block_a_claim(self):
+        with patch.object(self.w,'prune_node_locks',side_effect=OSError('cache unavailable')):
+            self.assertEqual(self.poll()['id'],self.job['id'])
+
     def test_poll_and_start_use_matching_suite_estimates(self):
         import peer
         plan=runner.MemoryPlan()

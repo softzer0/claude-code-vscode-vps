@@ -198,13 +198,16 @@ elif cmd=='_claim':
   else:print('null')
 elif cmd=='_node_lock':
  if len(sys.argv)!=4:stop('Missing job or lease')
- def lock_owner():
+ def lock_owner(key=None):
   with locked():
    j=check_id(sys.argv[2])
    if (j['status']!='running' or j.get('lease')!=sys.argv[3] or j.get('expires',0)<=time.time()
        or not worker_pool.PEER.fullmatch(j.get('worker','')) or j['project'] not in projects
        or projects[j['project']].get('profile')=='runtime'):
     stop('Inactive or invalid worker lease')
+   if key is not None and j.get('nodeLock')!=key:
+    j['nodeLock']=key
+    save(j)
    return j['project'],projects[j['project']]['slug']
  try:worker_pool.node_lock(base,lock_owner,sys.stdin.buffer,sys.stdout.buffer)
  except (ValueError,OSError):stop('Shared dependency lock unavailable')
