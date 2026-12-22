@@ -1,4 +1,5 @@
 """Offline detection, cache identity and Unix worker tests."""
+import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -64,7 +65,7 @@ class ContainerInit(unittest.TestCase):
 
 
 class Detection(unittest.TestCase):
-    def detect(self,data,suite='test',**kwargs):
+    def detect(self,data,suite='test',native_target=None,**kwargs):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'source.tar'
             with tarfile.open(path,'w') as tar:
@@ -78,6 +79,9 @@ class Detection(unittest.TestCase):
                         body=text.encode()
                         info.size=len(body)
                         tar.addfile(info,io.BytesIO(body))
+            if native_target:
+                key=hashlib.sha256(native_target.encode()).hexdigest()[:24]
+                return auto.node_test_plan(path,'run-node-test_'+key)
             return auto.detect(path,suite,**kwargs)
 
     def test_node_cache_identity(self):
@@ -186,7 +190,7 @@ class Detection(unittest.TestCase):
             self.assertIn('run-node-test',suites)
 
     def test_native_node_targets(self):
-        import hashlib,shlex
+        import shlex
         with tempfile.TemporaryDirectory() as tmp:
             archive=Path(tmp)/'input.tar'
             manifest='tools/sample app/package.json'
@@ -215,6 +219,68 @@ class Detection(unittest.TestCase):
             for path in ('src/file.js','missing.test.js'):
                 self.assertRaises(auto.Unsupported,plan,path)
             self.assertRaises(auto.Unsupported,plan,target,link=True)
+
+    def test_native_node_nested_install_and_cache(self):
+        root='tools/sample app/'
+        manifest=root+'package.json'
+        target=root+'test/single.test.mjs'
+        data={'package.json':'{"name":"parent"}','yarn.lock':'unrelated',
+              manifest:'{"scripts":{"test":"node --test"},"devDependencies":{"example":"1"}}',
+              root+'package-lock.json':'{}',root+'.node-version':'22',target:'test-source',
+              root+'.env':'secret',root+'sibling/package.json':'{}'}
+        plan=self.detect(data,native_target=manifest)
+        self.assertEqual(plan.image,'node:22-bookworm')
+        self.assertEqual(plan.install,"cd './tools/sample app' && npm ci --ignore-scripts --no-audit --no-fund")
+        self.assertEqual(set(plan.files),{manifest,root+'package-lock.json'})
+        self.assertNotIn(b'test-source',auto.payload(plan))
+        self.assertNotIn(b'secret',auto.payload(plan))
+        key=auto.cache_key(plan,'base','project')
+        def single(change):
+            return auto.cache_key(self.detect({**data,**change},native_target=target),'base','project')
+        self.assertEqual(key,single({target:'edited','yarn.lock':'changed'}))
+        self.assertNotEqual(key,single({root+'package-lock.json':'{ }'}))
+        self.assertNotEqual(key,single({manifest:'{"dependencies":{"example":"2"}}'}))
+
+    def test_native_node_workspace_reuses_project_cache(self):
+        target='tools/nested/app/test/one.test.js'
+        source={'package.json':'{"scripts":{"test":"npm test -ws"},"workspaces":{"packages":["tools/**"]}}',
+                'package-lock.json':'{}',target:'','tools/nested/app/package.json':'{"dependencies":{"lib":"1"}}',
+                'tools/lib/package.json':'{"name":"lib"}'}
+        for manager in ['npm','pnpm']:
+            with self.subTest(manager=manager):
+                plan=self.detect(source,native_target=target)
+                self.assertEqual(plan.manager,manager)
+                self.assertIn('ignore-scripts',plan.install)
+                self.assertIn('tools/lib/package.json',plan.files)
+                self.assertIn('cd ./tools/nested/app && node --test',plan.command)
+                self.assertEqual(auto.cache_key(plan,'id','project'),auto.cache_key(self.detect(source),'id','project'))
+            if manager=='npm':
+                del source['package-lock.json']
+                source.update({'package.json':'{"scripts":{"test":"pnpm -r test"},"packageManager":"pnpm@10.29.1"}',
+                               'pnpm-lock.yaml':'lockfileVersion: 9',
+                               'pnpm-workspace.yaml':"packages:\n  - 'tools/**'\n  - '!tools/private/*'\n"})
+
+    def test_native_node_ignores_unrelated_locks(self):
+        target='tools/a/b/package.json'
+        data={target:'{"scripts":{"test":"node --test"}}','package.json':'{"workspaces":["tools/*"]}',
+              'package-lock.json':'{}','sibling/pnpm-lock.yaml':'x'}
+        self.assertFalse(self.detect(data,native_target=target).install)
+        data['package.json']='{"workspaces":["tools/**","!tools/a/*"]}'
+        self.assertFalse(self.detect(data,native_target=target).install)
+        data[target]='{"scripts":{"test":"node --test"},"dependencies":{"lib":"1"}}'
+        self.assertRaisesRegex(auto.Unsupported,'Commit the npm',self.detect,data,native_target=target)
+        self.assertFalse(self.detect({'single.test.cjs':''},native_target='single.test.cjs').install)
+
+    def test_native_node_rejects_unsafe_or_missing_inputs(self):
+        target='pkg/sample.test.js'
+        data={target:'','pkg/package.json':'{"dependencies":{"lib":"1"}}'}
+        for extra in [{},{'pkg/package.json':None},{'pkg/package-lock.json':None},
+                      {'pkg/package-lock.json':'{}','pkg/pnpm-lock.yaml':'x'},
+                      {'pkg/package-lock.json':'{"resolved":"https://example.invalid/lib"}'},
+                      {'pkg/package-lock.json':'{}','pkg/.npmrc':'//private/:_authToken=secret'},
+                      {'pkg/package-lock.json':'{}','pkg/../package.json':'{}'}]:
+            with self.subTest(extra=extra):
+                self.assertRaises(auto.Unsupported,self.detect,{**data,**extra},native_target=target)
 
     def test_mac(self):
         data=plistlib.loads(desktop.plist(PurePosixPath('/example worker'),'/opt/python3','/usr/local/bin/docker'))

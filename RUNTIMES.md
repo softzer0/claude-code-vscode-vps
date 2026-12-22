@@ -24,9 +24,11 @@ local-check run node-test tools/example/package.json
 local-check run node-test tools/example/test/runner.test.mjs
 ```
 
-The first selects the package's native suite. Its test script must be `node --test` or use a simple glob such as `node --test test/*.test.mjs`. The second runs one `.test` or `.spec` JavaScript file under its nearest package. Each runs serially in an offline Node 24 container with a 1 GiB limit. The worker checks the target against the commit, reuses the base image and skips installs and package scripts. This is for tests that only need Node and checked-in source. No passing tests means the job cannot pass.
+The first selects the package's native suite. Its test script must be `node --test` or use a simple glob such as `node --test test/*.test.mjs`. The second runs one `.test` or `.spec` JavaScript file under its nearest package. Tests run serially in an offline container with a 1 GiB limit. The worker checks the target against the commit and invokes Node directly. A job needs at least one passing test to succeed.
 
-Check the target and counts with `local-check status JOBID`. For tests needing installed dependencies or custom commands, use the configured project suite, such as `local-check js` where listed, or a prepared runtime. Runtime-only registrations keep their explicit allowlist. An existing custom `node-test` profile takes precedence.
+For packages with dependencies, commit `package-lock.json` or `pnpm-lock.yaml` beside the package manifest or at the root of its declared workspace. The worker prepares the dependencies on first use with `npm ci` or pnpm 10's frozen install and disables lifecycle scripts. A package run and a single-file run share the same cached image. Independent nested packages use their own dependency inputs. Dependency-free packages with no lockfile use just the Node base image.
+
+Check the target and counts with `local-check status JOBID`. For tests needing install scripts, private packages or custom commands, use the configured project suite, such as `local-check js` where listed, or a prepared runtime. Runtime-only registrations keep their explicit allowlist. An existing custom `node-test` profile takes precedence.
 
 ## Cache behavior
 

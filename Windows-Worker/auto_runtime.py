@@ -1,6 +1,7 @@
 """Detect supported project roots and prepare dependency layers on the selected worker."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 import hashlib
 import io
 import json
@@ -48,34 +49,53 @@ class Plan:
     manager: str = ''
 
 
-def inventory(archive):
-    names, files = set(), {}
+def archive_index(tf):
+    entries = {}
+    for item in tf:
+        p = item.name
+        if len(entries) >= 100000 or p in entries or p.startswith('/') or '\\' in p or any(
+                x in ('', '.', '..', '.git', 'node_modules') for x in p.split('/')):
+            raise Unsupported('Invalid or oversized archive. Check tracked paths.')
+        entries[p] = item
+    return entries
+
+
+def manifest_reader(tf, entries):
     remaining = 24 * 1024 * 1024
+    seen = {}
+
+    def read(path):
+        nonlocal remaining
+        if path not in seen:
+            item = entries[path]
+            remaining -= item.size
+            if not item.isfile() or remaining < 0 or len(seen) >= 512:
+                raise Unsupported('Expected regular, size-limited dependency manifests.')
+            seen[path] = tf.extractfile(item).read()
+        return seen[path]
+    return read
+
+
+def inventory(archive):
     interesting = EXTRA.union(*ROOTS.values())
     with tarfile.open(archive, 'r:') as tf:
-        for item in tf:
-            p = item.name
-            if len(names) >= 100000 or p in names or p.startswith('/') or '\\' in p or any(
-                    x in ('', '.', '..', '.git', 'node_modules') for x in p.split('/')):
-                raise Unsupported('Invalid or oversized archive. Check tracked paths.')
-            names.add(p)
-            if p not in interesting and not p.endswith('/package.json'):
-                continue
-            remaining -= item.size
-            if not item.isfile() or remaining < 0 or len(files) >= 512:
-                raise Unsupported('Expected regular, size-limited dependency manifests.')
-            files[p] = tf.extractfile(item).read()
-    return names, files
+        entries = archive_index(tf)
+        read = manifest_reader(tf, entries)
+        return set(entries), {p: read(p) for p in entries
+                              if p in interesting or p.endswith('/package.json')}
+
+
+NODE_LOCKS = {'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lock', 'bun.lockb', 'npm-shrinkwrap.json'}
 
 
 def node(files, suite, explicit):
     pkg = json.loads(files['package.json'])
-    locks = set(files) & {'pnpm-lock.yaml','package-lock.json','yarn.lock','bun.lock','bun.lockb','npm-shrinkwrap.json'}
+    locks = set(files) & NODE_LOCKS
     if len(locks) > 1 or locks - {'pnpm-lock.yaml', 'package-lock.json'}:
         raise Unsupported('Select one supported root lockfile, package-lock.json or pnpm-lock.yaml.')
     pn = 'pnpm-lock.yaml' in files
     pm = 'pnpm' if pn else 'npm'
-    if not locks and (any(pkg.get(x) for x in ('dependencies','devDependencies','optionalDependencies','workspaces'))
+    if not locks and (any(pkg.get(x) for x in ('dependencies','devDependencies','optionalDependencies','peerDependencies','workspaces'))
                       or 'pnpm-workspace.yaml' in files):
         raise Unsupported('Commit the npm or pnpm lockfile before requesting a check.')
     manager = pkg.get('packageManager', pm)
@@ -370,18 +390,70 @@ def prepare(job,r,plan):
         return name
 
 
+def workspace_member(path, patterns):
+    """Match simple workspace paths. A single star never crosses directories."""
+    included = False
+    parts = path.split('/')
+    for pattern in patterns:
+        negative = pattern.startswith('!')
+        pattern = pattern.removeprefix('!').removeprefix('./').rstrip('/')
+        offsets = {0}
+        for piece in pattern.split('/'):
+            if not offsets:
+                break
+            if piece == '**':
+                offsets = set(range(min(offsets), len(parts)+1))
+            else:
+                offsets = {i+1 for i in offsets if i < len(parts) and fnmatchcase(parts[i], piece)}
+        if len(parts) in offsets:
+            if negative:
+                return False
+            included = True
+    return included
+
+
+def node_test_dependencies(entries, read, folder):
+    # An independent nested package must never pick up an unrelated parent lock.
+    root = folder+'/' if folder else ''
+    if root+'package.json' not in entries:
+        return Plan('node', 'node:24-bookworm', {}, '', '', [NODE_PATH])
+    if not any(root+k in entries for k in NODE_LOCKS):
+        parent = folder
+        while parent:
+            parent = parent.rpartition('/')[0]
+            prefix = parent+'/' if parent else ''
+            if prefix+'package.json' not in entries:
+                continue
+            if prefix+'pnpm-workspace.yaml' in entries:
+                patterns = [line.strip()[1:].strip().strip("'\"") for line in
+                            read(prefix+'pnpm-workspace.yaml').decode().splitlines()
+                            if line.lstrip().startswith('-')]
+            else:
+                patterns = json.loads(read(prefix+'package.json')).get('workspaces') or []
+                if isinstance(patterns, dict):
+                    patterns = patterns.get('packages', [])
+            if workspace_member(folder[len(prefix):], patterns):
+                root = prefix
+                break
+    metadata = NODE_LOCKS | {'package.json', '.npmrc', '.node-version', '.nvmrc', 'pnpm-workspace.yaml'}
+    inputs = {k: read(root+k) for k in metadata if root+k in entries}
+    if 'pnpm-workspace.yaml' in inputs or json.loads(inputs['package.json']).get('workspaces'):
+        inputs.update({p[len(root):]: read(p) for p in entries
+                       if p.startswith(root) and p[len(root):].endswith('/package.json')})
+    plan = node(inputs, 'test', 'node-test')
+    if root and plan.install:
+        plan.files = {root+k: v for k,v in plan.files.items()}
+        plan.install = 'cd '+shlex.quote('./'+root[:-1])+' && '+plan.install
+    return plan
+
+
 def node_test_plan(archive,suite):
     """Resolve the same committed path as the coordinator. Never run package scripts."""
     key=suite.removeprefix('run-node-test_')
-    files={}
-    targets=[]
     with tarfile.open(archive,'r:') as tf:
-        for i,m in enumerate(tf):
-            if i>=100000 or m.name in files:
-                raise Unsupported('Invalid or oversized Node test archive.')
-            files[m.name]=m
-            if hashlib.sha256(m.name.encode()).hexdigest()[:24]==key:
-                targets.append(m)
+        files=archive_index(tf)
+        read=manifest_reader(tf,files)
+        targets=[m for p,m in files.items() if hashlib.sha256(p.encode()).hexdigest()[:24]==key]
         if len(targets)!=1 or not targets[0].isfile():
             raise Unsupported('Expected one committed Node test or package.json.')
         target=targets[0].name
@@ -395,7 +467,7 @@ def node_test_plan(archive,suite):
             if targets[0].size>1024*1024:
                 raise Unsupported('Oversized package.json.')
             try:
-                pkg=json.loads(tf.extractfile(targets[0]).read())
+                pkg=json.loads(read(target))
                 script=pkg.get('scripts',{}).get('test','')
             except (ValueError,AttributeError,RecursionError):
                 raise Unsupported('Invalid package.json.') from None
@@ -418,9 +490,15 @@ def node_test_plan(archive,suite):
             while folder and prefix()+'package.json' not in files:
                 folder=folder.rpartition('/')[0]
             args=['./'+target[len(prefix()):]]
-    command='cd '+shlex.quote('./'+folder)+' && '+shlex.join(
+        try:
+            plan=node_test_dependencies(files,read,folder)
+        except Unsupported:
+            raise
+        except (ValueError,TypeError,AttributeError,KeyError,RecursionError) as exc:
+            raise Unsupported('Invalid dependency metadata for the selected Node package.') from exc
+    plan.command='cd '+shlex.quote('./'+folder)+' && '+shlex.join(
         ['node','--test','--test-concurrency=1','--test-reporter=tap',*args])
-    return Plan('node-test','node:24-bookworm',{},'',command,[NODE_PATH])
+    return plan
 
 
 def execute(job, archive, r):
@@ -430,7 +508,8 @@ def execute(job, archive, r):
     if choice:
         suite='test'
     job.stage='detect'
-    if suite.startswith('run-node-test_'):
+    native_node=suite.startswith('run-node-test_')
+    if native_node:
         plan=node_test_plan(archive,suite)
     else:
         plan=detect(archive,suite,profile,choice)
@@ -441,13 +520,14 @@ def execute(job, archive, r):
     with archive.open('rb') as stream:
         r.run(r.docker+['exec','-i','-w','/tmp/project',n,'tar','--no-same-owner','--no-same-permissions',
                         '-xf','-'],stdin=stream,check=True,timeout=150)
-    if plan.language=='node':
-        job.node(archive,ready=(n,plan.manager),requested=suite)
-    elif plan.language=='node-test':
+    if native_node:
+        job.runtime='node-test'
         job.cmd(n,'node-test',plan.command)
         with job.out.open('rb') as stream:
             counts=r.test_totals(r.summary_lines(stream))
         if not counts.get('passed'):
             raise Unsupported('No passing Node tests. Check the selected file or package.')
+    elif plan.language=='node':
+        job.node(archive,ready=(n,plan.manager),requested=suite)
     else:
         job.cmd(n,suite,plan.command)
