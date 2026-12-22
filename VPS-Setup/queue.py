@@ -196,6 +196,18 @@ elif cmd=='_claim':
    j.update(status='running',route='windows',lease=secrets.token_hex(16),expires=int(time.time())+7200)
    save(j);print(json.dumps(dict(public(j),lease=j['lease'])))
   else:print('null')
+elif cmd=='_node_lock':
+ if len(sys.argv)!=4:stop('Missing job or lease')
+ def lock_owner():
+  with locked():
+   j=check_id(sys.argv[2])
+   if (j['status']!='running' or j.get('lease')!=sys.argv[3] or j.get('expires',0)<=time.time()
+       or not worker_pool.PEER.fullmatch(j.get('worker','')) or j['project'] not in projects
+       or projects[j['project']].get('profile')=='runtime'):
+    stop('Inactive or invalid worker lease')
+   return j['project'],projects[j['project']]['slug']
+ try:worker_pool.node_lock(base,lock_owner,sys.stdin.buffer,sys.stdout.buffer)
+ except (ValueError,OSError):stop('Shared dependency lock unavailable')
 elif cmd in ['_archive','_result','_heartbeat','_release','_alert']:
  with locked():
   j=check_id(sys.argv[2])

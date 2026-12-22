@@ -781,6 +781,7 @@ class Job:
   if hasattr(self,'runtime'):summary+=', runtime='+self.runtime
   if hasattr(self,'cache'):summary+=', cache='+self.cache
   if hasattr(self,'node_lock'):summary+=', lock='+self.node_lock
+  if hasattr(self,'node_lock_id'):summary+=', lockId='+self.node_lock_id
   if hasattr(self,'setup_hint'):summary+=', '+self.setup_hint
   if reason:summary+=', '+reason
   failed=self.status in ('failed','error')
@@ -820,7 +821,7 @@ def local_job(name,suite):
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
-DISPATCH_VERSION=11
+DISPATCH_VERSION=12
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def serve():

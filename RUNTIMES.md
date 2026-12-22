@@ -34,9 +34,13 @@ Check the target and counts with `local-check status JOBID`. For tests needing i
 
 Automatic root checks and `node-test` prefer a committed lockfile. If one is missing, the worker resolves public registry dependencies in a disposable container. It uses npm by default and selects pnpm 10 from `packageManager`, `pnpm-workspace.yaml` or a pnpm project profile. A fresh container installs the result with `npm ci` or `pnpm install --frozen-lockfile`. Lifecycle scripts stay disabled. The worker saves a generated lock only after successful preparation and leaves the checkout unchanged.
 
-`local-check status JOBID` shows `lock=generated` or `lock=reused` for worker-generated locks. The worker keeps the latest successful lock for each package and manager in private worker state, scoped by project and SSH alias. Image eviction leaves it intact. Changes to `package.json`, workspace manifests, configuration, Node major version or the install recipe can trigger a new resolution. A source-only edit reuses the lock.
+The VPS queue shares a generated lock across its registered workers. Each project and package or workspace has separate entries for different manifests, Node major versions and install settings. Branch names and source-only edits do not affect the selection. A single workspace lock can record multiple versions of a library. Incompatible peer requirements can still fail installation.
 
-Different workers can resolve different versions. Commit a lockfile when workers and CI must agree. Custom overrides, private sources and install scripts may need a committed lock or an explicit runtime.
+The first worker to finish a successful frozen install publishes its lock over the existing SSH connection. If another worker prepared different versions concurrently, it switches to the published lock before running tests. Each worker keeps its own image. An active job lease is required for the exchange. Locks stay under `~/.local/state/claude-checks/node-locks/` on new coordinators and survive worker image cleanup.
+
+`local-check status JOBID` reports `lock=generated`, `lock=shared` (downloaded from the VPS) or `lock=reused` (local copy). Compare `lockId` to check that jobs used the same lock. Update the queue and all workers together. If the queue cannot confirm the lock, the job stops before testing. A directly submitted local job uses only its worker cache.
+
+Commit a lockfile when separate VPS queues or CI must agree. Custom overrides, private sources and install scripts may require a committed lock or an explicit runtime.
 
 ## Cache behavior
 

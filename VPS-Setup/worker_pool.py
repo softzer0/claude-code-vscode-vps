@@ -84,6 +84,60 @@ def poll(base,data,projects,jobs,save,now=None):
     if candidate:return {k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
     return None
 
+def node_lock(base,authorize,source,out):
+    """Exchange only a generated lock for the leased job's project, never source or commands."""
+    import hashlib, shutil, tempfile
+    maximum=24*1024*1024
+    owner=authorize()
+    header=re.fullmatch(rb'(get|put) ([a-f0-9]{64}) (-|[a-f0-9]{64})\n',source.readline(140))
+    if not header:raise ValueError('Bad lock header')
+    method,key,digest=header.groups()
+    scope=hashlib.sha256(json.dumps(owner).encode()).hexdigest()
+    directory=base/'node-locks'/scope
+    if directory.resolve()!=directory:raise ValueError('Unsafe lock directory')
+    path=directory/key.decode()
+    if method==b'put':
+        if digest==b'-':raise ValueError('Missing digest')
+        directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+        # Stream outside the global queue lock. A hard link publishes the first
+        # verified upload atomically and cannot replace another worker's choice.
+        tmp=tempfile.NamedTemporaryFile(dir=directory,delete=False)
+        try:
+            with tmp:
+                tmp.write(digest+b'\n')
+                hasher=hashlib.sha256()
+                size=0
+                while chunk:=source.read(65536):
+                    if not size and not chunk.lstrip().startswith((b'{',b'lockfileVersion:')):
+                        raise ValueError('Unexpected lock format')
+                    size+=len(chunk)
+                    if size>maximum:raise ValueError('Lock too large')
+                    hasher.update(chunk)
+                    tmp.write(chunk)
+                if not size or hasher.hexdigest().encode()!=digest:raise ValueError('Bad lock digest')
+            if authorize()!=owner:raise ValueError('Job changed')
+            try:
+                os.link(tmp.name,path)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(tmp.name)
+    if path.is_symlink():raise ValueError('Unsafe lock path')
+    if not path.exists() and method==b'get':
+        out.write(b'miss\n')
+        return
+    if not path.is_file() or not 65<path.stat().st_size<=maximum+65:
+        raise ValueError('Invalid lock size')
+    with path.open('rb') as f:
+        stored=f.readline(66)
+        if not re.fullmatch(rb'[0-9a-f]{64}\n',stored):raise ValueError('Invalid lock digest')
+        if stored==digest+b'\n':
+            out.write(b'match\n')
+        else:
+            out.write(b'data '+stored)
+            shutil.copyfileobj(f,out,65536)
+
+
 def describe(base,job=None):
     now=int(time.time())
     directory=base/'workers'

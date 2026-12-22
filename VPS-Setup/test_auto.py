@@ -21,6 +21,7 @@ import install
 import peer
 import runner
 import runtime_jobs
+import worker_pool
 
 
 class ContainerInit(unittest.TestCase):
@@ -189,7 +190,7 @@ class Detection(unittest.TestCase):
     def test_lock_survives_image_eviction_and_tracks_inputs(self):
         with tempfile.TemporaryDirectory() as root:
             calls=[]
-            job=SimpleNamespace(j={'project':'demo','host':'vps'},name='demo',managed=True,
+            job=SimpleNamespace(j={'project':'demo','host':'local'},name='demo',managed=True,
                                 containers=[],label='label',cmd=lambda n,stage,line,**kw:calls.append(line),
                                 progress=lambda *args:None)
             r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],
@@ -214,11 +215,77 @@ class Detection(unittest.TestCase):
             self.assertEqual(len(list(Path(root).glob('node-lock-*.cache'))),1)
             self.assertEqual(prepare({**changed,'.npmrc':'legacy-peer-deps=true'})[0],'generated')
 
+    def test_shared_lock_race_and_worker_cache(self):
+        # Separate state directories and SSH aliases must select one published lock.
+        with tempfile.TemporaryDirectory() as root:
+            base=Path(root)
+            scope=['sample','example/sample']
+            owner=lambda:scope
+            first=b'{"lockfileVersion":3,"version":"1.0.0"}\n'
+            other=b'{"lockfileVersion":3,"version":"1.1.0"}\n'
+            digest=hashlib.sha256(first).hexdigest().encode()
+            original={'package.json':'{"scripts":{"test":"node --test"},"dependencies":{"lib":"^1"}}'}
+            plan=self.detect(original)
+            installs=[]
+            def image(job,r,prepared,base,key):
+                installs.append(prepared.files['package-lock.json'])
+                return 'sha256:'+key
+            def run(argv,**kw):
+                if argv[0]=='docker':
+                    return SimpleNamespace(stdout=other)
+                request=kw['input']
+                if request.startswith(b'put ') and not list(base.glob('node-locks/*/*')):
+                    # A different worker just finished preparing a different graph.
+                    key=request.split()[1]
+                    stream=io.BytesIO(b'put '+key+b' '+digest+b'\n'+first)
+                    worker_pool.node_lock(base,owner,stream,io.BytesIO())
+                out=io.BytesIO()
+                worker_pool.node_lock(base,owner,io.BytesIO(request),out)
+                return SimpleNamespace(stdout=out.getvalue())
+            def prepare(alias,plan):
+                r=SimpleNamespace(state=base/alias,projects={'sample':{'slug':scope[1]}},docker=['docker'],
+                                  dc=lambda *a,**kw:None,ssh=lambda *a:a,run=run)
+                r.state.mkdir(exist_ok=True)
+                job=SimpleNamespace(j={'host':alias,'project':'sample','id':'a'*16,'lease':'b'*32},
+                                    name='demo',managed=True,containers=[],label='label',cmd=lambda *a,**kw:None)
+                with patch.object(auto,'inspect',return_value='image-'+alias), \
+                     patch.object(auto,'dependency_image',side_effect=image),patch.object(auto,'start',return_value='demo') as start:
+                    auto.prepare(job,r,plan)
+                    self.assertEqual(sum(not call.args[4] for call in start.call_args_list),1)
+                    self.assertEqual(start.call_args.args[2].files['package-lock.json'],installs[-1])
+                return job
+            a=prepare('host-a',plan)
+            self.assertEqual(installs,[other,first])
+            self.assertEqual(a.node_lock,'shared')
+            b=prepare('host-b',plan)
+            self.assertEqual(b.node_lock,'shared')
+            self.assertEqual(a.node_lock_id,b.node_lock_id)
+            self.assertEqual(prepare('host-b',plan).node_lock,'reused')
+            self.assertEqual(installs,[other,first,first,first])
+            # A changed manifest (another branch) cannot overwrite the first one.
+            changed=self.detect({'package.json':original['package.json'].replace('^1','1.1.0')})
+            self.assertEqual(prepare('host-b',changed).node_lock,'generated')
+            self.assertEqual(prepare('host-b',plan).node_lock_id,a.node_lock_id)
+            scope[:]=['another','example/another']
+            self.assertEqual(prepare('host-c',plan).node_lock,'generated')
+
+    def test_remote_lock_unavailable_or_corrupt(self):
+        plan=self.detect({'package.json':'{"scripts":{"test":"node --test"},"dependencies":{"pkg":"1"}}'})
+        j=SimpleNamespace(j={'host':'dev','id':'a'*16,'lease':'b'*32})
+        def exchange(reply):
+            r=SimpleNamespace(ssh=lambda *a:a,run=lambda *a,**kw:SimpleNamespace(stdout=reply))
+            return auto.exchange_node_lock(j,r,plan,None,1024)
+        for reply in (b'',b'match\n',b'data '+b'0'*64+b'\n{}'):
+            self.assertRaises(auto.Unsupported,exchange,reply)
+        unsafe=b'{"resolved":"https://example.invalid/library"}'
+        self.assertRaisesRegex(auto.Unsupported,'nonstandard',exchange,
+                               b'data '+hashlib.sha256(unsafe).hexdigest().encode()+b'\n'+unsafe)
+
     def test_bad_generated_lock_is_never_installed(self):
         with tempfile.TemporaryDirectory() as root:
             plan=self.detect({'package.json':'{"scripts":{"test":"node --test"},"dependencies":{"lib":"1"}}'})
             calls=[]
-            job=SimpleNamespace(j={'host':'vps','project':'demo'},name='demo',managed=True,
+            job=SimpleNamespace(j={'host':'local','project':'demo'},name='demo',managed=True,
                                 containers=[],label='label',cmd=lambda n,p,line,**kw:calls.append(line))
             r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],dc=lambda *a,**kw:None,
                               run=lambda *a,**kw:SimpleNamespace(stdout=b'{"resolved":"https://example.invalid/pkg"}'))
@@ -234,7 +301,7 @@ class Detection(unittest.TestCase):
                 if line==plan.install:
                     raise subprocess.CalledProcessError(1,'install')
             calls=[]
-            job=SimpleNamespace(j={'host':'vps','project':'demo'},name='demo',managed=True,
+            job=SimpleNamespace(j={'host':'local','project':'demo'},name='demo',managed=True,
                                 containers=[],label='label',cmd=cmd)
             r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],
                               dc=lambda *a,**kw:calls.append(a[0]),run=lambda *a,**kw:SimpleNamespace(stdout=b'{}'))

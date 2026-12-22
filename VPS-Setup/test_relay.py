@@ -1,4 +1,5 @@
 """Linux integration test for a real Git checkout and two subprocess clients. No SSH or model."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -117,6 +118,40 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(job['id'],queued.split()[0])
             self.assertRegex(job['suite'],r'^run-node-test_[0-9a-f]{24}$')
             self.assertNotIn('targetFile',job)
+            # Two separately leased jobs can race a first publication.
+            def exchange(ticket,body,ok=True):
+                done=subprocess.run([sys.executable,'-I','-B',str(HERE/'queue.py'),'_node_lock',
+                    ticket['id'],ticket['lease']],cwd=repo,env=env,input=body,capture_output=True,timeout=15)
+                self.assertEqual(done.returncode==0,ok,done.stderr)
+                return done.stdout
+            identity=b'a'*64
+            lookup=b'get '+identity+b' -\n'
+            self.assertEqual(exchange(job,lookup),b'miss\n')
+            exchange(dict(job,lease='0'*32),lookup,ok=False)
+            exchange(job,b'get ../invalid -\n',ok=False)
+            exchange(job,b'put '+identity+b' '+b'0'*64+b'\n{}',ok=False)
+            self.assertEqual(exchange(job,lookup),b'miss\n')
+            def upload(pair):
+                ticket,body=pair
+                digest=hashlib.sha256(body).hexdigest().encode()
+                return exchange(ticket,b'put '+identity+b' '+digest+b'\n'+body)
+            other=claim
+            bodies=[b'{"lockfileVersion":3,"name":"one"}\n',b'{"lockfileVersion":3,"name":"two"}\n']
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies=list(pool.map(upload,zip((job,other),bodies)))
+            self.assertEqual(replies.count(b'match\n'),1)
+            winner=bodies[replies.index(b'match\n')]
+            digest=hashlib.sha256(winner).hexdigest().encode()
+            expected=b'data '+digest+b'\n'+winner
+            self.assertIn(expected,replies)
+            self.assertEqual(exchange(job,lookup),expected)
+            self.assertEqual(exchange(other,b'get '+identity+b' '+digest+b'\n'),b'match\n')
+            self.assertEqual(exchange(job,b'get '+b'b'*64+b' -\n'),b'miss\n')
+            call('_release',job['id'],job['lease'])
+            exchange(job,lookup,ok=False)
+            status=root/'.local/state/claude-checks'/(other['id']+'.json')
+            status.write_text(json.dumps(dict(json.loads(status.read_text()),expires=0)))
+            exchange(other,lookup,ok=False)
             config=json.loads((library/'projects.json').read_text())
             config['second']['profile']='fullstack'
             (library/'projects.json').write_text(json.dumps(config))

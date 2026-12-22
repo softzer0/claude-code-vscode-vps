@@ -391,6 +391,33 @@ def upload_inputs(job,r,name,plan):
          '-xf','-',input=payload(plan),timeout=60)
 
 
+def exchange_node_lock(job,r,plan,raw,limit,*,publish=False):
+    """A miss allows preparation, never an independent test run on a remote queue."""
+    j=job.j
+    # Deliberately exclude the local worker's SSH alias and Docker image ID.
+    # The coordinator supplies the project scope from the active lease.
+    identity=cache_key(plan,[plan.image,plan.resolve],[]).encode()
+    digest=hashlib.sha256(raw).hexdigest().encode() if raw else b'-'
+    request=(b'put ' if publish else b'get ')+identity+b' '+digest+b'\n'
+    if publish:
+        request+=raw
+    job.stage='node-lock'
+    try:
+        command=r.ssh(j['host'],'_node_lock',j['id'],j['lease'])
+        response=r.run(command,input=request,stdout=subprocess.PIPE,check=True,timeout=90).stdout
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise Unsupported('Shared Node lock unavailable. Check the VPS queue version and job lease.') from exc
+    if response==b'miss\n' and not publish:
+        return None
+    if response==b'match\n' and raw:
+        return raw
+    header,_,data=response.partition(b'\n')
+    if not 0<len(data)<=limit or header!=b'data '+hashlib.sha256(data).hexdigest().encode():
+        raise Unsupported('Invalid shared Node lock response.')
+    check_lock_source(data)
+    return data
+
+
 def resolve_node_lock(job,r,plan,base,project,scope):
     """Called under the project lock. Keep the most recent resolution per package."""
     # Image garbage collection or a base image refresh must not change versions.
@@ -406,7 +433,15 @@ def resolve_node_lock(job,r,plan,base,project,scope):
                 data=stream.read(limit+1)
                 if digest==hashlib.sha256(data).hexdigest().encode()+b'\n':
                     raw=data
-    save=None
+    publish=False
+    job.node_lock='reused'
+    if job.j['host']!='local':
+        shared=exchange_node_lock(job,r,plan,raw,limit)
+        if shared is None:
+            publish=True
+        elif shared!=raw:
+            raw=shared
+            job.node_lock='shared'
     if raw is None:
         # Only metadata is present. Install from the resulting lock in a fresh container.
         name=start(job,r,plan,base,True,identity.decode())
@@ -417,12 +452,11 @@ def resolve_node_lock(job,r,plan,base,project,scope):
                                 '--',plan.lockfile],stdout=subprocess.PIPE,check=True,timeout=45).stdout
         finally:
             r.dc('rm','-f','-v',name,timeout=45)
-        save=(path,identity+b'\n'+hashlib.sha256(raw).hexdigest().encode()+b'\n'+raw)
+        job.node_lock='generated'
     if not raw or len(raw)>limit:
         raise Unsupported('Generated lockfile is empty or too large. Use a registered runtime.')
     check_lock_source(raw)
-    job.node_lock='generated' if save else 'reused'
-    return replace(plan,files={**plan.files,plan.lockfile:raw}),save
+    return raw,path,identity,limit,publish
 
 
 def save_resolution(path,body):
@@ -434,6 +468,27 @@ def save_resolution(path,body):
     finally:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
+
+
+def dependency_image(job,r,plan,base,key):
+    tag='localhost/claude-check-deps:'+key
+    cached=inspect(r,tag,key)
+    job.cache='hit' if cached else 'preparing'
+    if not cached:
+        name=start(job,r,plan,base,True,key)
+        try:
+            upload_inputs(job,r,name,plan)
+            job.cmd(name,'dependencies',plan.install,timeout=1500)
+            job.stage='save-image'
+            job.progress(0,0)
+            r.dc('commit',name,tag,timeout=210)
+        finally:
+            r.dc('rm','-f','-v',name,timeout=45)
+        cached=inspect(r,tag,key)
+        if not cached:
+            raise Unsupported('Could not verify the prepared image.')
+        job.cache='created'
+    return cached
 
 
 def prepare(job,r,plan):
@@ -454,33 +509,32 @@ def prepare(job,r,plan):
             base=inspect(r,ref)
             if not base:
                 raise Unsupported('Base image unavailable. Check the worker registry connection.')
-        save=None
-        if plan.resolve:
-            plan,save=resolve_node_lock(job,r,plan,base,project,scope)
-        key=cache_key(plan,base,project)
         if not plan.install:
             job.cache='base'
-            return start(job,r,plan,base,False,key)
-        tag='localhost/claude-check-deps:'+key
-        cached=inspect(r,tag,key)
-        job.cache='hit' if cached else 'preparing'
-        if not cached:
-            name=start(job,r,plan,base,True,key)
-            try:
-                upload_inputs(job,r,name,plan)
-                job.cmd(name,'dependencies',plan.install,timeout=1500)
-                job.stage='save-image'
-                job.progress(0,0)
-                r.dc('commit',name,tag,timeout=210)
-            finally:
-                r.dc('rm','-f','-v',name,timeout=45)
-            cached=inspect(r,tag,key)
-            if not cached:
-                raise Unsupported('Could not verify the prepared image.')
-            job.cache='created'
-        if save:
-            save_resolution(*save)
-        name=start(job,r,plan,cached,False,key)
+            return start(job,r,plan,base,False,cache_key(plan,base,project))
+        prepared=plan
+        if plan.resolve:
+            raw,path,identity,limit,publish=resolve_node_lock(job,r,plan,base,project,scope)
+            prepared=replace(plan,files={**plan.files,plan.lockfile:raw})
+        key=cache_key(prepared,base,project)
+        cached=dependency_image(job,r,prepared,base,key)
+        if plan.resolve:
+            if publish:
+                # Publish only after a successful frozen install. If another worker
+                # won the race, prepare its lock before starting any test process.
+                winner=exchange_node_lock(job,r,plan,raw,limit,publish=True)
+                if winner!=raw:
+                    keep_recent(r,scope,key)
+                    raw=winner
+                    job.node_lock='shared'
+                    prepared=replace(plan,files={**plan.files,plan.lockfile:raw})
+                    key=cache_key(prepared,base,project)
+                    cached=dependency_image(job,r,prepared,base,key)
+            digest=hashlib.sha256(raw).hexdigest()
+            job.node_lock_id=digest[:12]
+            if job.node_lock!='reused':
+                save_resolution(path,identity+b'\n'+digest.encode()+b'\n'+raw)
+        name=start(job,r,prepared,cached,False,key)
         keep_recent(r,scope,key)
         return name
 
