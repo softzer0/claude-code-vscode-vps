@@ -5,6 +5,7 @@ param(
   [string]$Project,
   [string]$Suite='test',
   [switch]$FailFast,
+  [switch]$ListenerOnly,
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias
 )
@@ -14,12 +15,31 @@ $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Sel
 if($Action -eq 'Start'){
   $dir=Join-Path $PSScriptRoot 'state'
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
-  $proc=Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory $PSScriptRoot -ArgumentList @('-B','runner.py','serve') -RedirectStandardError "$dir\startup-$([guid]::NewGuid()).txt" -PassThru
-  Start-Sleep -Seconds 2
-  if($proc.HasExited){throw "Worker exited. Check startup logs in $dir for details."}
-  Write-Output "Started worker $($proc.Id)"
+  # Use Explorer's desktop dispatch. Shell.Application.ShellExecute on its
+  # own can still launch a child of the terminal or application being updated.
+  $shell=New-Object -ComObject Shell.Application
+  $hwnd=0
+  $desktop=$shell.Windows().FindWindowSW(0,0,8,[ref]$hwnd,1).Document.Application
+  if(!$desktop){throw 'Start the worker from a signed-in Windows desktop with Explorer running.'}
+  $launch=[guid]::NewGuid().ToString('N')
+  $log=Join-Path $dir "startup-$launch.txt"
+  $statusPath=Join-Path $dir 'status.json'
+  $desktop.ShellExecute($python,('-B "{0}" serve {1}' -f $scriptPath,$launch),$PSScriptRoot,'open',0)
+  # ShellExecute has no process handle. Accept only this launch's first
+  # heartbeat, never a leftover status file or a different running worker.
+  $deadline=[DateTime]::UtcNow.AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 250
+    if((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length){break}
+    try {$snapshot=Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json}
+    catch [System.IO.IOException] {continue}
+    catch [System.Management.Automation.ItemNotFoundException] {continue}
+    if($snapshot.launchId -eq $launch){break}
+  } while([DateTime]::UtcNow -lt $deadline)
+  if($snapshot.launchId -ne $launch){throw "No worker startup confirmation. Check $log and run Worker.ps1 Status."}
+  Write-Output "Started worker $($snapshot.pid) through Windows Explorer"
   $stage=Join-Path $PSScriptRoot 'project-previews'
-  if((Test-Path -LiteralPath "$stage\stage_worker.py" -PathType Leaf) -and (Test-Path -LiteralPath "$stage\recipes.py" -PathType Leaf)){
+  if(!$ListenerOnly -and (Test-Path -LiteralPath "$stage\stage_worker.py" -PathType Leaf) -and (Test-Path -LiteralPath "$stage\recipes.py" -PathType Leaf)){
     $stageProc=Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory $stage -ArgumentList @('-B','stage_worker.py') -RedirectStandardError "$dir\stage-startup-$([guid]::NewGuid()).txt" -PassThru
     Write-Output "Requested project preview controller $($stageProc.Id)"
   }

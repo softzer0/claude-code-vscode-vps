@@ -821,10 +821,10 @@ def local_job(name,suite):
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
-DISPATCH_VERSION=12
+DISPATCH_VERSION=13
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
-def serve():
+def serve(launch_id=None):
  import msvcrt
  f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
@@ -899,6 +899,7 @@ def serve():
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait}
+    if launch_id:snapshot['launchId']=launch_id
     (state/'status.tmp').write_text(json.dumps(snapshot))
     os.replace(state/'status.tmp',state/'status.json')
     if time.time()>=nextflush:
@@ -955,7 +956,13 @@ def serve():
  log('worker stopped')
 if __name__=='__main__':
  op=sys.argv[1] if len(sys.argv)>1 else 'status'
- if op=='serve':serve()
+ if op=='serve':
+  if len(sys.argv)==2:serve()
+  elif len(sys.argv)==3 and re.fullmatch('[0-9a-f]{32}',sys.argv[2]):
+   launch_id=sys.argv[2]
+   sys.stderr=(state/f'startup-{launch_id}.txt').open('x',encoding='utf8')
+   serve(launch_id)
+  else:sys.exit('Invalid worker launch ID')
  elif op=='stop':
   (state/'stop').touch()
   for v in range(3,DISPATCH_VERSION+1):(state/f'stop-v{v}').touch()

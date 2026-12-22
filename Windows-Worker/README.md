@@ -18,7 +18,9 @@ From the repository root, run the first command to see missing tools. The second
 .\Windows-Worker\Worker.ps1 Status
 ```
 
-Start again after logging out or restarting Windows. No automatic system startup entry is added. Use `.\Windows-Worker\Worker.ps1 Stop` to drain current work. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
+On a signed-in Windows desktop, the listener starts through Explorer so closing or updating the launching app leaves it running. The listener never starts Docker Desktop. If Docker stops, reopen it manually. The listener checks again on its next poll. No scheduled task or startup entry is added for the worker.
+
+After signing back in or restarting Windows, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start`. Add `-ListenerOnly` to leave the optional project preview controller alone. Use `.\Windows-Worker\Worker.ps1 Stop` to drain current work. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
 
 ## Add a repository
 
