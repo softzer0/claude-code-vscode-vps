@@ -637,6 +637,65 @@ class Worker(unittest.TestCase):
         self.assertFalse(job.out.exists())
         self.assertTrue(result.exists())
 
+    def test_scoped_filesystem_flush_only_on_opt_in(self):
+        for value in [None, False, 'true', 1]:
+            self.assertEqual(runner.unit_command({'scopeTestSync':value},'run-tests'),'run-tests')
+        script=runner.unit_command({'scopeTestSync':True},'run-tests')
+        self.assertIn('exec /usr/bin/sync -f .',script)
+        self.assertIn('exec /usr/bin/sync "$@"',script)
+        self.assertTrue(script.endswith('\nrun-tests'))
+
+    def test_timeout_context_is_bounded_and_stage_specific(self):
+        x=runner.Job(self.job)
+        raw=('--- test ---\nPASS tests/previous.spec.js\n--- unit ---\n'
+             '> demo@1 test /tmp/project/modules/util\n'
+             'PASS a.spec.js\nPASS b.test.js\nPASS c.spec.ts\n'
+             '\x1b[32m\u2713\x1b[0m src/last.test.ts (4 tests) 12ms\n'
+             'PASS ../private.spec.ts\nPASS ghp_abcdef.test.js\n'
+             'WorkerWait sync request_wait_answer\nWorkerWait private-data hidden\n')
+        x.out.write_text(raw,encoding='utf8')
+        self.assertEqual(reports.extract(x.out,'unit'),[])
+        x.out.write_text(raw+'CheckLimit unit \n',encoding='utf8')
+        rows=reports.extract(x.out,'unit')
+        self.assertEqual(len(rows),3)
+        self.assertIn('sync (request_wait_answer)',rows[1])
+        self.assertTrue(rows[2].endswith('modules/util/src/last.test.ts, modules/util/c.spec.ts, modules/util/b.test.js'))
+        self.assertTrue(reports.valid(rows))
+        self.assertEqual(reports.extract(x.out,'test'),[])
+
+    def test_timeout_snapshots_only_blocked_tasks_before_cleanup(self):
+        x=runner.Job(self.job)
+        top='PID S COMMAND WCHAN\n100 S sh sleep\n405 D sync request_wait_answer\n406 D sensitive -\n'
+        def run(job,a,r):
+            job.cmd(job.name+'-js','unit','unused')
+        with patch.dict(runner.projects,demo={'profile':'auto'}),patch.object(runner,'grab'), \
+             patch('auto_runtime.execute',side_effect=run),patch.object(runner.sp,'Popen') as popen, \
+             patch.object(runner.Watch,'tick',side_effect=runner.CheckLimit('idle_timeout',900,960)), \
+             patch.object(runner,'dc',return_value=top) as dc,patch.object(x,'clean'), \
+             patch.object(runner,'rpc',return_value='saved'):
+            proc=popen.return_value
+            proc.wait.side_effect=[subprocess.TimeoutExpired('test',10),0]
+            proc.poll.return_value=None
+            result=x.execute()
+            dc.assert_called_once_with('top',x.name+'-js','-eo','pid,state,comm,wchan:48',timeout=5)
+            proc.kill.assert_called_once()
+            self.assertEqual(result['status'],'error')
+            self.assertIn('reason=idle_timeout',result['summary'])
+            self.assertIn('sync (request_wait_answer)',result['diagnostics'][1])
+            self.assertNotIn('sensitive',str(result['diagnostics']))
+        with patch.object(runner,'dc',side_effect=subprocess.TimeoutExpired('top',5)):
+            self.assertEqual(runner.blocked_tasks('demo'),[])
+
+    def test_sweep_ignores_new_and_running_jobs(self):
+        job=runner.Job(self.job)
+        old=runner.Job(dict(self.job,id='1'*16))
+        snapshot=tuple(self.root.iterdir())
+        new=runner.Job(dict(self.job,id='2'*16))
+        for x in (job,old,new):(x.folder/'cleanup.json').touch()
+        with patch.object(runner,'release_owned',return_value=True) as release:
+            runner.housekeeping([job.j['id']],snapshot)
+            release.assert_called_once_with(old.folder)
+
     def test_long_productive_job(self):
         w=runner.Watch(0,20,10800)
         for n in range(1,300):

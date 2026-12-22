@@ -323,7 +323,9 @@ def watch_capacity(group,waiting=False):
     tasks=number('pids.max',1<<30)
     limit=max(1,min(8,high//(256*mib),tasks//40))
     if high==1<<60 and tasks==1<<30:limit=4
-    if tasks-number('pids.current',0)<24:return limit,'Too few free tasks for a watcher.'
+    used=number('pids.current',-1)
+    free_tasks=tasks-max(0,used)
+    if free_tasks<24:return limit,'Too few free tasks for a watcher.'
     stall=None
     try:
         pressure=(group/'memory.pressure').read_text().splitlines()[0]
@@ -332,12 +334,21 @@ def watch_capacity(group,waiting=False):
     except (OSError,ValueError,IndexError):pass
     try:
         stats=dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
-        current=number('memory.current',0)
-        room=high-current+int(stats.get('inactive_file',0))
+        current=number('memory.current',-1)
+        room=high-max(0,current)+int(stats.get('inactive_file',0))
         # Allow a conservative fraction of reclaimable kernel cache against the
         # soft threshold only. Never spend the last 96 MiB under the hard limit.
         if high<hard<1<<60 and hard-current>=96*mib and stall is not None and stall<1:
             room+=min(48*mib,int(stats.get('slab_reclaimable',0))//2)
+        # The configured share is a baseline, not a permanent reservation.
+        # Expand only with complete, fresh counters and low pressure. Budget
+        # each extra watcher and its forwarder, retaining a launch margin.
+        # Pending tickets count against this same ceiling under the caller's lock.
+        if (0<=used<tasks<1<<30 and 0<=current<hard<1<<60
+                and stall is not None and 0<=stall<1 and 'inactive_file' in stats):
+            extra=min((room//mib-64)//64,((hard-current)//mib-96)//64,
+                      (free_tasks-24)//24)
+            limit=min(8,limit+max(0,extra))
         # The managed launcher only waits and execs Node after a second, full check.
         # Do not admit even a waiter under hard-limit, process or pressure stress.
         if waiting and high<hard<1<<60 and hard-current>=96*mib and stall is not None:
@@ -411,7 +422,7 @@ def reserve_watch(repo,tool_id,proc,group,folder,now=None,waiting=False):
         limit,reason=watch_capacity(group,waiting)
         if reason:return reason
         if sum(row[0]==owner for row in live+pending)>=3:return 'This session already has three GitHub watchers.'
-        if len(live)+len(pending)>=limit:return 'Shared watcher limit reached ('+str(limit)+').'
+        if len(live)+len(pending)>=limit:return 'Shared watcher limit reached ('+str(limit)+'). Capacity is recalculated on each start.'
         pending.append([*wanted,now,ticket,os.urandom(16).hex()])
         import tempfile
         with tempfile.NamedTemporaryFile(mode='w',dir=folder,delete=False) as tmp:

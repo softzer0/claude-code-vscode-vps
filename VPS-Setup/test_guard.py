@@ -222,6 +222,35 @@ class GitHubWatchers(unittest.TestCase):
         (d/'memory.pressure').write_text('some avg10=12.34 avg60=1.2 total=100')
         self.assertIn('pressure',guard.watch_capacity(d)[1])
 
+ def test_elastic_watcher_capacity(self):
+    with tempfile.TemporaryDirectory() as root:
+        d=pathlib.Path(root)
+        def put(key,n):(d/key).write_text(str(n))
+        put('memory.high',1024*2**20)
+        put('memory.max',1152*2**20)
+        put('memory.stat','inactive_file 0')
+        put('pids.max',160)
+        put('pids.current',64)
+        put('memory.pressure','some avg10=0.01 avg60=0 total=10')
+        self.assertEqual(guard.watch_capacity(d),(4,None)) # no current usage
+        for used,limit in [(960,4),(896,5),(832,6),(640,7)]:
+            put('memory.current',used*2**20)
+            self.assertEqual(guard.watch_capacity(d,waiting=True),(limit,None))
+        put('pids.current',20)
+        self.assertEqual(guard.watch_capacity(d),(8,None))
+        put('pids.current',113)
+        self.assertEqual(guard.watch_capacity(d),(4,None))
+        put('pids.current',60)
+        put('memory.current',940*2**20)
+        put('memory.stat','inactive_file '+str(192*2**20))
+        put('memory.max',1080*2**20)
+        self.assertEqual(guard.watch_capacity(d),(4,None)) # hard reserve
+        put('memory.max',1152*2**20)
+        put('memory.pressure','some avg10=1.0 avg60=0 total=10')
+        self.assertEqual(guard.watch_capacity(d),(4,None))
+        put('memory.pressure','some avg10=14.1 avg60=0 total=10')
+        self.assertIn('pressure',guard.watch_capacity(d)[1])
+
  def test_reclaimable_cache_only_helps_at_a_soft_limit_under_low_pressure(self):
     with tempfile.TemporaryDirectory() as root:
         d=pathlib.Path(root)

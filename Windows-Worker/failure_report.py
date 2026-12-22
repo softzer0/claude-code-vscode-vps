@@ -58,6 +58,8 @@ def safe_text(text):
 # Only structured failure markers qualify. Ordinary warnings, quoted source,
 # isolated "FAIL" text and application logs must not abort a test run.
 TEST_FILE = r'[\w@./+-]+\.(?:test|spec)\.[cm]?[jt]sx?'
+COMPLETED_FILE = re.compile(r'^(?:✓\s+|PASS\s+)('+TEST_FILE+r')(?:\s+\(\d+ tests?\b|\s*$)')
+TIMEOUT_WAIT = re.compile(r'^WorkerWait (sync|node|sh|git|python3?|php|java|cargo|go|other) ([a-zA-Z0-9_]{1,48})$')
 FAILED_FILE = re.compile(r'^(?:[❯✗×]\s+)?('+TEST_FILE+r')\s+\(\d+ tests?\s*\|\s*[1-9]\d* failed\b')
 FAILED_HEADER = re.compile(r'^FAIL\s+('+TEST_FILE+r')(?:\s|$)')
 FAILED_OTHER = re.compile(r'^(?:--- FAIL: Test\w+\s+\([\d.]+s\)|FAIL\s+[\w./-]+\s+[\d.]+s$|'
@@ -132,6 +134,7 @@ def read_failures(path, stage):
     if not path.is_file() or path.resolve()!=path:
         return []
     primary, other = [], []
+    completed, waits, timeout = [], [], False
     directory = ''
     pending = omitted = None
     active = True
@@ -151,6 +154,9 @@ def read_failures(path, stage):
                 if active:
                     primary.clear()
                     other.clear()
+                    completed.clear()
+                    waits.clear()
+                    timeout = False
                 continue
             if not active or not line:
                 continue
@@ -159,6 +165,22 @@ def read_failures(path, stage):
             if pkg:
                 directory = (pkg[1] or '').strip('/')
                 continue
+            if line == 'CheckLimit '+stage:
+                timeout=True
+                continue
+            wait=TIMEOUT_WAIT.fullmatch(line)
+            if wait and len(waits)<2:
+                waits.append('Blocked in filesystem or kernel I/O: '+wait[1]+' ('+wait[2]+')')
+                continue
+            if stage in TEST_PHASES and len(line)<=640:
+                hit=COMPLETED_FILE.match(line)
+                if hit:
+                    file=hit[1].removeprefix('/tmp/project/').removeprefix('./')
+                    if directory and not file.startswith(directory+'/'):
+                        file=directory+'/'+file
+                    if (re.fullmatch(r'[\w@./+-]{1,300}',file,re.ASCII) and not file.startswith('/')
+                            and '..' not in file.split('/') and safe_text(file)==file):
+                        completed=(completed+[file])[-3:]
             if len(primary)>=MAX_ROWS:
                 continue
             # Only the first nonblank line after the header carries the severity.
@@ -203,7 +225,12 @@ def read_failures(path, stage):
                     other.append(text)
     if omitted:
         primary.append(omitted)
-    return (primary+other)[:MAX_ROWS]
+    context=[]
+    if timeout:
+        context=['Worker timeout during '+stage+'. See job status for the time limit.']+waits
+        if completed:
+            context.append('Last completed test files (newest first): '+', '.join(reversed(completed)))
+    return (context+primary+other)[:MAX_ROWS]
 
 
 def summary_hint(rows):

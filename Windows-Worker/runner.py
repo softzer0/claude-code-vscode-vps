@@ -453,9 +453,9 @@ def prepare_retry(j,folder):
  folder.rename(state/(j['id']+'.partial-'+secrets.token_hex(4)))
  return True
 
-def housekeeping(active):
+def housekeeping(active,folders=None):
  # Only completed raw logs expire. Preserve result receipts for delivery/replay.
- for folder in state.iterdir():
+ for folder in (state.iterdir() if folders is None else folders):
   if (not re.fullmatch(r'[0-9a-f]{16}(?:\.partial-[0-9a-f]{8})?',folder.name) or folder.name in active
       or folder.resolve()!=folder or not folder.is_dir()):continue
   try:
@@ -472,6 +472,39 @@ def housekeeping(active):
    if time.time()-result.stat().st_mtime>expiry and out.is_file() and not out.is_symlink() and out.resolve()==out:
     out.unlink()
   except (KeyError,ValueError,OSError):pass
+
+# A real flush of the working filesystem, for registered test fixtures that
+# shell out to bare sync. Never install this into the shared dependency layer.
+SCOPED_SYNC = """set -e
+test -x /usr/bin/sync
+sync_dir=$(mktemp -d /tmp/runner/sync.XXXXXXXX)
+cat > "$sync_dir/sync" <<'WORKER_SYNC'
+#!/bin/sh
+if [ "$#" -eq 0 ]; then exec /usr/bin/sync -f .; fi
+exec /usr/bin/sync "$@"
+WORKER_SYNC
+chmod 700 "$sync_dir/sync"
+export PATH="$sync_dir:$PATH"
+echo "worker: bare sync restricted to the test filesystem"
+"""
+
+def unit_command(config,command):
+ return (SCOPED_SYNC if config.get('scopeTestSync') is True else '')+command
+
+def blocked_tasks(name):
+ # Never request command lines or environment data. Diagnostics are optional.
+ try:rows=dc('top',name,'-eo','pid,state,comm,wchan:48',timeout=5).splitlines()
+ except (sp.SubprocessError,OSError):return []
+ result=[]
+ for line in rows:
+  fields=line.split()
+  if len(fields)!=4 or not fields[0].isdigit() or fields[1]!='D':continue
+  channel=fields[3] if re.fullmatch('[a-zA-Z0-9_]{1,48}',fields[3]) else 'unknown'
+  marker='WorkerWait '+fields[2]+' '+channel
+  if not failure_report.TIMEOUT_WAIT.fullmatch(marker):marker='WorkerWait other '+channel
+  if marker not in result:result.append(marker)
+  if len(result)==2:break
+ return result
 
 class Job:
  def __init__(self,j):
@@ -543,6 +576,10 @@ class Job:
       elapsed,quiet=guard.tick(time.monotonic(),self.out.stat().st_size,lambda:self.cpu(name))
       if reader:self.inspect_output(reader)
       self.progress(elapsed,quiet)
+   except CheckLimit:
+    for marker in blocked_tasks(name):
+     f.write(('\n'+marker+'\n').encode())
+    raise
    finally:
     if proc.poll() is None:
      proc.kill()
@@ -659,7 +696,8 @@ class Job:
   if suite in ['check','typecheck'] and project!='static-site':
    c('typecheck','pnpm typecheck' if project=='templates' else 'pnpm -r --workspace-concurrency=1 --if-present run typecheck')
   if suite in ['check','test']:
-   c('unit',('pnpm test' if project=='templates' else 'pnpm -r --workspace-concurrency=1 --if-present run test')+' --maxWorkers=1 --no-file-parallelism')
+   tests='pnpm test' if project=='templates' else 'pnpm -r --workspace-concurrency=1 --if-present run test'
+   c('unit',unit_command(config,tests+' --maxWorkers=1 --no-file-parallelism'))
    if project in ['scripts']:c('scripts','node --test --test-concurrency=1 scripts/*.test.mjs')
    if project=='templates':c('validate','pnpm validate')
   if suite=='build' or (suite=='check' and project=='static-site'):
@@ -816,7 +854,9 @@ def serve():
  # Keep the legacy stop marker in place until the old executor finishes.
  (state/STOP_MARKER).unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
- with cf.ThreadPoolExecutor(max_workers=6) as pool:
+ # Keep slow Docker removal retries off the queue and heartbeat thread.
+ sweep=None
+ with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor:
   jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
    try:
@@ -836,8 +876,15 @@ def serve():
       item=active.pop(key)
       if key not in inherited:plan.record(item)
     if not draining and legacy_file.exists():legacy_file.unlink(missing_ok=True)
-    if time.monotonic()-lastcleanup>=600:
-     lastcleanup=time.monotonic();housekeeping(live)
+    if sweep is not None and sweep.done():
+     if sweep.exception():log('cleanup sweep failed')
+     sweep=None
+    if sweep is None and time.monotonic()-lastcleanup>=600:
+     # Freeze candidates before admitting new work. A retried job may reuse
+     # an old directory only after this sweep has released its resources.
+     lastcleanup=time.monotonic()
+     candidates=frozenset(p for p in state.iterdir() if p.name not in live)
+     sweep=janitor.submit(housekeeping,tuple(live),candidates)
     plan.refresh(active.values())
     ram=mem()
     cpu.refresh(active.values(),ram,len(live)-len(active))
@@ -874,6 +921,9 @@ def serve():
     if folder.exists():
      if h=='local' or j['id'] in live:raise ValueError('Duplicate job')
      if replay_result(j,folder):continue
+     if sweep is not None and folder in candidates and not sweep.done():
+      rpc(j,'_release')
+      continue
     if ram<=RAM_TARGET or stage_busy():
      if h!='local':rpc(j,'_release')
      time.sleep(10);continue
