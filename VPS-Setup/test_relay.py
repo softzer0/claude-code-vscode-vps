@@ -102,6 +102,25 @@ class QueueTest(unittest.TestCase):
             claim=json.loads(call('_poll',body=dict(mac,failFast=True)))
             self.assertEqual(claim['id'],fast)
             self.assertTrue(claim['failFast'])
+            (repo/'package.json').write_text('{"scripts":{"test":"node --test"}}')
+            git('add','package.json')
+            git('-c','user.name=Example','-c','user.email=sample@example.invalid','commit','-qm','Node fixture')
+            mac['projects']['second']['suites']['run-node-test_file']=1024
+            self.assertEqual(call('_poll',body=mac),'null')
+            self.assertIn('local-check run node-test FILE',call('run'))
+            self.assertNotIn('local-check js',call('run'))
+            call('run','node-test','../package.json',ok=False)
+            call('run','node-test','missing.test.js',ok=False)
+            queued=call('run','node-test','package.json')
+            self.assertIn('Target package.json',queued)
+            job=json.loads(call('_poll',body=mac))
+            self.assertEqual(job['id'],queued.split()[0])
+            self.assertRegex(job['suite'],r'^run-node-test_[0-9a-f]{24}$')
+            self.assertNotIn('targetFile',job)
+            config=json.loads((library/'projects.json').read_text())
+            config['second']['profile']='fullstack'
+            (library/'projects.json').write_text(json.dumps(config))
+            self.assertIn('local-check js',call('run'))
 
 
 if __name__=='__main__':unittest.main()

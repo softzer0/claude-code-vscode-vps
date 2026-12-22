@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import tarfile
 import time
@@ -369,6 +370,59 @@ def prepare(job,r,plan):
         return name
 
 
+def node_test_plan(archive,suite):
+    """Resolve the same committed path as the coordinator. Never run package scripts."""
+    key=suite.removeprefix('run-node-test_')
+    files={}
+    targets=[]
+    with tarfile.open(archive,'r:') as tf:
+        for i,m in enumerate(tf):
+            if i>=100000 or m.name in files:
+                raise Unsupported('Invalid or oversized Node test archive.')
+            files[m.name]=m
+            if hashlib.sha256(m.name.encode()).hexdigest()[:24]==key:
+                targets.append(m)
+        if len(targets)!=1 or not targets[0].isfile():
+            raise Unsupported('Expected one committed Node test or package.json.')
+        target=targets[0].name
+        if (not re.fullmatch(r'[a-zA-Z0-9_@.][a-zA-Z0-9_@. /+-]{0,239}',target)
+                or any(k in ('','.','..','.git','node_modules') for k in target.split('/'))):
+            raise Unsupported('Invalid Node test target.')
+        folder=target.rpartition('/')[0]
+        def prefix():
+            return folder+'/' if folder else ''
+        if target==prefix()+'package.json':
+            if targets[0].size>1024*1024:
+                raise Unsupported('Oversized package.json.')
+            try:
+                pkg=json.loads(tf.extractfile(targets[0]).read())
+                script=pkg.get('scripts',{}).get('test','')
+            except (ValueError,AttributeError,RecursionError):
+                raise Unsupported('Invalid package.json.') from None
+            # Support simple native suites, never shell operators or custom launchers.
+            pat=re.fullmatch(r'node\s+--test(?:\s+(?:\./)?(tests?)/\*\.(test|spec)\.([cm]?js))?',script.strip()) if isinstance(script,str) else None
+            if not pat:
+                raise Unsupported('Expected node --test or node --test test/*.test.mjs. Use the project suite for custom scripts.')
+            args=[]
+            if pat[1]:
+                base=prefix()+pat[1]+'/'
+                ext='.'+pat[2]+'.'+pat[3]
+                args=sorted('./'+p[len(prefix()):] for p,m in files.items() if m.isfile()
+                            and p.startswith(base) and '/' not in p[len(base):] and p.endswith(ext)
+                            and not p[len(base):].startswith('.'))
+                if not args or sum(len(a.encode())+4 for a in args)>32768:
+                    raise Unsupported('No matching tests or too many files. Choose a single Node test.')
+        else:
+            if not re.search(r'\.(test|spec)\.[cm]?js$',target):
+                raise Unsupported('Select package.json or a .test or .spec JavaScript file.')
+            while folder and prefix()+'package.json' not in files:
+                folder=folder.rpartition('/')[0]
+            args=['./'+target[len(prefix()):]]
+    command='cd '+shlex.quote('./'+folder)+' && '+shlex.join(
+        ['node','--test','--test-concurrency=1','--test-reporter=tap',*args])
+    return Plan('node-test','node:24-bookworm',{},'',command,[NODE_PATH])
+
+
 def execute(job, archive, r):
     profile=r.projects[job.j['project']].get('profile','npm')
     suite=job.j['suite']
@@ -376,9 +430,12 @@ def execute(job, archive, r):
     if choice:
         suite='test'
     job.stage='detect'
-    plan=detect(archive,suite,profile,choice)
-    if profile!='auto' and (profile in ('npm','editor','backend'))!=(plan.manager=='npm'):
-        raise Unsupported('Existing project profile disagrees with the lockfile.')
+    if suite.startswith('run-node-test_'):
+        plan=node_test_plan(archive,suite)
+    else:
+        plan=detect(archive,suite,profile,choice)
+        if profile!='auto' and (profile in ('npm','editor','backend'))!=(plan.manager=='npm'):
+            raise Unsupported('Existing project profile disagrees with the lockfile.')
     n=prepare(job,r,plan)
     job.stage='unpack'
     with archive.open('rb') as stream:
@@ -386,5 +443,11 @@ def execute(job, archive, r):
                         '-xf','-'],stdin=stream,check=True,timeout=150)
     if plan.language=='node':
         job.node(archive,ready=(n,plan.manager),requested=suite)
+    elif plan.language=='node-test':
+        job.cmd(n,'node-test',plan.command)
+        with job.out.open('rb') as stream:
+            counts=r.test_totals(r.summary_lines(stream))
+        if not counts.get('passed'):
+            raise Unsupported('No passing Node tests. Check the selected file or package.')
     else:
         job.cmd(n,suite,plan.command)

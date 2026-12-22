@@ -83,6 +83,7 @@ def estimate(profile,suite,history=()):
  if suite=='layout':initial=3072
  if suite.startswith('docker-'):return 4096
  if suite.startswith('run-'):
+  if suite.startswith('run-node-test_') and 'node-test' not in profile.get('runtimes',{}):return 1024
   cfg=profile.get('runtimes',{}).get(suite[4:].split('_')[0],{})
   return 4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
  if suite=='php' or kind=='fullstack' and suite in ('check','test'):initial=max(initial,2560)
@@ -745,14 +746,19 @@ class Job:
     cfg=projects[j['project']]
     mode=cfg.get('profile','npm')
     automatic=mode=='auto' and j['suite'].startswith('run-auto-') and j['suite'][4:] not in cfg.get('runtimes',{})
-    if j['suite'].startswith('run-') and not automatic:
+    node_test=(mode!='runtime' and j['suite'].startswith('run-node-test_')
+               and 'node-test' not in cfg.get('runtimes',{}))
+    if node_test:
+     if j['host'] not in cfg.get('workerHosts',cfg.get('dockerDiscovery',{})):raise ValueError('Unregistered host')
+     self.cost=estimate(cfg,j['suite'])
+    if j['suite'].startswith('run-') and not (automatic or node_test):
      import runtime_jobs
      runtime_jobs.execute(self,a,sys.modules[__name__])
-    elif automatic or (mode not in ('runtime','fullstack') and j['suite'] not in ('layout','php') and not j['suite'].startswith('docker-')):
+    elif node_test or automatic or (mode not in ('runtime','fullstack') and j['suite'] not in ('layout','php') and not j['suite'].startswith('docker-')):
      import auto_runtime
      try:auto_runtime.execute(self,a,sys.modules[__name__])
      except auto_runtime.Unsupported as err:
-      if mode!='auto' and self.stage=='detect':
+      if not node_test and mode!='auto' and self.stage=='detect':
        # Retain existing specialized project workflows for nonstandard manifests.
        self.cache='legacy'
        self.node(a)
@@ -813,7 +819,7 @@ def local_job(name,suite):
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
-DISPATCH_VERSION=9
+DISPATCH_VERSION=10
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def serve():

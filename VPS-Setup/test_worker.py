@@ -307,6 +307,36 @@ class Worker(unittest.TestCase):
             self.assertIn('demo.test.js',result['diagnostics'][0])
             self.assertEqual(rpc.call_args.args[1],'_result')
 
+    def test_native_node_receipt_in_fullstack_and_auto_projects(self):
+        import hashlib,io,tarfile
+        target='lib/example/package.json'
+        suite='run-node-test_'+hashlib.sha256(target.encode()).hexdigest()[:24]
+        def source(j,path):
+            with tarfile.open(path,'w') as tf:
+                payload=b'{"scripts":{"test":"node --test test/*.test.mjs"}}'
+                f=tarfile.TarInfo(target)
+                f.size=len(payload)
+                tf.addfile(f,io.BytesIO(payload))
+                tf.addfile(tarfile.TarInfo('lib/example/test/one.test.mjs'))
+        for i,(mode,passed) in enumerate([('fullstack',40),('auto',1),('npm',0)]):
+            job=runner.Job(dict(self.job,id=str(i)*16,suite=suite))
+            def command(n,stage,line):
+                job.stage=stage
+                job.out.write_text(f'--- {stage} ---\n# pass {passed}\n# fail 0\n')
+            with patch.dict(runner.projects,demo={'profile':mode,'workerHosts':['vps']}), \
+                 patch.object(runner,'grab',side_effect=source),patch.object(job,'node') as node, \
+                 patch('auto_runtime.prepare',return_value='test-container'),patch.object(runner,'run'), \
+                 patch.object(job,'cmd',side_effect=command) as cmd,patch.object(job,'clean'), \
+                 patch.object(runner,'rpc',return_value='saved'):
+                result=job.execute()
+                node.assert_not_called()
+                cmd.assert_called_once()
+                self.assertEqual(cmd.call_args.args[1],'node-test')
+                self.assertIn('cd ./lib/example && node --test',cmd.call_args.args[2])
+                self.assertEqual(job.cost,1024)
+                self.assertEqual(result['status'],'passed' if passed else 'error')
+                self.assertIn('passed='+str(passed),result['summary'])
+
     def test_layout_opt_in(self):
         job=dict(self.job,suite='layout',lease='e'*32)
         project={'profile':'npm'}

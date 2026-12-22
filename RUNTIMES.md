@@ -15,6 +15,19 @@ Default images use Node 24, Python 3.12, Go 1.25 and Rust 1. Node major versions
 
 If several ecosystems are present at the root, check `local-check status JOBID` and `local-check logs JOBID`. Use CI and the requested task to choose `local-check run auto-node`, `auto-python`, `auto-go` or `auto-rust` for that language's tests. These are worker capabilities, so a listing alone does not prove the repository uses every language. The worker checks the submitted revision. Other languages, nested services and special commands can use the explicit profiles below.
 
+## Run standalone Node tests
+
+Use `local-check run` from the clean checkout to see the available commands. When `node-test FILE` is listed, submit one of these targets with its real repository-relative path.
+
+```sh
+local-check run node-test tools/example/package.json
+local-check run node-test tools/example/test/runner.test.mjs
+```
+
+The first selects the package's native suite. Its test script must be `node --test` or use a simple glob such as `node --test test/*.test.mjs`. The second runs one `.test` or `.spec` JavaScript file under its nearest package. Each runs serially in an offline Node 24 container with a 1 GiB limit. The worker checks the target against the commit, reuses the base image and skips installs and package scripts. This is for tests that only need Node and checked-in source. No passing tests means the job cannot pass.
+
+Check the target and counts with `local-check status JOBID`. For tests needing installed dependencies or custom commands, use the configured project suite, such as `local-check js` where listed, or a prepared runtime. Runtime-only registrations keep their explicit allowlist. An existing custom `node-test` profile takes precedence.
+
 ## Cache behavior
 
 `local-check status JOBID` includes the runtime and cache result. A new dependency image shows `cache=created`, a repeat shows `cache=hit` and a project needing only the base image shows `cache=base`. A failure during setup cannot count as a pass.

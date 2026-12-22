@@ -78,7 +78,12 @@ if cmd=='run':
  wake=args[-1:]==['--wake']
  if wake:args=args[:-1]
  if not args:
-  print('\n'.join('local-check run '+k[4:].replace('_file',' FILE') for k in profiles) or 'No prepared runtimes advertised. Check local-check workers.')
+  lines=['local-check run '+k[4:].replace('_file',' FILE') for k in profiles]
+  if 'js' in allowed(name):
+   lines.extend(['local-check js  (JavaScript and bundled Node test suites)','local-check php'])
+  if 'run-node-test_file' in profiles:
+   lines.append('For standalone Node tests, select a committed package.json or a .test/.spec JavaScript file.')
+  print('\n'.join(lines) or 'No prepared runtimes advertised. Check local-check workers.')
   sys.exit(0)
  if len(args)>2 or not re.fullmatch('[a-z][a-z0-9-]{0,23}',args[0]):stop('Use local-check run NAME [FILE] [--wake].')
  cmd='run-'+args[0]

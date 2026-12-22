@@ -167,6 +167,55 @@ class Detection(unittest.TestCase):
                 self.assertNotIn('docker-auto',suites)
                 self.assertFalse(peer.projects_for(runner,'unknown',platform))
 
+    def test_node_target_offer_and_custom_override(self):
+        cfg={'profile':'auto','slug':'example/demo','workerHosts':['dev']}
+        with patch.dict(runner.projects,{'sample':cfg},clear=True):
+            for platform in ('windows','linux','macos'):
+                suites=peer.projects_for(runner,'dev',platform)['sample']['suites']
+                self.assertEqual(suites['run-node-test_file'],1024)
+                self.assertEqual(runner.estimate(cfg,'run-node-test_'+'a'*24),1024)
+            cfg['profile']='fullstack'
+            suites=peer.projects_for(runner,'dev','windows')['sample']['suites']
+            self.assertIn('js',suites)
+            self.assertIn('run-node-test_file',suites)
+            cfg['profile']='runtime'
+            self.assertNotIn('run-node-test_file',peer.projects_for(runner,'dev','windows')['sample']['suites'])
+            cfg.update(profile='npm',runtimes={'node-test':{'argv':['existing']}})
+            suites=peer.projects_for(runner,'dev','windows')['sample']['suites']
+            self.assertNotIn('run-node-test_file',suites)
+            self.assertIn('run-node-test',suites)
+
+    def test_native_node_targets(self):
+        import hashlib,shlex
+        with tempfile.TemporaryDirectory() as tmp:
+            archive=Path(tmp)/'input.tar'
+            manifest='tools/sample app/package.json'
+            target='tools/sample app/test/runner.test.mjs'
+            def plan(path,script='node --test test/*.test.mjs',link=False):
+                with tarfile.open(archive,'w') as tf:
+                    for name,content in [('package.json',b'{}'),(manifest,json.dumps({'scripts':{'test':script}}).encode()),
+                                         (target,b''),('tools/sample app/test/extra.test.mjs',b''),
+                                         ('sibling/test/another.test.mjs',b''),('src/file.js',b'')]:
+                        item=tarfile.TarInfo(name)
+                        if name==path and link:item.type=tarfile.SYMTYPE
+                        item.size=len(content)
+                        tf.addfile(item,io.BytesIO(content))
+                return auto.node_test_plan(archive,'run-node-test_'+hashlib.sha256(path.encode()).hexdigest()[:24])
+            whole=plan(manifest)
+            self.assertEqual(whole.install,'')
+            self.assertEqual(whole.image,'node:24-bookworm')
+            cmd=shlex.split(whole.command)
+            self.assertEqual(cmd[:5],['cd','./tools/sample app','&&','node','--test'])
+            self.assertEqual(cmd[-2:],['./test/extra.test.mjs','./test/runner.test.mjs'])
+            single=shlex.split(plan(target).command)
+            self.assertEqual(single,cmd[:-2]+[cmd[-1]])
+            self.assertEqual(shlex.split(plan(manifest,'node --test').command),cmd[:-2])
+            for bad in ('npm test','node --test; echo extra','node --test test/*.test.js','node --test ../*'):
+                self.assertRaises(auto.Unsupported,plan,manifest,bad)
+            for path in ('src/file.js','missing.test.js'):
+                self.assertRaises(auto.Unsupported,plan,path)
+            self.assertRaises(auto.Unsupported,plan,target,link=True)
+
     def test_mac(self):
         data=plistlib.loads(desktop.plist(PurePosixPath('/example worker'),'/opt/python3','/usr/local/bin/docker'))
         self.assertEqual(data['ProgramArguments'][-2:],['/example worker/worker.py','serve'])

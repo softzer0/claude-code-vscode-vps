@@ -31,6 +31,8 @@ def projects_for(r,host,kind,plan=None):
             if host in cfg.get('dockerDiscovery',{}):names.append('docker-auto')
             names.extend('docker-'+k for k,v in cfg.get('dockerTests',{}).items() if v.get('host')==host)
         if profile=='runtime':names=[]
+        elif 'node-test' not in cfg.get('runtimes',{}):
+            names.append('run-node-test_file')
         if profile=='auto':
             import auto_runtime
             names.extend('run-auto-'+k for k in auto_runtime.LANGUAGES if 'auto-'+k not in cfg.get('runtimes',{}))

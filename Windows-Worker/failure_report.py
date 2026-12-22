@@ -64,7 +64,7 @@ FAILED_FILE = re.compile(r'^(?:[❯✗×]\s+)?('+TEST_FILE+r')\s+\(\d+ tests?\s*
 FAILED_HEADER = re.compile(r'^FAIL\s+('+TEST_FILE+r')(?:\s|$)')
 FAILED_OTHER = re.compile(r'^(?:--- FAIL: Test\w+\s+\([\d.]+s\)|FAIL\s+[\w./-]+\s+[\d.]+s$|'
                           r'FAILED\s+[\w./-]+\.py::\S+|test [\w:]+ \.\.\. FAILED$|not ok \d+ - .+)')
-TEST_PHASES = {'check','unit','test','vitest','targeted-tests','runtime','layout','php','scripts'}
+TEST_PHASES = {'check','unit','test','node-test','vitest','targeted-tests','runtime','layout','php','scripts'}
 
 
 class FirstFailure:
