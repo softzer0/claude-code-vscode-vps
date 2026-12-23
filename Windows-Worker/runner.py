@@ -3,7 +3,13 @@ import concurrent.futures as cf, ctypes, datetime, json, os, pathlib, re, shutil
 import failure_report, peer
 P=pathlib.Path
 base=P(__file__).resolve().parent
-state=base/'state'
+if os.name=='nt':
+ import local_slots
+ state=local_slots.STATE
+ os.environ.update(local_slots.BUILD_ENV)
+ if local_slots.BUILD_ENV:tempfile.tempdir=local_slots.BUILD_ENV['TEMP']
+else:
+ state=base/'state'
 state.mkdir(exist_ok=True)
 projects=json.loads((base/'projects.json').read_text()) if (base/'projects.json').is_file() else {}
 docker=['docker.exe','--context','desktop-linux']

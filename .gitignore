@@ -6,7 +6,9 @@
 *.bak*
 Windows-Worker/hosts.json*
 Windows-Worker/projects.json*
-Windows-Worker/state/
+Windows-Worker/state
+Windows-Worker/storage.local.json*
+Windows-Worker/storage-recovery/
 Windows-Worker/project-previews/profiles/
 Linux-Worker/state/
 Linux-Worker/projects.json*

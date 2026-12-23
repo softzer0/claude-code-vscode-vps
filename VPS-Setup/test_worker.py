@@ -26,6 +26,93 @@ else:
     spec.loader.exec_module(notices)
 
 
+@unittest.skipUnless(os.name=='nt','Windows storage and junctions')
+class StorageTests(unittest.TestCase):
+    def test_windows_storage(self):
+        import shutil,local_slots as slots
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            worker=root/'worker'
+            state=worker/'state'
+            state.mkdir(parents=True)
+            source=state/'history.txt'
+            source.write_text('old job')
+            setup=worker/'Set-Storage.ps1'
+            shutil.copyfile(Path(slots.__file__).with_name(setup.name),setup)
+            target=root/"new worker's storage"
+            project=root/'project'
+            project.mkdir()
+            subprocess.run(['git','init','-q',str(project)],check=True)
+            (project/'.gitignore').write_text('.next/\nbuild/\n')
+            output=project/'.next'
+            output.mkdir()
+            (output/'sample').write_text('cache')
+            def run(*args,ok=True):
+                result=subprocess.run(['pwsh.exe','-NoProfile','-File',str(setup),
+                    '-StorageRoot',str(target),*map(str,args)],capture_output=True,text=True)
+                self.assertEqual(result.returncode==0,ok,result.stdout+result.stderr)
+            run('-CheckOnly')
+            store=root/'packages'/'v1'
+            (store/'files').mkdir(parents=True)
+            (store/'files'/'example').write_text('cached')
+            self.assertFalse(target.exists())
+            (state/'status.json').write_text('{}')
+            run(ok=False)
+            (state/'status.json').unlink()
+            run('-TestTempVariable','APP_TEST_TMP','-ArtifactPath',output)
+            run('-ArtifactPath',output,'-PnpmStore',store)
+            run('-PnpmStore',store,'-UseInShell')
+            self.assertEqual((store/'files'/'example').read_text(),'cached')
+            self.assertTrue((store/'files').resolve().is_relative_to(target))
+            self.assertEqual(source.read_text(),'old job')
+            self.assertEqual((output/'sample').read_text(),'cache')
+            self.assertTrue(output.resolve().is_relative_to(target))
+            self.assertEqual(state.resolve(),target/'state')
+            location,env=slots.storage(worker)
+            self.assertEqual(location,state.resolve())
+            self.assertEqual(env['APP_TEST_TMP'],(target/'test-tmp').as_posix())
+            with patch.object(slots,'BUILD_ENV',env):
+                for shell in ['Bash','PowerShell']:
+                    result=slots.hook({'tool_name':shell,'tool_input':{'command':'npm test'}})
+                    cmd=result['hookSpecificOutput']['updatedInput']['command']
+                    self.assertIn('npm_config_cache',cmd)
+                    self.assertIn('APP_TEST_TMP',cmd)
+                    self.assertTrue(cmd.endswith('\nnpm test'))
+                    self.assertIsNone(slots.hook({'tool_name':shell,'tool_input':{'command':'git status'}}))
+            tracked=project/'build'
+            tracked.mkdir()
+            (tracked/'source.txt').write_text('untouched')
+            subprocess.run(['git','-C',str(project),'add','-f','build/source.txt'],check=True)
+            run('-ArtifactPath',tracked,ok=False)
+            self.assertEqual(tracked.resolve(),tracked)
+            self.assertEqual((tracked/'source.txt').read_text(),'untouched')
+            run('-TestTempVariable','PATH',ok=False)
+            nested=project/'dist'
+            nested.mkdir()
+            (nested/'.git').write_text('nested checkout')
+            (project/'.gitignore').write_text('.next/\nbuild/\ndist/\n')
+            run('-ArtifactPath',nested,ok=False)
+            self.assertTrue((nested/'.git').is_file())
+            (worker/'storage.local.json').write_text(json.dumps({'root':str(project)}))
+            with self.assertRaises(ValueError):slots.storage(worker)
+
+    def test_new_install(self):
+        import shutil,local_slots as slots
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            self.assertEqual(slots.storage(root),(root/'state',{}))
+            setup=root/'Set-Storage.ps1'
+            shutil.copyfile(Path(slots.__file__).with_name(setup.name),setup)
+            # Use a sibling folder, as on a fresh second drive.
+            worker=root/'worker'
+            worker.mkdir()
+            setup=setup.rename(worker/setup.name)
+            dest=root/'storage'
+            subprocess.run(['pwsh.exe','-NoProfile','-File',str(setup),
+                            '-StorageRoot',str(dest)],check=True,capture_output=True)
+            self.assertEqual(slots.storage(worker)[0],dest/'state')
+
+
 class DockerTests(unittest.TestCase):
     def setUp(self):
         import docker_jobs as dj

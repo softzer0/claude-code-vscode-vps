@@ -22,6 +22,46 @@ On a signed-in Windows desktop, the listener starts through Explorer so closing 
 
 After signing back in or restarting Windows, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start`. Add `-ListenerOnly` to leave the optional project preview controller alone. Use `.\Windows-Worker\Worker.ps1 Stop` to drain current work. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
 
+## Separate build storage on Windows
+
+Use PowerShell 7.2 or newer and choose a new folder on a fixed NTFS volume outside the worker checkout. Each installation gets its own folder. Omitting `-StorageRoot` keeps the original layout.
+
+```powershell
+$storage = Read-Host 'Absolute path for private build storage'
+.\Setup-Windows.ps1 -StorageRoot $storage -DeveloperCaches -CheckOnly
+.\Setup-Windows.ps1 -StorageRoot $storage -DeveloperCaches -Start
+```
+
+The listener stores its queue, job files, logs and preview state under `state` on that volume. The old path is an NTFS junction. A private `Windows-Worker/storage.local.json` pins its destination. If the volume goes missing, reconnect it before starting the listener. Keep the junction and configuration together.
+
+New local Claude checks admitted through the Bash or PowerShell hook get temporary directories and npm, Yarn, pip and Turbo caches there. Use `-TestTempVariable APP_TEST_TMP` for a project that reads a custom variable ending in `_TEST_TMP`. An explicit path inside a command can override these defaults.
+
+- `-DeveloperCaches` also sets the cache and selected test variables for the Windows user. Reopen terminals or their parent editor to inherit them. Existing downloads in old caches stay in place.
+- Run `.\Windows-Worker\Set-Storage.ps1 -StorageRoot $storage -UseInShell` for a development terminal that needs the same caches and temp directories immediately. Windows-wide temp settings stay unchanged.
+
+### Existing installations and per-project outputs
+
+First let jobs finish, stop the worker with `.\Windows-Worker\Worker.ps1 Stop` and wait for the listener to exit. Run `.\Windows-Worker\Set-Storage.ps1 -StorageRoot $storage -DeveloperCaches`, then `.\Windows-Worker\Worker.ps1 Start`. This path leaves scheduling unchanged.
+
+After setup, close tools using the directories you want to relocate. For example, point the helper at an existing ignored Next.js cache and the versioned pnpm store reported from that project.
+
+```powershell
+$project = Read-Host 'Absolute checkout path'
+Push-Location -LiteralPath $project
+try { $store = pnpm.cmd store path } finally { Pop-Location }
+$move = @{
+  StorageRoot = $storage
+  PnpmStore = $store
+  ArtifactPath = @(Join-Path $project '.next\cache')
+}
+.\Windows-Worker\Set-Storage.ps1 @move -CheckOnly
+.\Windows-Worker\Set-Storage.ps1 @move
+```
+
+Omit either optional path if unused. The helper moves the pnpm files and index while keeping its store address and project registrations stable. pnpm may copy files across volumes. Use `-ArtifactPath` for existing Git-ignored output folders such as `.turbo\cache`, `.next\dev\cache`, or `coverage`. Prefer cache subfolders when generated runtime files depend on their location. The helper rejects tracked files, nested Git checkouts and nested links. If a tool deletes a junction during a clean build, inspect the previous target before attaching it again.
+
+The helper checks the copy against the original before switching paths. It prints the location of each retained original for recovery. Verify the new storage before removing those copies. Source checkouts, installed `node_modules`, Docker Desktop's disk and unrelated temporary folders stay where they are.
+
 ## Local Claude checks
 
 On Windows, Setup-Windows.ps1 -Start also connects an existing Claude Code installation to the worker. Pass -SkipLocalQueue to leave its settings alone. To enable or remove this hook later, run one of these commands from the checkout.

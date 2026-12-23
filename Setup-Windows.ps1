@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue)
+param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue,
+      [string]$StorageRoot,[switch]$DeveloperCaches,[string[]]$TestTempVariable=@())
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
 $missing=@()
@@ -16,6 +17,9 @@ if($LASTEXITCODE -or $endpoint -notmatch '^npipe://'){throw 'Start local Docker 
 $engine=& docker.exe --context desktop-linux info --format '{{.Name}}/{{.OSType}}'
 if($LASTEXITCODE -or $engine -ne 'docker-desktop/linux'){throw 'Expected a local Docker Desktop Linux engine.'}
 $folder=Join-Path $PSScriptRoot 'Windows-Worker'
+if($StorageRoot){
+  & "$folder\Set-Storage.ps1" -StorageRoot $StorageRoot -DeveloperCaches:$DeveloperCaches -TestTempVariable $TestTempVariable -CheckOnly:$CheckOnly
+}elseif($DeveloperCaches -or $TestTempVariable){throw 'Specify -StorageRoot for build storage options.'}
 foreach($name in 'hosts.json','projects.json'){
   $path=Join-Path $folder $name
   if(Test-Path -LiteralPath $path){

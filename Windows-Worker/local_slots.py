@@ -10,7 +10,43 @@ import sys
 import time
 
 ROOT=Path(__file__).resolve().parent
-STATE=ROOT/'state'
+
+def storage(root):
+    """Resolve the one configured storage location before validating job paths."""
+    config=root/'storage.local.json'
+    state=root/'state'
+    try:
+        raw=config.read_bytes()
+    except FileNotFoundError:
+        if state.resolve()!=state:
+            raise ValueError('Unregistered worker state link')
+        return state,{}
+    if config.resolve()!=config:
+        raise ValueError('Unexpected storage settings link')
+    settings=json.loads(raw)
+    home=Path(settings['root'])
+    if not home.is_absolute() or not re.fullmatch('[a-zA-Z]:',home.drive) or home==home.parent:
+        raise ValueError('Expected a dedicated local storage directory')
+    expected=home/'state'
+    if not expected.is_dir() or expected.resolve()!=expected or state.resolve()!=expected:
+        raise ValueError('Worker storage unavailable or redirected. Check the configured volume.')
+    variables={'TEMP':'temp','TMP':'temp','TMPDIR':'temp','npm_config_cache':'cache/npm',
+               'YARN_CACHE_FOLDER':'cache/yarn','PIP_CACHE_DIR':'cache/pip','TURBO_CACHE_DIR':'cache/turbo'}
+    for name in settings.get('testTemp',[]):
+        if not re.fullmatch('[A-Z][A-Z0-9_]*_TEST_TMP',name):
+            raise ValueError('Invalid test temp variable')
+        variables[name]='test-tmp'
+    env={}
+    for name,relative in variables.items():
+        folder=home/relative
+        if folder.resolve()!=folder or not folder.is_dir():
+            raise ValueError('Missing or redirected build directory: '+relative)
+        env[name]=folder.as_posix()
+    return expected,env
+
+
+STATE,BUILD_ENV=storage(ROOT) if os.name=='nt' else (ROOT/'state',{})
+
 COSTS={'light':1536,'regular':3072,'large':4096}
 TICKET=re.compile('[0-9a-f]{32}')
 HEAVY=re.compile(r'(?i)(?:^|[\s;/|&(])(?:'
@@ -54,6 +90,11 @@ def hook(event):
         prefix=shlex.join(args)+' "$(< /proc/$BASHPID/winpid)" || exit $?\n'
     else:
         prefix='& '+' '.join("'"+s.replace("'","''")+"'" for s in args)+" $PID\nif ($LASTEXITCODE -ne 0) {throw 'Local worker slot unavailable'}\n"
+    if BUILD_ENV:
+        if tool=='Bash':
+            prefix+='export '+' '.join(k+'='+shlex.quote(v) for k,v in BUILD_ENV.items())+'\n'
+        else:
+            prefix+=''.join("$env:"+k+"='"+v.replace("'","''")+"'\n" for k,v in BUILD_ENV.items())
     return {'hookSpecificOutput':{'hookEventName':'PreToolUse',
             'updatedInput':dict(inputs,command=prefix+command),
             'additionalContext':'This command waits for a shared Windows worker slot. Use the background option for long checks. A wait is not a pass.'}}

@@ -14,7 +14,10 @@ $scriptPath=Join-Path $PSScriptRoot 'runner.py'
 $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 if($Action -eq 'Start'){
   $dir=Join-Path $PSScriptRoot 'state'
-  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  if(!(Test-Path -LiteralPath $dir -PathType Container)){
+    if(Test-Path -LiteralPath "$PSScriptRoot\storage.local.json"){throw 'Worker storage unavailable. Check the configured volume.'}
+    New-Item -ItemType Directory -Path $dir | Out-Null
+  }
   # Use Explorer's desktop dispatch. Shell.Application.ShellExecute on its
   # own can still launch a child of the terminal or application being updated.
   $shell=New-Object -ComObject Shell.Application

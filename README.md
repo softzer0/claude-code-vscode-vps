@@ -24,6 +24,8 @@ Run `claude-usage --disable-pacing` to stop the checks and guidance for your VPS
 
 Choose the [Windows setup](Windows-Worker/README.md) or [Linux and macOS setup](mesh.md), then follow the [setup guide](START-HERE.md) to provision a development account and register a repository. On Linux or macOS, use `Setup-Unix.sh` for the worker and PowerShell 7 (`pwsh`) for VPS provisioning.
 
+Windows users can [place worker state, temporary files and build caches on a separate drive](Windows-Worker/README.md#separate-build-storage-on-windows) while keeping repositories in place.
+
 In the VS Code terminal of the remote checkout, try the following commands.
 
 ```sh
