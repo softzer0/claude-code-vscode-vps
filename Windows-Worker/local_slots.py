@@ -49,30 +49,112 @@ def hook(event):
     # shell payload, working directory or environment crosses the worker boundary.
     args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait',size]
     if tool=='Bash':
-        prefix=shlex.join(args)+' || exit $?\n'
+        # Git Bash forks a short-lived launcher for the helper. The shell's
+        # Windows PID survives that launcher and owns the actual check.
+        prefix=shlex.join(args)+' "$(< /proc/$BASHPID/winpid)" || exit $?\n'
     else:
-        prefix='& '+' '.join("'"+s.replace("'","''")+"'" for s in args)+"\nif ($LASTEXITCODE -ne 0) {throw 'Local worker slot unavailable'}\n"
+        prefix='& '+' '.join("'"+s.replace("'","''")+"'" for s in args)+" $PID\nif ($LASTEXITCODE -ne 0) {throw 'Local worker slot unavailable'}\n"
     return {'hookSpecificOutput':{'hookEventName':'PreToolUse',
             'updatedInput':dict(inputs,command=prefix+command),
             'additionalContext':'This command waits for a shared Windows worker slot. Use the background option for long checks. A wait is not a pass.'}}
 
 
-def birth(pid):
-    # Include the Windows creation time so a reused PID never keeps a slot.
+if sys.platform=='win32':
     from ctypes import wintypes as w
     api=ctypes.WinDLL('kernel32',use_last_error=True)
     api.OpenProcess.restype=w.HANDLE
+    api.CreateToolhelp32Snapshot.restype=w.HANDLE
+
+    class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_=[('size',w.DWORD),('usage',w.DWORD),('pid',w.DWORD),
+                  ('heap',ctypes.c_size_t),('module',w.DWORD),('threads',w.DWORD),
+                  ('parent',w.DWORD),('priority',w.LONG),('flags',w.DWORD),('exe',w.WCHAR*260)]
+
+    class Counters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX2
+        _fields_=[('cb',w.DWORD),('faults',w.DWORD),('peak',ctypes.c_size_t),
+                  ('working',ctypes.c_size_t),('quota_and_pagefile',ctypes.c_size_t*6),
+                  ('commit',ctypes.c_size_t),('private_working',ctypes.c_size_t),
+                  ('shared_commit',ctypes.c_uint64)]
+
+
+def _sample(pid,measure=True):
+    # Read identity and private resident bytes through the same process handle.
     handle=api.OpenProcess(0x1000,False,pid)
-    if not handle:return None
+    if not handle:return None,None
     try:
         opened,exit_time,kernel,user=(ctypes.c_uint64() for _ in range(4))
         code=w.DWORD()
-        if not api.GetExitCodeProcess(w.HANDLE(handle),ctypes.byref(code)) or code.value!=259:return None
-        if api.GetProcessTimes(w.HANDLE(handle),ctypes.byref(opened),ctypes.byref(exit_time),
-                               ctypes.byref(kernel),ctypes.byref(user)):
-            return opened.value
+        if not api.GetExitCodeProcess(w.HANDLE(handle),ctypes.byref(code)) or code.value!=259:return None,None
+        if not api.GetProcessTimes(w.HANDLE(handle),ctypes.byref(opened),ctypes.byref(exit_time),
+                                   ctypes.byref(kernel),ctypes.byref(user)):return None,None
+        if measure:
+            counters=Counters()
+            counters.cb=ctypes.sizeof(counters)
+            if api.K32GetProcessMemoryInfo(w.HANDLE(handle),ctypes.byref(counters),counters.cb):
+                if counters.private_working<=counters.working:
+                    return opened.value,counters.private_working
+        return opened.value,None
     finally:api.CloseHandle(w.HANDLE(handle))
-    return None
+
+
+def birth(pid):
+    return _sample(pid,False)[0]
+
+
+def _children():
+    # Reject PIDs born after the snapshot began, even if Windows recycles one.
+    if sys.platform!='win32':raise OSError('Windows process data unavailable')
+    cutoff=ctypes.c_uint64()
+    api.GetSystemTimeAsFileTime(ctypes.byref(cutoff))
+    snapshot=api.CreateToolhelp32Snapshot(2,0)  # TH32CS_SNAPPROCESS
+    if snapshot==w.HANDLE(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        children={}
+        entry=ProcessEntry()
+        entry.size=ctypes.sizeof(entry)
+        more=api.Process32FirstW(w.HANDLE(snapshot),ctypes.byref(entry))
+        while more:
+            children.setdefault(entry.parent,[]).append(entry.pid)
+            more=api.Process32NextW(w.HANDLE(snapshot),ctypes.byref(entry))
+        return children,cutoff.value
+    finally:api.CloseHandle(w.HANDLE(snapshot))
+
+
+def reservations(active):
+    """Pair each forecast with only the private RAM already charged to Windows."""
+    if not active:return []
+    fallback=[(COSTS[t['size']],0) for t in active]
+    try:
+        children,cutoff=_children()
+        roots={t['pid'] for t in active}
+        seen=set()
+        result=[]
+        for ticket,(cost,_) in zip(active,fallback):
+            root=ticket['pid']
+            used=0
+            stack=[(root,ticket['birth'])]
+            while stack:
+                pid,earliest=stack.pop()
+                if pid in seen:continue
+                seen.add(pid)
+                opened,resident=_sample(pid)
+                if not opened or not earliest<=opened<=cutoff:continue
+                if pid==root:
+                    if opened!=ticket['birth']:continue
+                    # Exclude pre-existing shell memory and its older children.
+                    baseline=ticket.get('baseline')
+                    if resident and type(baseline) is int and baseline>=0:
+                        used+=max(0,resident-baseline)
+                    opened=max(opened,ticket['started'])
+                else:
+                    if pid==ticket['waiter'] and opened==ticket['started']:continue
+                    used+=resident or 0
+                # An inner ticket owns its subtree. Never credit a PID twice.
+                stack.extend((child,opened) for child in children.get(pid,()) if child not in roots)
+            result.append((cost,used//1048576))
+        return result
+    except (AttributeError,OSError,OverflowError):
+        return fallback
 
 
 def tickets(state,now):
@@ -90,7 +172,11 @@ def tickets(state,now):
                 (path.suffix=='.wait' and (now-created>7200 or birth(info['waiter'])!=info['started']))):
                 path.unlink(missing_ok=True)
                 continue
-            if path.suffix=='.live':active.append(COSTS[info['size']])
+            if path.suffix=='.live':
+                if type(info.get('started')) is not int or type(info.get('waiter')) is not int:
+                    # Unknown ticket format still occupies a slot without a RAM discount.
+                    info.update(started=2**64,waiter=0,baseline=None)
+                active.append(info)
             else:pending.append((created,path,COSTS[info['size']]))
         except (ValueError,KeyError,TypeError,OSError,OverflowError):continue
     return active,sorted(pending)
@@ -105,12 +191,19 @@ def grant(pending,free):
     return False
 
 
-def wait(size):
+def wait(size,shell_pid=None):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
-    pid=os.getppid()
-    data={'size':size,'pid':pid,'birth':birth(pid),'waiter':os.getpid(),'started':birth(os.getpid())}
+    parent=os.getppid()
+    pid=int(shell_pid) if shell_pid else parent
+    if pid!=parent:
+        children,_=_children()
+        if parent not in children.get(pid,()):
+            raise SystemExit('Cannot verify the calling shell.')
+    opened,baseline=_sample(pid)
+    data={'size':size,'pid':pid,'birth':opened,'baseline':baseline,
+          'waiter':os.getpid(),'started':birth(os.getpid())}
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
     tmp=path.with_suffix('.new')
@@ -161,7 +254,7 @@ def configure(home,enable):
 
 if __name__=='__main__':
     mode=sys.argv[1]
-    if mode=='wait':wait(sys.argv[2])
+    if mode=='wait':wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
     elif mode=='hook':
         result=hook(json.load(sys.stdin.buffer))
         if result:print(json.dumps(result))

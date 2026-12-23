@@ -799,6 +799,8 @@ class Worker(unittest.TestCase):
                 output=slots.hook({'tool_name':shell,'tool_input':data})['hookSpecificOutput']
                 self.assertNotIn('permissionDecision',output)
                 self.assertTrue(output['updatedInput']['command'].endswith('\n'+command))
+                self.assertIn('/proc/$BASHPID/winpid' if shell=='Bash' else ' $PID',
+                              output['updatedInput']['command'].splitlines()[0])
                 self.assertTrue(output['updatedInput']['run_in_background'])
                 self.assertIsNone(slots.classify(output['updatedInput']['command']))
         for command in ['git grep "npm test"','rg "vitest" src','docker ps','git status',
@@ -814,15 +816,73 @@ class Worker(unittest.TestCase):
             self.assertFalse(slots.grant(pending,3071))
             self.assertTrue(slots.grant(pending,3072))
             active,pending=slots.tickets(self.root,runner.time.time())
-            self.assertEqual(active,[3072])
+            self.assertEqual(active,[json.loads(item.with_suffix('.live').read_text())])
             self.assertEqual(pending,[])
             plan=runner.MemoryPlan()
             before=plan.capacity(5200,[])
             plan.native=active
-            self.assertLess(plan.capacity(5200,[]),before-2500)
+            with patch.object(slots,'_children',side_effect=OSError):
+                self.assertLess(plan.capacity(5200,[]),before-2500)
         with patch.object(slots,'birth',return_value=999):
             self.assertEqual(slots.tickets(self.root,runner.time.time()),([],[]))
         self.assertFalse(list(root.iterdir()))
+
+    def test_shell_memory_excludes_unrelated_reused_and_nested_processes(self):
+        import local_slots as slots
+        mb=1048576
+        outer=dict(pid=1,birth=10,waiter=2,started=20,baseline=10*mb,size='regular')
+        inner=dict(pid=4,birth=30,waiter=5,started=40,size='light')
+        children={1:[2,3,4,6,7,8],4:[5,9],3:[10,11],7:[12]}
+        samples={1:(10,14*mb),2:(20,25*mb),3:(25,500*mb),4:(30,50*mb),5:(40,30*mb),
+                 6:(15,700*mb),7:(None,None),8:(80,900*mb),9:(44,200*mb),
+                 10:(23,100*mb),11:(29,100*mb)}
+        with patch.object(slots,'_children',return_value=(children,60)), \
+             patch.object(slots,'_sample',side_effect=samples.get):
+            self.assertEqual(slots.reservations([outer,inner,outer]),
+                             [(3072,604),(1536,200),(3072,0)])
+            samples[1]=(11,900*mb)
+            self.assertEqual(slots.reservations([inner,outer]),[(1536,200),(3072,0)])
+        with patch.object(slots,'_children',side_effect=OSError):
+            self.assertEqual(slots.reservations([outer]),[(3072,0)])
+
+    def test_native_ram_only_charges_growth_and_rechecks_before_start(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        plan.native=[dict(pid=1,birth=10,waiter=2,started=20,size='regular')]
+        job=dict(self.job,suite='lint')
+        samples={1:(10,None),3:(30,1536*1048576)}
+        with patch.object(slots,'_children',return_value=({1:[3]},60)), \
+             patch.object(slots,'_sample',side_effect=samples.get), \
+             patch.object(plan,'predict',return_value=1536), \
+             patch.object(runner,'mem',return_value=4000),patch.object(runner,'dockmem',return_value=6000):
+            self.assertLess(runner.admissible(4000,[(3072,0)]),1536)
+            self.assertEqual(plan.capacity(4000,[]),runner.admissible(4000,[(3072,1536)]))
+            self.assertTrue(plan.can_start(job,[]))
+            samples[3]=(30,5000*1048576)
+            self.assertEqual(plan.capacity(4000,[]),runner.admissible(4000,[]))
+            samples[3]=(None,None)
+            self.assertFalse(plan.can_start(job,[]))
+            self.assertEqual(plan.wait['growthMiB'],3072)
+
+    @unittest.skipUnless(sys.platform=='win32','Windows private working set')
+    def test_windows_child_allocation_and_exit(self):
+        import local_slots as slots
+        pid=os.getpid()
+        ticket=dict(pid=pid,birth=slots.birth(pid),size='light',waiter=0,started=slots.birth(pid))
+        def measured():
+            return slots.reservations([ticket])[0][1]
+        baseline=measured()
+        code='import sys; buf=bytearray(32*1048576); print("ready",flush=True); sys.stdin.read(1)'
+        with subprocess.Popen([sys.executable,'-I','-S','-c',code],stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(),b'ready')
+                if not slots._sample(child.pid)[1]:
+                    self.skipTest('Private working set unavailable on this Windows version')
+                self.assertGreaterEqual(measured()-baseline,28)
+            finally:
+                child.communicate(b'x',timeout=15)
+        self.assertLessEqual(measured(),baseline+1)
 
     def test_local_claude_install_merge_and_remove(self):
         import local_slots as slots

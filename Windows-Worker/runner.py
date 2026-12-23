@@ -131,8 +131,9 @@ def memory_samples(raw):
  return values
 
 class MemoryPlan:
- # Native checks share capacity, but do not have a Docker memory sample.
+ # Local shell tickets and the most recent (forecast, resident) samples.
  native=()
+ native_samples=()
  def __init__(self):
   self.sampled=-100;self.samples={};self.wait=None
  def predict(self,j):
@@ -176,14 +177,15 @@ class MemoryPlan:
  def start(self,j,name):
   return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,
               estimate=self.predict(j),used=0,peak=0)
- @staticmethod
- def running(active,unknown):
-  return [(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown
+ def running(self,active,unknown):
+  import local_slots
+  self.native_samples=local_slots.reservations(self.native)
+  return [(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown+self.native_samples
  def capacity(self,host,active,unknown=0):
   free=host
   if self.wait and time.time()-self.wait['at']<40:
    free=min(host,self.wait['dockerMiB'])
-  return admissible(free,self.running(active,unknown)+[(n,0) for n in self.native])
+  return admissible(free,self.running(active,unknown))
  def local_candidate(self,queue,free):
   # Follow the same oldest-fitting policy as the SSH coordinator.
   for path in queue:
@@ -194,8 +196,9 @@ class MemoryPlan:
  def can_start(self,j,active,unknown=0):
   self.refresh(active,force=True)
   cost=self.predict(j)
-  running=self.running(active,unknown)+[(n,0) for n in self.native]
   vm=dockmem()
+  # Re-sample after slow Docker probes, including if a child has exited.
+  running=self.running(active,unknown)
   host=mem()
   ok,remaining,growth=fit(host,vm,cost,running)
   self.wait=None if ok else {'job':j['id'],'estimateMiB':cost,'growthMiB':growth,
@@ -860,7 +863,7 @@ class EngineHealth:
   return False
 
 
-DISPATCH_VERSION=14
+DISPATCH_VERSION=15
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def serve(launch_id=None):
@@ -940,7 +943,9 @@ def serve(launch_id=None):
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
-    snapshot.update(localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending))
+    snapshot.update(localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
+                    nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
+                    nativeGrowthMiB=growth_budget(plan.native_samples)[1])
     if launch_id:snapshot['launchId']=launch_id
     (state/'status.tmp').write_text(json.dumps(snapshot))
     os.replace(state/'status.tmp',state/'status.json')
@@ -955,11 +960,14 @@ def serve(launch_id=None):
      if offer_remote and len(hosts)>1:
       time.sleep(1)
       continue
-     if len(plan.native)<2 and pending and local_slots.grant(pending,free):
-      offer_remote=True
-      laststart=time.time()
-      log('Granted a local Claude check slot')
-      continue
+     if len(plan.native)<2 and pending:
+      # Flushing results can take seconds. Check live RAM again before granting.
+      free=plan.capacity(mem(),active.values(),len(live)-len(active))
+      if local_slots.grant(pending,free):
+       offer_remote=True
+       laststart=time.time()
+       log('Granted a local Claude check slot')
+       continue
      queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
      selected,j=plan.local_candidate(queue,free)
     elif time.time()>nextpoll.get(h,0):
