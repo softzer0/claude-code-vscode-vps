@@ -608,6 +608,87 @@ class Worker(unittest.TestCase):
         self.assertLess(runner.estimate(profile,'check',[(1400,True)]*2),4096)
         self.assertEqual(runner.estimate(dict(profile='npm',jobMiB=2048),'test'),2048)
 
+    def test_completed_failure_teaches_memory_without_becoming_a_pass(self):
+        plan=runner.MemoryPlan()
+        job=dict(self.job,suite='php')
+        folder=self.root/job['id']
+        folder.mkdir()
+        failed=dict(status='failed',summary='stage=php, seconds=2400, reason=exit_1, passed=600, failed=2')
+        receipt=folder/'result.json'
+        receipt.write_text(json.dumps(failed))
+        with patch.dict(runner.projects,{'demo':{'profile':'fullstack'}}):
+            plan.record(dict(job,peak=1072))
+            self.assertEqual(plan.predict(job),3072)
+            plan.record(dict(job,peak=1000))
+            self.assertEqual(plan.predict(job),1536)
+            self.assertEqual(json.loads(receipt.read_text()),failed)
+            self.assertEqual(json.loads(plan.history(job).read_text())[1],[1000,'tests-failed'])
+            receipt.write_text(json.dumps(dict(status='error',summary='stage=php, reason=killed_137')))
+            plan.record(dict(job,peak=3000))
+            self.assertGreaterEqual(plan.predict(job),3600)
+        for summary in ('stage=php, reason=exit_1','stage=unit, reason=fail_fast, failed=3',
+                        'stage=unit, reason=exit_1, cleanup=pending, failed=1',
+                        'stage=php, reason=exit_1, failed=0','stage=dependencies, reason=exit_1, failed=2',
+                        'stage=unit, reason=killed_137, failed=4','stage=php, reason=tool_timeout, failed=1'):
+            self.assertIs(runner.sample_outcome(dict(failed,summary=summary)),False)
+        self.assertIs(runner.sample_outcome(dict(failed,status='error')),False)
+        self.assertEqual(runner.sample_outcome(dict(status='failed',summary='stage=unit, reason=exit_2, failed=1')),'tests-failed')
+
+    def test_aging_protects_the_oldest_eligible_local_request(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        pending=[(100,self.root/'large.wait',4096),(110,self.root/'light.wait',1536)]
+        for _,p,_ in pending:p.touch()
+        due=100+runner.AGE_SECONDS
+        self.assertIsNone(plan.priority(pending,[],1,1600,due-1))
+        self.assertEqual(plan.priority(pending,[],1,1600,due),pending[0])
+        self.assertFalse(slots.grant(pending[:1],4095))
+        self.assertIsNone(plan.priority(pending,[],0,1600,due))
+        self.assertEqual(plan.priority(pending,[],0,4096,due),pending[0])
+        path=self.root/'older.request'
+        path.write_text(json.dumps(dict(self.job,host='local',lease='0'*32)))
+        epoch=runner.time.time()
+        os.utime(path,(epoch-30,epoch-30))
+        with patch.dict(runner.projects,{'demo':{'profile':'monorepo'}}):
+            self.assertEqual(plan.priority([(epoch,pending[0][1],4096)],[path],1,0,
+                                           epoch+runner.AGE_SECONDS)[1],path)
+        self.assertTrue(slots.grant(pending[:1],4096))
+        self.assertTrue(pending[1][1].is_file())
+
+    def test_healthy_local_wait_outlives_two_hours_and_dead_waiters_are_removed(self):
+        import local_slots as slots
+        root=self.root/'slots'
+        root.mkdir()
+        path=root/('a'*32+'.wait')
+        path.write_text(json.dumps(dict(pid=11,birth=100,waiter=22,started=101,size='regular')))
+        now=runner.time.time()
+        os.utime(path,(now-9000,now-9000))
+        beat=self.root/'status.json'
+        beat.write_text('{"localQueue":true}')
+        with patch.object(slots,'birth',side_effect={11:100,22:101}.get):
+            active,pending=slots.tickets(self.root,now)
+            self.assertEqual(len(pending),1)
+            def grant(_):
+                self.assertTrue(slots.grant(pending,3072))
+            with patch.object(slots.time,'sleep',side_effect=grant):
+                slots.await_grant(path,beat)
+        path.with_suffix('.live').rename(path)
+        os.utime(beat,(now-200,now-200))
+        with self.assertRaisesRegex(SystemExit,'heartbeat lost'):
+            slots.await_grant(path,beat)
+        with patch.object(slots,'birth',side_effect={11:100}.get):
+            self.assertEqual(slots.tickets(self.root,now),([],[]))
+        self.assertFalse(path.exists())
+
+    def test_worker_heartbeat_retries_windows_sharing_violation(self):
+        original=os.replace
+        def once(src,dst):
+            if replace.call_count==1:raise PermissionError()
+            return original(src,dst)
+        with patch.object(runner.os,'replace',side_effect=once) as replace:
+            runner.publish_status({'time':12})
+        self.assertEqual(json.loads((self.root/'status.json').read_text()),{'time':12})
+
     def test_lint_learns_only_from_its_own_success(self):
         profile={'profile':'monorepo'}
         samples=[[557,False],[891,True]]

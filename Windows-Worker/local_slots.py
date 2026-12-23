@@ -169,7 +169,7 @@ def tickets(state,now):
             if info['size'] not in COSTS or not (0<info['pid']<2**32 and info['birth']>0):continue
             created=path.stat().st_mtime
             if (birth(info['pid'])!=info['birth'] or
-                (path.suffix=='.wait' and (now-created>7200 or birth(info['waiter'])!=info['started']))):
+                (path.suffix=='.wait' and birth(info['waiter'])!=info['started'])):
                 path.unlink(missing_ok=True)
                 continue
             if path.suffix=='.live':
@@ -209,25 +209,37 @@ def wait(size,shell_pid=None):
     tmp=path.with_suffix('.new')
     tmp.write_text(json.dumps(data))
     tmp.rename(path)
-    end=time.monotonic()+7200
-    heartbeat=STATE/'status.json'
-    verified=False
     try:
-        while time.monotonic()<end:
-            if path.with_suffix('.live').is_file():return
-            # Windows can reject atomic replacement while a reader has the
-            # snapshot open. Check its version once, then use metadata only.
-            try:
-                if not verified:verified=json.loads(heartbeat.read_bytes()).get('localQueue') is True
-                age=time.time()-heartbeat.stat().st_mtime
-            except (ValueError,OSError):age=151
-            if age>150 or not verified:
-                raise SystemExit('Start the updated Windows worker with Worker.ps1 Start -ListenerOnly. The command did not run.')
-            if not path.is_file() and not path.with_suffix('.live').is_file():
-                raise SystemExit('Local queue ticket expired. The command did not run.')
-            time.sleep(1)
-        raise SystemExit('Timed out waiting for Windows worker capacity. The command did not run.')
+        await_grant(path,STATE/'status.json')
     finally:path.unlink(missing_ok=True)
+
+
+def await_grant(path,heartbeat):
+    # No capacity deadline. The live shell and waiter own this ticket.
+    # Job execution limits start after admission. A dead listener still fails closed.
+    live=path.with_suffix('.live')
+    verified=False
+    last_good=time.monotonic()
+    while not live.is_file():
+        try:
+            if not verified:
+                if json.loads(heartbeat.read_bytes()).get('localQueue') is not True:
+                    raise SystemExit('Start the updated Windows worker. The command did not run.')
+                verified=True
+            age=time.time()-heartbeat.stat().st_mtime
+        except (OSError,ValueError):
+            # An atomic heartbeat replacement can briefly deny Windows readers.
+            if time.monotonic()-last_good < (150 if verified else 5):
+                time.sleep(1)
+                continue
+            age=151
+        if live.is_file():return
+        if age>150:
+            raise SystemExit('Windows worker heartbeat lost. Check Worker.ps1 Status. The command did not run.')
+        last_good=time.monotonic()-max(0,age)
+        if not path.is_file() and not live.is_file():
+            raise SystemExit('Local queue ticket removed. The command did not run.')
+        time.sleep(1)
 
 
 def configure(home,enable):

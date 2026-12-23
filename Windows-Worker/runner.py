@@ -63,6 +63,7 @@ def dockmem():
  return int(x)//1024
 RAM_TARGET=1024
 RAM_MARGIN=500
+AGE_SECONDS=600
 
 def stage_busy():
  # During bounded staging startup the controller accounts for active tests.
@@ -72,6 +73,19 @@ def stage_busy():
   return snap['status'] in ('building','starting','database','checking') and 0<=time.time()-snap['at']<100
  except (KeyError,OSError,TypeError,ValueError):
   return False
+
+def sample_outcome(result):
+ # A failed assertion can still yield a measured test run. Older false entries
+ # have no receipt attached and stay unqualified. Never turn a failure into a pass.
+ if result.get('status')=='passed':return True
+ summary=result.get('summary','')
+ if (result.get('status')=='failed' and isinstance(summary,str)
+     and re.match(r'^stage=(?:php|unit|test|vitest|targeted-tests|check), ',summary)
+     and re.search(r', reason=exit_[12](?:, |$)',summary)
+     and re.search(r', failed=[1-9][0-9]*(?:, |$)',summary)
+     and 'cleanup=pending' not in summary):
+  return 'tests-failed'
+ return False
 
 def estimate(profile,suite,history=()):
  # Keep a conservative starting point until a complete run has been sampled.
@@ -88,12 +102,13 @@ def estimate(profile,suite,history=()):
   return 4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
  if suite=='php' or kind=='fullstack' and suite in ('check','test'):initial=max(initial,2560)
  samples=[(p,ok) for row in history if isinstance(row,(list,tuple)) and len(row)==2
-          for p,ok in [row] if type(p)==int and 0<p<=16384 and type(ok)==bool][-6:]
+          for p,ok in [row] if type(p)==int and 0<p<=16384 and (type(ok)==bool or ok=='tests-failed')][-6:]
  if not samples:return initial
  peak=max(p for p,_ in samples)
  safe=peak+max(256,(peak+4)//5)
- passed=sum(ok for _,ok in samples)
- floor=max(384,initial//2) if passed>=2 else initial
+ passed=sum(ok is True for _,ok in samples)
+ completed=passed+sum(ok=='tests-failed' for _,ok in samples)
+ floor=max(384,initial//2) if completed>=2 else initial
  # Lint often performs a single scan. Require a successful observation before
  # discounting the project profile, and keep all measured peaks as a lower bound.
  if suite=='lint' and passed and not profile.get('jobMiB'):
@@ -171,7 +186,7 @@ class MemoryPlan:
    recent=json.loads(path.read_text()) if path.exists() else []
    # Incomplete checks may raise estimates but cannot lower them.
    if not isinstance(recent,list):recent=[]
-   recent.append([item['peak'],result['status']=='passed'])
+   recent.append([item['peak'],sample_outcome(result)])
    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(recent[-6:]));os.replace(tmp,path)
   except (OSError,ValueError,KeyError):pass
  def start(self,j,name):
@@ -186,6 +201,18 @@ class MemoryPlan:
   if self.wait and time.time()-self.wait['at']<40:
    free=min(host,self.wait['dockerMiB'])
   return admissible(free,self.running(active,unknown))
+ def priority(self,pending,queue,busy,free,now):
+  # Give an old request the next safe start, allowing current jobs to drain.
+  # If an idle machine cannot fit it, let smaller work use that capacity.
+  first=pending[0] if pending else None
+  if queue:
+   stamp=queue[0].stat().st_mtime
+   if stamp<=now-AGE_SECONDS and (not first or stamp<first[0]):
+    path,job=self.local_candidate(queue[:1],float('inf'))
+    first=(stamp,path,self.predict(job))
+  if not first or now-first[0]<AGE_SECONDS:return None
+  if not busy and first[2]>free:return None
+  return first
  def local_candidate(self,queue,free):
   # Follow the same oldest-fitting policy as the SSH coordinator.
   for path in queue:
@@ -863,8 +890,19 @@ class EngineHealth:
   return False
 
 
-DISPATCH_VERSION=15
+DISPATCH_VERSION=16
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
+
+def publish_status(snapshot):
+ tmp=state/'status.tmp'
+ tmp.write_text(json.dumps(snapshot))
+ for attempt in range(6):
+  try:
+   os.replace(tmp,state/'status.json')
+   return
+  except PermissionError:
+   if attempt==5:raise
+   time.sleep(.02*(attempt+1))
 
 def serve(launch_id=None):
  import msvcrt,local_slots
@@ -943,12 +981,16 @@ def serve(launch_id=None):
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
+    queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
+    now=time.time()
+    first=plan.priority(pending,queue,busy,free,now)
     snapshot.update(localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
+                    oldestNativeSeconds=max(0,int(now-pending[0][0])) if pending else 0,
+                    priorityMiB=first[2] if first else None,
                     nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
                     nativeGrowthMiB=growth_budget(plan.native_samples)[1])
     if launch_id:snapshot['launchId']=launch_id
-    (state/'status.tmp').write_text(json.dumps(snapshot))
-    os.replace(state/'status.tmp',state/'status.json')
+    publish_status(snapshot)
     if time.time()>=nextflush:
      nextflush=time.time()+30
      peer.flush(sys.modules[__name__],hosts,live)
@@ -960,22 +1002,27 @@ def serve(launch_id=None):
      if offer_remote and len(hosts)>1:
       time.sleep(1)
       continue
-     if len(plan.native)<2 and pending:
+     if len(plan.native)<2 and pending and (not first or first[1]==pending[0][1]):
       # Flushing results can take seconds. Check live RAM again before granting.
       free=plan.capacity(mem(),active.values(),len(live)-len(active))
-      if local_slots.grant(pending,free):
+      if local_slots.grant(pending[:1] if first else pending,free):
        offer_remote=True
        laststart=time.time()
-       log('Granted a local Claude check slot')
+       log('Granted a local Claude check slot'+(' aged='+str(int(now-first[0]))+'s' if first else ''))
        continue
-     queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
-     selected,j=plan.local_candidate(queue,free)
+     if first and (not queue or first[1]!=queue[0]):
+      time.sleep(1)
+      continue
+     selected,j=plan.local_candidate(queue[:1] if first else queue,free)
     elif time.time()>nextpoll.get(h,0):
      nextpoll[h]=time.time()+25
      try:
+      # Keep lease renewals flowing. Allow one SSH turn after a local start,
+      # then do not refill capacity needed by the oldest protected ticket.
+      claim=ready and (not first or offer_remote)
       if ready:offer_remote=False
-      status='ready' if ready else ('preview' if stage_busy() else 'busy')
-      if ready and free<128:status='memory'
+      status='ready' if claim else ('preview' if stage_busy() else 'busy')
+      if claim and free<128:status='memory'
       if status=='ready' and not engine.ready():status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
       j=peer.poll(sys.modules[__name__],h,'windows',status,busy,limit,free,renew,plan=plan)
