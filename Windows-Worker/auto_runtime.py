@@ -364,7 +364,7 @@ def start(job, r, plan, image, online, label):
          '--label','dev.claude.dependencies='+label,'--pids-limit=240','--cpus=1',
          '--memory='+str(memory)+'m','--memory-swap='+str(memory)+'m','--entrypoint=sh',
          *[v for s in env for v in ('-e',s)],image,'-ec',
-         'mkdir -p /tmp/runner /tmp/project && exec sleep 14400',timeout=60)
+         'mkdir -p /tmp/runner /tmp/project && exec sleep 25200',timeout=60)
     return name
 
 

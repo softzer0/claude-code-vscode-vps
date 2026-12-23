@@ -258,7 +258,7 @@ elif cmd in ['_archive','_result','_heartbeat','_release','_alert']:
 elif cmd=='capacity':
  print(scheduler.describe())
 elif cmd=='logs':
- if not 3<=len(sys.argv)<=5:stop('Usage: local-check logs JOBID [--ts] [PAGE]')
+ if not 3<=len(sys.argv)<=5:stop('Usage: local-check logs JOBID [--ts|--tests] [PAGE]')
  with locked():
   j=check_id(sys.argv[2])
   show(j)

@@ -131,6 +131,8 @@ def memory_samples(raw):
  return values
 
 class MemoryPlan:
+ # Native checks share capacity, but do not have a Docker memory sample.
+ native=()
  def __init__(self):
   self.sampled=-100;self.samples={};self.wait=None
  def predict(self,j):
@@ -181,7 +183,7 @@ class MemoryPlan:
   free=host
   if self.wait and time.time()-self.wait['at']<40:
    free=min(host,self.wait['dockerMiB'])
-  return admissible(free,self.running(active,unknown))
+  return admissible(free,self.running(active,unknown)+[(n,0) for n in self.native])
  def local_candidate(self,queue,free):
   # Follow the same oldest-fitting policy as the SSH coordinator.
   for path in queue:
@@ -192,7 +194,7 @@ class MemoryPlan:
  def can_start(self,j,active,unknown=0):
   self.refresh(active,force=True)
   cost=self.predict(j)
-  running=self.running(active,unknown)
+  running=self.running(active,unknown)+[(n,0) for n in self.native]
   vm=dockmem()
   host=mem()
   ok,remaining,growth=fit(host,vm,cost,running)
@@ -304,14 +306,23 @@ class CheckLimit(Exception):
   super().__init__(reason)
 
 class Watch:
- def __init__(self,now,size,limit):
+ def __init__(self,now,size,limit,ceiling=None):
+  self.ceiling=limit if ceiling is None else max(limit,ceiling)
+  self.previous=None
   self.start=self.last=now;self.size=size;self.limit=limit;self.idle=0;self.probe=0
  def tick(self,now,size,cpu):
   elapsed=int(now-self.start)
   if size!=self.size:
+   if size>self.size:self.previous=self.last
+   else:self.previous=None
    self.size=size;self.last=now;self.idle=0
   quiet=int(now-self.last)
-  if elapsed>=self.limit:raise CheckLimit('time_limit',self.limit,quiet)
+  if elapsed>=self.limit:
+   # Require continued output, not merely a busy CPU or a single late write.
+   if (elapsed>=self.ceiling or self.previous is None or now-self.previous>900
+       or self.previous<=self.start):
+    raise CheckLimit('time_limit',self.limit,quiet)
+   self.limit=min(self.ceiling,self.limit+900)
   if quiet>=900 and now-self.probe>=30:
    self.probe=now
    percent=cpu()
@@ -436,7 +447,7 @@ def replay_result(j,folder):
  if result['status'] in ('failed','error'):
   stage=re.match(r'stage=([\w/-]+)',result['summary'])
   if stage:
-   rows=failure_report.extract(folder/'checks.log',stage[1])
+   rows=failure_report.for_peer(failure_report.extract(folder/'checks.log',stage[1]),j)
    if rows:result['diagnostics']=rows
  reply=rpc(j,'_result',input=json.dumps(result).encode(),timeout=14)
  if reply not in ('saved','stale') and isinstance(reply,str):raise ValueError('Unknown result response')
@@ -560,12 +571,15 @@ class Job:
   if self.killed:raise RuntimeError()
   limit=timeout or (10800 if phase in SLOW_STAGES else 1800)
   # Leave time for cleanup before the disposable container's lifetime ends.
-  remaining=int(13800-(time.monotonic()-self.clock))
-  if remaining<=0:raise CheckLimit('job_limit',13800,0)
+  budget=24600 if self.managed else 13800
+  remaining=int(budget-(time.monotonic()-self.clock))
+  if remaining<=0:raise CheckLimit('job_limit',budget,0)
+  # Explicit shorter limits and on-VPS Podman limits stay fixed.
+  ceiling=min(21600,remaining) if self.managed and timeout is None and phase in SLOW_STAGES else None
   limit=min(limit,remaining)
   with self.out.open('ab') as f:
    f.write(('\n--- '+phase+' ---\n').encode());f.flush()
-   guard=Watch(time.monotonic(),self.out.stat().st_size,limit)
+   guard=Watch(time.monotonic(),self.out.stat().st_size,limit,ceiling)
    reader=failure_report.FirstFailure(guard.size) if phase in failure_report.TEST_PHASES else None
    proc=sp.Popen(docker+['exec','-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
    try:
@@ -574,7 +588,9 @@ class Job:
       code=proc.wait(timeout=3 if reader and self.j.get('failFast') else 10)
       break
      except sp.TimeoutExpired:
+      before=guard.limit
       elapsed,quiet=guard.tick(time.monotonic(),self.out.stat().st_size,lambda:self.cpu(name))
+      if guard.limit!=before:log(self.j['id']+' progressing '+phase+' extended limit_s='+str(guard.limit))
       if reader:self.inspect_output(reader)
       self.progress(elapsed,quiet)
    except CheckLimit:
@@ -617,7 +633,7 @@ class Job:
    if dc('volume','ls','--filter','label='+self.label,'--format','{{.Name}}')!=volume:raise ValueError('Unowned fixture volume')
    extra=['--mount','type=volume,src='+volume+',dst=/fixtures,volume-nocopy']
   memory='2g' if fixtures else '5g'
-  dc('run','-d','--name',n,'--label',self.label,'--init','--cpus=1','--memory='+memory,'--memory-swap='+memory,'--pids-limit=240','--security-opt=no-new-privileges','--cap-drop=ALL','--user','1000:1000','--network=bridge','--entrypoint','sh',*extra,*[v for s in env for v in ('-e',s)],image,'-ec','mkdir -p /tmp/runner /tmp/project; exec sleep 14400')
+  dc('run','-d','--name',n,'--label',self.label,'--init','--cpus=1','--memory='+memory,'--memory-swap='+memory,'--pids-limit=240','--security-opt=no-new-privileges','--cap-drop=ALL','--user','1000:1000','--network=bridge','--entrypoint','sh',*extra,*[v for s in env for v in ('-e',s)],image,'-ec','mkdir -p /tmp/runner /tmp/project; exec sleep 25200')
   if fixtures:dc('exec','-u','0',n,'chmod','1777','/fixtures')
   dc('cp',str(archive),n+':/tmp/input.tar',timeout=120)
   python_fixture=fixtures and self.docker_profile['argv'][0]=='python3'
@@ -787,8 +803,8 @@ class Job:
   failed=self.status in ('failed','error')
   rows=failure_report.extract(self.out,self.stage) if failed else []
   if failed and self.alert:
-   rows=([self.alert['detail']]+rows)[:failure_report.MAX_ROWS]
-   while rows and not failure_report.valid(rows):rows.pop()
+   rows=failure_report.prepend(rows,self.alert['detail'])
+  rows=failure_report.for_peer(rows,j)
   hint=failure_report.summary_hint(rows)
   if self.out.exists():
    summary+=log_diagnostics(self.out,self.stage,failed,hint)
@@ -821,11 +837,34 @@ def local_job(name,suite):
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
-DISPATCH_VERSION=13
+class EngineHealth:
+ # A slow Docker CLI must not block lease renewals indefinitely. Only a
+ # successful probe can authorize dispatch. Never start or restart Docker.
+ def __init__(self):
+  self.ok_at=None
+ def ready(self,admission=False):
+  now=time.monotonic()
+  if self.ok_at is not None and now-self.ok_at<(5 if admission else 30):return True
+  for timeout in (18,25):
+   try:
+    name=dc('info','--format','{{.Name}}',timeout=timeout)
+   except sp.TimeoutExpired:
+    continue
+   except (OSError,sp.SubprocessError):
+    break
+   if name=='docker-desktop':
+    self.ok_at=time.monotonic()
+    return True
+   break
+  self.ok_at=None
+  return False
+
+
+DISPATCH_VERSION=14
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def serve(launch_id=None):
- import msvcrt
+ import msvcrt,local_slots
  f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
@@ -851,7 +890,7 @@ def serve(launch_id=None):
    draining.extend(k for k in old['active'] if re.fullmatch('[0-9a-f]{16}',k))
    if old_lock in older:break
  draining=list(dict.fromkeys(draining))
- plan=MemoryPlan();active={};cpu=CpuPlan();inherited=set(draining)
+ plan=MemoryPlan();active={};cpu=CpuPlan();inherited=set(draining);engine=EngineHealth()
  legacy_file=state/'legacy-drain.json'
  if draining and legacy_file.is_file():
   for entry in json.loads(legacy_file.read_text()).get('jobs',[]):
@@ -865,7 +904,7 @@ def serve(launch_id=None):
  # Keep slow Docker removal retries off the queue and heartbeat thread.
  sweep=None
  with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor:
-  jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
+  jobs={};index=0;laststart=0;offer_remote=False;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
    try:
     jobs={k:v for k,v in jobs.items() if not k.done()}
@@ -893,34 +932,45 @@ def serve(launch_id=None):
      lastcleanup=time.monotonic()
      candidates=frozenset(p for p in state.iterdir() if p.name not in live)
      sweep=janitor.submit(housekeeping,tuple(live),candidates)
+    plan.native,pending=local_slots.tickets(state,time.time())
+    busy=len(live)+len(plan.native)
     plan.refresh(active.values())
     ram=mem()
-    cpu.refresh(active.values(),ram,len(live)-len(active))
+    cpu.refresh(active.values(),ram,busy-len(active))
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
-              'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait}
+              'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
+    snapshot.update(localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending))
     if launch_id:snapshot['launchId']=launch_id
     (state/'status.tmp').write_text(json.dumps(snapshot))
     os.replace(state/'status.tmp',state/'status.json')
     if time.time()>=nextflush:
      nextflush=time.time()+30
      peer.flush(sys.modules[__name__],hosts,live)
-    ready=len(live)<limit and time.time()-laststart>=12 and not stage_busy()
+    ready=busy<limit and time.time()-laststart>=12 and not stage_busy()
     index=(index+1)%len(hosts);h=hosts[index];j=None
     if h=='local':
      if not ready:time.sleep(2);continue
+     # One grant at a time. Keep polling SSH while local shells wait.
+     if offer_remote and len(hosts)>1:
+      time.sleep(1)
+      continue
+     if len(plan.native)<2 and pending and local_slots.grant(pending,free):
+      offer_remote=True
+      laststart=time.time()
+      log('Granted a local Claude check slot')
+      continue
      queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
      selected,j=plan.local_candidate(queue,free)
     elif time.time()>nextpoll.get(h,0):
      nextpoll[h]=time.time()+25
      try:
+      if ready:offer_remote=False
       status='ready' if ready else ('preview' if stage_busy() else 'busy')
       if ready and free<128:status='memory'
-      try:
-       if dc('info','--format','{{.Name}}',timeout=7)!='docker-desktop':status='engine'
-      except Exception:status='engine'
+      if status=='ready' and not engine.ready():status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
-      j=peer.poll(sys.modules[__name__],h,'windows',status,len(live),limit,free,renew,plan=plan)
+      j=peer.poll(sys.modules[__name__],h,'windows',status,busy,limit,free,renew,plan=plan)
      except Exception:
       if time.time()-lastfailure.get(h,0)>300:log(h+' unavailable');lastfailure[h]=time.time()
       nextpoll[h]=time.time()+60
@@ -937,14 +987,14 @@ def serve(launch_id=None):
      if h!='local':rpc(j,'_release')
      time.sleep(10);continue
     try:
-     if dc('info','--format','{{.Name}}')!='docker-desktop' or not plan.can_start(j,list(active.values()),len(live)-len(active)):
+     if not engine.ready(admission=True) or not plan.can_start(j,list(active.values()),len(live)-len(active)):
       if h!='local':rpc(j,'_release')
       time.sleep(10);continue
     except Exception:
      if h!='local':rpc(j,'_release')
      log('Docker Desktop unavailable');time.sleep(20);continue
     if folder.exists() and not prepare_retry(j,folder):continue
-    if h=='local':selected.unlink()
+    if h=='local':selected.unlink();offer_remote=True
     job=Job(j);active[j['id']]=plan.start(j,job.name)
     jobs[pool.submit(job.execute)]=job;laststart=time.time()
    except Exception as e:log('poll failure: '+type(e).__name__);time.sleep(8)

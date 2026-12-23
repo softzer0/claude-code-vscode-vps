@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake)
+param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue)
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
 $missing=@()
@@ -35,5 +35,11 @@ if($LASTEXITCODE){throw 'Offline container check failed.'}
 if(!$SkipClaudeWake){
   & (Join-Path $PSScriptRoot 'VPS-Setup\ClaudeWake\wake.ps1') install
 }
-if($Start){& "$folder\Worker.ps1" Start}
+if($Start){
+  & "$folder\Worker.ps1" Start
+  if(!$SkipLocalQueue -and (Test-Path -LiteralPath "$HOME\.claude" -PathType Container)){
+    & $python -I -B -S "$folder\local_slots.py" enable
+    if($LASTEXITCODE){throw 'Worker started, but Claude queue setup failed.'}
+  }
+}
 else{Write-Output 'Worker ready. Use .\Windows-Worker\Worker.ps1 Start to begin polling.'}

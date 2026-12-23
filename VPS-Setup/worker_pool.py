@@ -83,7 +83,10 @@ def poll(base,data,projects,jobs,save,now=None):
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(peer))
     os.replace(tmp,path)
-    if candidate:return {k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
+    if candidate:
+        ticket={k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
+        if data.get('testIndex') is True:ticket['testIndex']=True
+        return ticket
     return None
 
 LOCK_TTL=30*86400

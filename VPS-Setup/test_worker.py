@@ -510,6 +510,70 @@ class Worker(unittest.TestCase):
         self.assertFalse(reports.valid(['x'*1001]))
         self.assertFalse(reports.valid(['\x1b[31mFAIL']))
 
+    def test_index_after_noisy_excerpts_and_early_alert(self):
+        path=self.root/'checks.log'
+        path.write_text('--- lint ---\nFAIL ignore.test.ts > old\n--- unit ---\n'
+                        '> x@ test /tmp/project/packages/app\n'
+                        +''.join('AssertionError '+str(i)+'\n' for i in range(55))
+                        +''.join(' FAIL  src/file.test.ts > suite > test '+str(i)+'\n' for i in range(38))
+                        +'FAIL src/file.test.ts > KEY_TOKEN=hidden-value\n',encoding='utf8')
+        lines=reports.prepend(reports.extract(path,'unit'),'Failure while running')
+        self.assertTrue(reports.valid(lines))
+        self.assertNotIn('hidden-value',str(lines))
+        self.assertNotIn('ignore.test',str(lines))
+        self.assertEqual(len(reports.for_peer(lines,{})),24)
+        self.assertEqual(reports.for_peer(lines,{'testIndex':True}),lines)
+        j=dict(self.job,status='failed',finished=int(runner.time.time()))
+        reports.store(self.root,j,lines)
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for page in range(1,5):reports.display(self.root,j,['--tests',str(page)])
+        actual=[r for r in out.getvalue().splitlines() if r.startswith('| ')]
+        self.assertEqual(actual[:-1],['| packages/app/src/file.test.ts > suite > test '+str(i) for i in range(38)])
+        self.assertIn('omitted',actual[-1])
+        self.assertIn(' --tests 4',out.getvalue())
+        self.assertNotIn(' --tests 5',out.getvalue())
+        with self.assertRaises(SystemExit):reports.display(self.root,j,['--tests','--ts'])
+
+    def test_index_safety_limit_and_reporter_fallback(self):
+        path=self.root/'checks.log'
+        path.write_text('--- unit ---\n'+''.join('FAIL x.test.ts > suite > case '+str(i)+'\n'
+                        for i in range(reports.MAX_TESTS+2)),encoding='utf8')
+        lines=reports.extract(path,'unit')
+        self.assertEqual(lines[-1],reports.TRUNCATED)
+        self.assertTrue(reports.valid(lines))
+        path.write_text('--- test ---\n❯ example.test.ts (2 tests | 1 failed)\n × message 4ms\n',encoding='utf8')
+        self.assertIn(reports.TEST_ROW+'example.test.ts > message',reports.extract(path,'test'))
+
+    def test_probe_retries_only_a_timeout_and_rechecks_admission(self):
+        engine=runner.EngineHealth()
+        with patch.object(runner.time,'monotonic',return_value=10),patch.object(runner,'dc',
+              side_effect=[subprocess.TimeoutExpired('docker',18),'docker-desktop']) as run:
+            self.assertTrue(engine.ready())
+            self.assertTrue(engine.ready(admission=True))
+            self.assertEqual(run.call_count,2)
+        with patch.object(runner.time,'monotonic',return_value=21),patch.object(runner,'dc',return_value='other') as run:
+            self.assertTrue(engine.ready())
+            self.assertFalse(engine.ready(admission=True))
+            self.assertEqual(run.call_count,1)
+        with patch.object(runner,'dc',side_effect=subprocess.TimeoutExpired('docker',25)) as run:
+            self.assertFalse(engine.ready())
+            self.assertEqual(run.call_count,2)
+
+    def test_timeout_rechecks_progress_and_has_ceiling(self):
+        w=runner.Watch(0,0,10800,12600)
+        for t in (10200,10500,10800,11300,11700,12100):
+            w.tick(t,t,lambda:0)
+        self.assertEqual(w.limit,12600)
+        with self.assertRaises(runner.CheckLimit):w.tick(12600,12600,lambda:50)
+        w=runner.Watch(0,0,10800,21600)
+        w.tick(200,5,lambda:0)
+        with self.assertRaises(runner.CheckLimit):w.tick(10800,7,lambda:100)
+        w=runner.Watch(0,0,10800,21600)
+        w.tick(10300,3,lambda:0)
+        w.tick(10800,4,lambda:0)
+        with self.assertRaises(runner.CheckLimit):w.tick(11700,4,lambda:100)
+
     def test_report_lookup_retention_and_paging(self):
         j=dict(self.job,status='failed',finished=int(runner.time.time()))
         rows=['error TS1000: failure '+str(i) for i in range(7)]+['FAIL unrelated']
@@ -725,6 +789,53 @@ class Worker(unittest.TestCase):
         with patch.object(runner,'release_owned',return_value=True) as release:
             runner.housekeeping([job.j['id']],snapshot)
             release.assert_called_once_with(old.folder)
+
+    def test_native_claude_shared_slots(self):
+        import local_slots as slots
+        for command in ['pnpm run check','npm test','cd work && pnpm exec vitest run','docker run --rm demo',
+                        'docker exec test-db php artisan test','python -m pytest','node --test foo','tsc --noEmit']:
+            for shell in ('Bash','PowerShell'):
+                data={'command':command,'run_in_background':True}
+                output=slots.hook({'tool_name':shell,'tool_input':data})['hookSpecificOutput']
+                self.assertNotIn('permissionDecision',output)
+                self.assertTrue(output['updatedInput']['command'].endswith('\n'+command))
+                self.assertTrue(output['updatedInput']['run_in_background'])
+                self.assertIsNone(slots.classify(output['updatedInput']['command']))
+        for command in ['git grep "npm test"','rg "vitest" src','docker ps','git status',
+                        "cat > note <<'EOF'\npnpm run build\nEOF",'echo npm test']:
+            self.assertIsNone(slots.classify(command))
+        self.assertEqual(slots.classify('npm run lint && pnpm test'),'large')
+        root=self.root/'slots';root.mkdir()
+        item=root/('a'*32+'.wait')
+        item.write_text(json.dumps(dict(pid=123,birth=23,waiter=456,started=56,size='regular')))
+        with patch.object(slots,'birth',side_effect=lambda pid:pid%100):
+            active,pending=slots.tickets(self.root,runner.time.time())
+            self.assertEqual(active,[])
+            self.assertFalse(slots.grant(pending,3071))
+            self.assertTrue(slots.grant(pending,3072))
+            active,pending=slots.tickets(self.root,runner.time.time())
+            self.assertEqual(active,[3072])
+            self.assertEqual(pending,[])
+            plan=runner.MemoryPlan()
+            before=plan.capacity(5200,[])
+            plan.native=active
+            self.assertLess(plan.capacity(5200,[]),before-2500)
+        with patch.object(slots,'birth',return_value=999):
+            self.assertEqual(slots.tickets(self.root,runner.time.time()),([],[]))
+        self.assertFalse(list(root.iterdir()))
+
+    def test_local_claude_install_merge_and_remove(self):
+        import local_slots as slots
+        root=self.root/'.claude';root.mkdir()
+        path=root/'settings.json'
+        original={'model':'preserved','hooks':{'PreToolUse':[{'matcher':'Read','hooks':[]}]}}
+        path.write_text(json.dumps(original))
+        slots.configure(self.root,True)
+        slots.configure(self.root,True)
+        current=json.loads(path.read_text())
+        self.assertEqual(len(current['hooks']['PreToolUse']),2)
+        slots.configure(self.root,False)
+        self.assertEqual(json.loads(path.read_text()),original)
 
     def test_long_productive_job(self):
         w=runner.Watch(0,20,10800)

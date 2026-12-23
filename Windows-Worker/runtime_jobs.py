@@ -55,7 +55,7 @@ def execute(job,archive,r):
     r.dc('run','--init','--pull=never','--network=none','--cap-drop=ALL','--security-opt=no-new-privileges',
          '--user=1000:1000','--label',job.label,'--name',n,'--memory='+memory,'--memory-swap='+memory,
          '--pids-limit=240','--cpus=1','-e','HOME=/tmp/runner','-e','CI=1','--entrypoint=sh',
-         *extra,'-d',image,'-ec','mkdir -p /tmp/project /tmp/runner && exec sleep 14400')
+         *extra,'-d',image,'-ec','mkdir -p /tmp/project /tmp/runner && exec sleep 25200')
     if extra:r.dc('exec','-u','0',n,'chmod','1777','/fixtures')
     r.dc('cp',str(archive),n+':/tmp/input.tar',timeout=120)
     r.dc('exec','-u','0',n,'chmod','0444','/tmp/input.tar')

@@ -49,11 +49,12 @@ def projects_for(r,host,kind,plan=None):
     return roster
 
 def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
-    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,
+    data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,'testIndex':True,
           'busy':min(6,busy),'slots':slots,'free':min(16777216,max(0,int(free))),'renew':renew}
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if value is None:return None
     j={k:value[k] for k in ('project','suite','commit','id','lease','worker')}
+    if value.get('testIndex') is True:j['testIndex']=True
     if 'failFast' in value:
         if value['failFast'] is not True or j['suite'] not in ('check','test'):
             raise ValueError('Invalid fail-fast request')
@@ -68,7 +69,7 @@ def persist(folder,j,result):
     if j['host']!='local' and 'lease' in j:
         ticket=folder/'report.pending'
         tmp=ticket.with_suffix('.new')
-        tmp.write_text(json.dumps({k:j[k] for k in ('host','project','suite','commit','id','lease')}))
+        tmp.write_text(json.dumps({k:j[k] for k in ('host','project','suite','commit','id','lease','testIndex') if k in j}))
         os.replace(tmp,ticket)
     tmp=folder/'result.new'
     tmp.write_text(json.dumps(dict(result,project=j['project'],suite=j['suite'],host=j['host'],id=j['id']),indent=2))

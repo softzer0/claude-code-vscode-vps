@@ -87,6 +87,21 @@ class QueueTest(unittest.TestCase):
             self.assertIn('passed',call('inbox',session='other'))
             self.assertEqual(call('inbox'),'Inbox empty.')
             self.assertIn('passed',call('status',key))
+            # Larger than the old 64 KiB envelope. Test names are independent
+            # of the normal four-line excerpts, including over the real CLI.
+            key=call('run','rust','demo.rs').split()[0]
+            upgraded={'worker':names[0],'state':'ready','busy':0,'slots':1,'free':4096,'testIndex':True,
+                      'projects':{'sample':{'slug':'example/demo','profile':'runtime','suites':{'run-rust_file':2048}}}}
+            claim=json.loads(call('_poll',body=upgraded))
+            self.assertTrue(claim['testIndex'])
+            self.assertEqual(claim['id'],key)
+            index=['Failed case | src/a.test.ts > suite > case '+str(i)+' data '*10 for i in range(730)]
+            result=dict(commit=sha,status='failed',summary='stage=unit, failed=730',diagnostics=['AssertionError']+index)
+            self.assertEqual(call('_result',key,claim['lease'],body=result),'saved')
+            self.assertIn('Indexed failed tests: 730',call('logs',key))
+            self.assertIn('case 729 ',call('logs',key,'--tests','73'))
+            call('logs',key,'--tests','74',ok=False)
+            call('ack',key)
             call('register','second','example/second','auto','2048')
             git('remote','set-url','origin','https://github.com/example/second.git')
             mac={'worker':'macos-'+'c'*16,'state':'ready','busy':0,'slots':1,'free':4096,
