@@ -101,11 +101,11 @@ def estimate(profile,suite,history=()):
      'backend':2048,'fullstack':3072}.get(kind,2560))
  if suite=='incident':initial=2048
  if suite=='layout':initial=3072
- if suite.startswith('docker-'):return 4096
+ if suite.startswith('docker-'):initial=4096
  if suite.startswith('run-'):
-  if suite.startswith('run-node-test_') and 'node-test' not in profile.get('runtimes',{}):return 1024
   cfg=profile.get('runtimes',{}).get(suite[4:].split('_')[0],{})
-  return 4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
+  initial=4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
+  if suite.startswith('run-node-test_') and 'node-test' not in profile.get('runtimes',{}):initial=1024
  if suite=='php' or kind=='fullstack' and suite in ('check','test'):initial=max(initial,2560)
  samples=[(p,ok) for row in history if isinstance(row,(list,tuple)) and len(row)==2
           for p,ok in [row] if type(p)==int and 0<p<=16384 and (type(ok)==bool or ok=='tests-failed')][-6:]
@@ -115,6 +115,9 @@ def estimate(profile,suite,history=()):
  passed=sum(ok is True for _,ok in samples)
  completed=passed+sum(ok=='tests-failed' for _,ok in samples)
  floor=max(384,initial//2) if completed>=2 else initial
+ # Fixture runs can miss short-lived containers. Never discount on idle samples.
+ if suite.startswith('docker-') or (suite.startswith('run-') and cfg.get('fixtures')):
+  floor=max(floor,3072 if sum(p>=128 and bool(ok) for p,ok in samples)>=2 else initial)
  # Lint often performs a single scan. Require a successful observation before
  # discounting the project profile, and keep all measured peaks as a lower bound.
  if suite=='lint' and passed and not profile.get('jobMiB'):
@@ -142,14 +145,33 @@ def fit(host,vm,cost,running):
  normal=free-(cost*5+5)//6-expected
  return normal>=RAM_TARGET and remaining>=RAM_TARGET-RAM_MARGIN,remaining,growth
 
+def memory_mib(value):
+ hit=re.match(r'^\s*(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|kB|KB|B)\s*/',value)
+ if not hit:return 0
+ scale={'GiB':1024,'MiB':1,'KiB':1/1024,'B':1/1048576,
+        'GB':10**9/1048576,'MB':10**6/1048576,'kB':1000/1048576,'KB':1000/1048576}[hit[2]]
+ return int(float(hit[1])*scale)
+
+
 def memory_samples(raw):
  values={}
  for row in raw.splitlines():
-  hit=re.match(r'^(opscheck-[0-9a-f]{14})-(?:js|php|pg|fixture\d+)\s+(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|B)\s*/',row)
-  if hit:
-   scale={'GiB':1024,'MiB':1,'KiB':1/1024,'B':1/1048576}[hit[3]]
-   values[hit[1]]=values.get(hit[1],0)+int(float(hit[2])*scale)
+  hit=re.match(r'^(opscheck-[0-9a-f]{14})-(?:js|php|pg|fixture\d+)\s+(.+)',row)
+  if hit:values[hit[1]]=values.get(hit[1],0)+memory_mib(hit[2])
  return values
+
+
+def shell_containers():
+ # Read the fixed local engine only. Neither names nor CLI arguments are
+ # supplied by the submitting shell. Discard the names after matching.
+ usage={}
+ for line in dc('stats','--no-stream','--format','{{.Name}} {{.MemUsage}}',timeout=6).splitlines():
+  name,_,value=line.partition(' ')
+  if not name or name.startswith('opscheck-'):continue
+  used=memory_mib(value)
+  if used:usage[hashlib.sha256(name.encode()).hexdigest()[:32]]=used
+ return usage
+
 
 def parse_priority(value):
  if not isinstance(value,str) or not re.fullmatch(r'100|[1-9]?[0-9]',value):
@@ -192,6 +214,8 @@ def reprioritize(key,value):
 
 
 def queue_rows():
+ import local_slots
+ history=local_slots.load_peaks(state)
  rows=[]
  for folder,pattern in [(state,'*.request'),(state/'slots','*.wait')]:
   if folder.resolve()!=folder:continue
@@ -202,6 +226,12 @@ def queue_rows():
     label=info.get('label','shell') if path.suffix=='.wait' else info['project']
     details=[label,info.get('suite',info.get('size','-')),info.get('commit','-')[:10],
              'session='+info.get('sourceSession','-')]
+    if path.suffix=='.wait' and info.get('size') in local_slots.COSTS:
+     cost,hits=local_slots.forecast(info,history)
+     details+=['estimateMiB='+str(cost),'successes='+str(hits)]
+    elif path.suffix=='.request' and valid(info):
+     details.append('estimateMiB='+str(MemoryPlan().predict(info)))
+    details.append('hint='+info.get('sizeHint','normal'))
     safe=' '.join(re.sub(r'[^a-zA-Z0-9_.=-]','_',s)[:72] for s in details)
     rows.append((-rank,path.stat().st_mtime,path.stem,safe))
    except (OSError,ValueError,TypeError,KeyError):continue
@@ -239,13 +269,18 @@ class MemoryPlan:
   self.sampled=-100;self.samples={};self.wait=None
   self.offers={};self.floor=0
  def predict(self,j):
+  return self.budgets(j)[j.get('sizeHint','normal')]
+ def budgets(self,j):
   recent=[]
   # One file per project/suite, stored privately outside the portable kit.
   path=self.history(j)
   try:recent=json.loads(path.read_text())
   except (ValueError,OSError):pass
   if not isinstance(recent,list):recent=[]
-  return estimate(projects[j['project']],j['suite'],recent)
+  cost=estimate(projects[j['project']],j['suite'],recent)
+  small=cost
+  if not recent and not j['suite'].startswith('docker-'):small=max(384,(cost*3+3)//4)
+  return dict(normal=cost,small=min(cost,small),large=max(cost,min(5120,(cost*5+3)//4)))
  def history(self,j):
   # The VPS advertises one cost for all file targets of a given runtime.
   suite=peer.suite_key(j['suite'])
@@ -264,6 +299,7 @@ class MemoryPlan:
   for item in active:
    current=values.get(item['name'],0)
    item['used']=current
+   if current>=32:item['readings']=item.get('readings',0)+1
    item['peak']=max(current,item['peak'])
  def record(self,item):
   if not item['peak']:return
@@ -273,28 +309,33 @@ class MemoryPlan:
    recent=json.loads(path.read_text()) if path.exists() else []
    # Incomplete checks may raise estimates but cannot lower them.
    if not isinstance(recent,list):recent=[]
-   recent.append([item['peak'],sample_outcome(result)])
+   outcome=sample_outcome(result) if item.get('readings',1)>0 else False
+   recent.append([item['peak'],outcome])
    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(recent[-6:]));os.replace(tmp,path)
   except (OSError,ValueError,KeyError):pass
  def start(self,j,name):
   return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,
-              estimate=self.predict(j),used=0,peak=0)
+              estimate=self.predict(j),used=0,peak=0,readings=0)
  def running(self,active,unknown):
-  import local_slots
-  self.native_samples=local_slots.reservations(self.native)
+  if self.native:
+   import local_slots
+   self.native_samples=local_slots.reservations(self.native)
+  else:self.native_samples=[]
   return [(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown+self.native_samples
  def capacity(self,host,active,unknown=0):
   free=host
   if self.wait and time.time()-self.wait['at']<40:
    free=min(host,self.wait['dockerMiB'])
   return admissible(free,self.running(active,unknown))
- def choose(self,pending,queue,busy,free,now,hosts=(),light_slot=False,engine_ready=True):
+ def choose(self,pending,queue,busy,free,now,hosts=(),light_slot=False,engine_ready=True,extra_slot=False):
   # One order across shell tickets, local archives and current SSH offers.
   # The highest ranked aged request retains the old capacity protection.
   options=[]
   if not engine_ready:queue,hosts=(),()
   for stamp,path,cost in pending:
-   if len(self.native)>=2 and not (len(self.native)==2 and light_slot and cost<=1536 and free>=cost+512):continue
+   if len(self.native)>=2:
+    headroom=(light_slot and cost<=1536 and free>=cost+512) or (extra_slot and free>=cost+768)
+    if len(self.native)>2 or not headroom:continue
    try:_,rank=ticket_info(path)
    except (OSError,ValueError,TypeError,AttributeError):continue
    options.append((rank,stamp,path,cost))
@@ -1086,7 +1127,7 @@ class ListenerMonitor:
   (state/'listener.json').unlink(missing_ok=True)
 
 
-DISPATCH_VERSION=18
+DISPATCH_VERSION=19
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def publish_status(snapshot,stem='status'):
@@ -1140,8 +1181,8 @@ def serve(launch_id=None):
  log('worker started pid='+str(os.getpid()))
  # Keep slow Docker removal retries off the dispatcher.
  sweep=None
- with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor:
-  load=CpuPlan();low_cpu=0
+ with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor, local_slots.ShellHistory(state,shell_containers) as history:
+  load=CpuPlan();low_cpu=spare_cpu=0
   jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
    try:
@@ -1174,7 +1215,7 @@ def serve(launch_id=None):
      candidates=frozenset(p for p in state.iterdir() if p.name not in live)
      sweep=janitor.submit(housekeeping,tuple(live),candidates)
     monitor.phase('native tickets')
-    plan.native,pending=local_slots.tickets(state,time.time())
+    plan.native,pending=local_slots.tickets(state,time.time(),history)
     busy=len(live)+len(plan.native)
     monitor.phase('Docker memory stats')
     plan.refresh(active.values())
@@ -1190,8 +1231,9 @@ def serve(launch_id=None):
     try:used=load.utilization(os.cpu_count() or 1)
     except OSError:used=None
     low_cpu=low_cpu+1 if used is not None and 0<=used<.65 else 0
+    spare_cpu=spare_cpu+1 if used is not None and 0<=used<.50 and len(plan.native)==2 else 0
     if queue and len(hosts)==1 and not active:engine.refresh()
-    choice=plan.choose(pending,queue,busy,free,now,hosts[1:],low_cpu>=2,engine.ready())
+    choice=plan.choose(pending,queue,busy,free,now,hosts[1:],low_cpu>=2,engine.ready(),extra_slot=spare_cpu>=4)
     rank,stamp,target,cost=choice or (0,now,None,0)
     protected=bool(choice and now-stamp>=AGE_SECONDS)
     hold=None
@@ -1199,7 +1241,7 @@ def serve(launch_id=None):
      if busy>=limit:hold='all slots occupied'
      elif now-laststart<12:hold='start spacing'
      elif stage_busy():hold='preview startup'
-     elif not choice and pending and len(plan.native)>=2:hold='local slot limit or insufficient light-check headroom'
+     elif not choice and pending and len(plan.native)>=2:hold='local slot, CPU or memory headroom'
      elif not choice and queue and not pending and not engine.ready():hold='Docker unavailable'
      elif not choice or cost>free:hold='waiting for memory'
      elif isinstance(target,str):hold='next SSH poll'
@@ -1208,6 +1250,7 @@ def serve(launch_id=None):
                     localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
                     oldestNativeSeconds=max(0,int(now-pending[0][0])) if pending else 0,
                     priorityMiB=cost if protected else None,nextPriority=rank if choice else None,
+                    shellProfiles=len(history.history),nativeEstimatesMiB=[n for n,_ in plan.native_samples],
                     nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
                     nativeGrowthMiB=growth_budget(plan.native_samples)[1])
     if launch_id:snapshot['launchId']=launch_id
@@ -1227,7 +1270,8 @@ def serve(launch_id=None):
      if not ready or not isinstance(target,P) or cost>free:time.sleep(1);continue
      free=plan.capacity(mem(),active.values(),len(live)-len(active))
      if target.suffix=='.wait':
-      if local_slots.grant([(stamp,target,cost)],free):
+      if len(plan.native)==2 and free<cost+(512 if cost<=1536 else 768):continue
+      if local_slots.grant([(stamp,target,cost)],free,history):
        laststart=time.time()
        log('Granted a local Claude check slot priority='+str(rank)+' waited='+str(int(now-stamp))+'s')
       continue
@@ -1304,12 +1348,16 @@ if __name__=='__main__':
  elif op=='submit':
   args=sys.argv[2:]
   rank=50
+  hint='normal'
+  if len(args)>=2 and args[-2]=='--size':
+   hint=args[-1];args=args[:-2]
+   if hint not in ('small','normal','large'):sys.exit('Unknown size hint')
   if len(args)>=2 and args[-2]=='--priority':
    rank=parse_priority(args[-1]);args=args[:-2]
   fast=args[-1:]==['--fail-fast']
   if fast:args=args[:-1]
   j=local_job(*args)
-  j['priority']=rank
+  j['priority']=rank;j['sizeHint']=hint
   if fast:
    if j['suite'] not in ('test','check'):sys.exit('Use --fail-fast with test or check')
    j['failFast']=True

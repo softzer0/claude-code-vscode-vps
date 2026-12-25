@@ -831,10 +831,175 @@ class Worker(unittest.TestCase):
             self.assertEqual(plan.choose(pending,[arc],1,5120,now+60,['dev'])[2],arc)
         plan.native=[{},{}]
         self.assertIsNone(plan.choose(pending,[],2,5120,now))
+        self.assertIsNone(plan.choose(pending[:1],[],2,4800,now,extra_slot=True))
+        self.assertEqual(plan.choose(pending[:1],[],2,5120,now,extra_slot=True)[2],large)
         self.assertIsNone(plan.choose(pending,[],2,1600,now,light_slot=True))
         self.assertEqual(plan.choose(pending,[],2,5120,now,light_slot=True)[2],small)
         self.assertTrue(grant(pending[:1],4096))
         self.assertTrue(small.exists())
+
+    def test_named_shell_container_is_exclusive_and_expires(self):
+        import local_slots as slots
+        name='my-suite'
+        key=slots.container_key('docker run --rm --name my-suite node:24 pnpm test')
+        self.assertRegex(key,'^[a-f0-9]{32}$')
+        self.assertEqual(slots.container_key('docker exec -i my-suite pnpm test'),key)
+        for cmd in ['docker run node:24 pnpm test','docker exec "$id" pnpm test',
+                    'docker exec first test && docker exec second test',
+                    'docker run --name opscheck-example node pnpm test',
+                    'docker --context other exec my-suite pnpm test']:
+            self.assertEqual(slots.container_key(cmd),'-')
+        with patch.object(runner,'dc',return_value=name+' 1.5GiB / 4GiB\nopscheck-test 1GiB / 3GiB'):
+            samples=runner.shell_containers()
+        self.assertEqual(samples,{key:1536})
+        history=slots.ShellHistory(self.root)
+        path=self.root/'one.live'
+        info=dict(size='large',container=key)
+        job=dict(info=info.copy(),peak=0)
+        history.jobs['one']=job
+        history._update_containers(samples,slots.time.monotonic())
+        self.assertEqual(history.estimate(path,info),4096)
+        self.assertEqual(info['vmMiB'],1536)
+        job['vm_at']-=9
+        history.estimate(path,info)
+        self.assertEqual(info['vmMiB'],0)
+        history.jobs['two']=dict(info=info.copy(),peak=0)
+        history._update_containers(samples,slots.time.monotonic())
+        self.assertTrue(job['ambiguous'])
+        self.assertEqual(history._vm(job),0)
+
+    def test_shell_profile_scope_hints_and_retention(self):
+        import local_slots as slots
+        e=dict(cwd='private-project',tool_name='Bash')
+        cmd='pnpm vitest run a.test.ts'
+        key=slots.fingerprint(e,cmd)
+        self.assertRegex(key,'^[a-f0-9]{32}$')
+        self.assertEqual(slots.fingerprint(e,'# queue-size: small\n# queue-priority: 91 JOB\n'+cmd),key)
+        for changed in (dict(e,cwd='other'),dict(e,tool_name='PowerShell')):
+            self.assertNotEqual(slots.fingerprint(changed,cmd),key)
+        self.assertNotEqual(slots.fingerprint(e,cmd+' --coverage'),key)
+        self.assertEqual(slots.fingerprint(e,'docker exec "$name" '+cmd),'-')
+        self.assertRegex(slots.fingerprint(e,'docker exec demo '+cmd),'^[a-f0-9]{32}$')
+        self.assertRaises(ValueError,slots.ticket_options,e,'# queue-size: tiny\n'+cmd)
+        self.assertEqual(slots.ticket_options(e,'# queue-size: small\n'+cmd)[-2:],[key,'small'])
+        h=slots.ShellHistory(self.root)
+        ticket=dict(size='large',profile=key)
+        def predict(**changes):return slots.forecast(dict(ticket,**changes),h.history)[0]
+        self.assertEqual(predict(),4096)
+        self.assertEqual(predict(sizeHint='small'),3072)
+        self.assertEqual(predict(sizeHint='large'),5120)
+        self.assertEqual(predict(profile='-',sizeHint='small'),4096)
+        h.learn(key,800,False)
+        h.learn(key,820,True)
+        self.assertEqual(predict(sizeHint='small'),4096)
+        h.learn(key,900,True)
+        self.assertEqual(predict(),1536)
+        self.assertEqual(predict(sizeHint='small'),1536)
+        h.learn(key,4100,False)
+        self.assertGreaterEqual(predict(),5125)
+        for _ in range(6):h.learn(key,2000,True)
+        self.assertEqual(predict(),2560)
+        self.assertEqual(len(h.history[key][1]),6)
+        self.assertEqual(slots.load_peaks(self.root),h.history)
+        src=self.root/'shell-ram.json'
+        self.assertNotIn('private-project',src.read_text())
+        self.assertNotIn('vitest',src.read_text())
+        with patch.object(slots.time,'time',return_value=slots.time.time()+31*86400):
+            self.assertEqual(slots.load_peaks(self.root),{})
+        src.write_text('[]')
+        self.assertEqual(slots.load_peaks(self.root),{})
+
+    @unittest.skipUnless(sys.platform=='win32','Windows private process sampling')
+    def test_account_for_orphaned_launcher_children(self):
+        import local_slots as slots
+        # Use files for synchronization so descendants never wait on inherited
+        # console pipes. Each helper times out even if its parent disappears.
+        shared="""from pathlib import Path
+import subprocess,sys,time
+def wait(name):
+    until=time.monotonic()+18
+    while not Path(name).exists() and time.monotonic()<until:time.sleep(.05)
+def launch(src):
+    return subprocess.Popen([sys.executable,'-I','-S','-c',src],
+        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+"""
+        test=shared+"buf=bytearray(64*1048576);Path('ready').touch();wait('done')"
+        relay=shared+"launch("+repr(test)+")"
+        shell=shared+"p=launch("+repr(shared+"wait('go')")+")\n"+"""Path('waiter').write_text(str(p.pid))
+wait('go')
+p.wait(timeout=12)
+launch("""+repr(relay)+""").wait(timeout=12)
+Path('launcher-gone').touch()
+wait('done')"""
+        def until(name):
+            path=self.root/name
+            deadline=runner.time.monotonic()+12
+            while runner.time.monotonic()<deadline:
+                if path.exists() and (name!='waiter' or path.stat().st_size):return path
+                runner.time.sleep(.05)
+            self.fail('Timed out waiting for '+name)
+        with subprocess.Popen([sys.executable,'-I','-S','-c',shell],cwd=self.root,
+                              stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            group=None
+            try:
+                waiter=int(until('waiter').read_text())
+                info=dict(size='large',pid=child.pid,birth=slots.birth(child.pid),waiter=waiter,
+                          baseline=slots._sample(child.pid)[1],started=slots.birth(waiter))
+                group=slots._group(info)
+                self.assertIsNotNone(group)
+                (self.root/'go').touch()
+                until('ready')
+                until('launcher-gone')
+                info['members']=slots._members(group)
+                self.assertGreaterEqual(slots.reservations([info])[0][1],60)
+            finally:
+                (self.root/'go').touch()
+                (self.root/'done').touch()
+                try:
+                    child.wait(timeout=15)
+                    deadline=runner.time.monotonic()+10
+                    while group and slots._members(group) and runner.time.monotonic()<deadline:
+                        runner.time.sleep(.05)
+                finally:
+                    if group:slots.api.CloseHandle(group)
+
+    @unittest.skipUnless(sys.platform=='win32','Windows private process sampling')
+    def test_real_shell_history_success_and_failure(self):
+        import local_slots as slots
+        directory=self.root/'slots';directory.mkdir()
+        history=slots.ShellHistory(self.root)
+        key='e'*32
+        path=directory/('f'*32+'.live')
+        for code in (1,0,0):
+            cmd='import sys; buf=bytearray(70*1048576); print("ready",flush=True); sys.stdin.read(1); sys.exit('+str(code)+')'
+            with subprocess.Popen([sys.executable,'-I','-S','-c',cmd],stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as child:
+                try:
+                    self.assertEqual(child.stdout.readline().strip(),b'ready')
+                    created=slots.birth(child.pid)
+                    info=dict(size='large',pid=child.pid,birth=created,baseline=0,profile=key,started=created,waiter=0)
+                    path.write_text(json.dumps(info))
+                    history.watch(path)
+                    for _ in range(3):history._sample_jobs()
+                    self.assertGreater(history.jobs[path.stem]['peak'],63)
+                finally:child.communicate(b'x',timeout=10)
+            history._sample_jobs()
+            self.assertFalse(history.jobs)
+            self.assertEqual(history.history[key][1][-1][1],code==0)
+        self.assertEqual(slots.forecast(info,slots.load_peaks(self.root)),(1536,2))
+        path.rename(path.with_suffix('.wait'))
+        with patch.object(slots,'birth',return_value=created):
+            active,waiting=slots.tickets(self.root,runner.time.time(),history)
+            self.assertEqual(waiting[0][2],1536)
+            self.assertTrue(slots.grant(waiting,1700))
+            self.assertEqual(slots.tickets(self.root,runner.time.time(),history)[0][0]['estimateMiB'],1536)
+
+    def test_portable_worker_memory_units_and_profiles(self):
+        key='opscheck-'+'6'*14
+        self.assertEqual(runner.memory_samples(key+'-js 1.25GB / 2GB\n'+key+'-pg 104.86MB / 512MB'),{key:1292})
+        self.assertEqual(runner.estimate({},'run-auto-go',[[900,True],[1000,True]]),1536)
+        self.assertEqual(runner.estimate({},'docker-smoke',[[1800,True],[2000,True]]),3072)
 
     def test_bounded_vitest_cost(self):
         import local_slots as slots
@@ -1467,6 +1632,30 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(high['expires'],200+self.w.LEASE)
         self.assertRaises(ValueError,self.poll,minPriority=True)
         self.assertRaises(ValueError,self.poll,minPriority=-1)
+
+    def test_machine_hints_match_lease_and_recent_peaks(self):
+        import peer
+        plan=runner.MemoryPlan()
+        cfg={'demo':dict(slug='examples/project',profile='npm',jobMiB=4096,workerHosts=['dev'])}
+        with patch.object(runner,'state',self.base),patch.object(runner,'projects',cfg):
+            for platform in ('windows','linux','macos'):
+                data=peer.projects_for(runner,'dev',platform,plan)
+                record=self.w.validate(dict(self.data,projects=data),cfg)
+                for hint,expected in [('small',3072),('normal',4096),('large',5120)]:
+                    job=dict(self.job,sizeHint=hint)
+                    self.assertEqual(plan.predict(job),expected)
+                    self.assertEqual(self.w.permits(record,job),expected)
+            data['demo']['sizes']['test']=[128,4096]
+            self.assertRaises(ValueError,self.w.validate,dict(self.data,projects=data),cfg)
+            self.job['sizeHint']='small'
+            plan.history(self.job).write_text('[[1800,true],[1900,true]]')
+            data=peer.projects_for(runner,'dev','linux',plan)
+            cost=plan.predict(self.job)
+            self.assertEqual(cost,2304)
+            self.assertIsNone(self.poll(free=cost-1,projects=data,sizeHints=True))
+            self.assertEqual(self.poll(free=cost,projects=data,sizeHints=True)['sizeHint'],'small')
+            plan.history(self.job).write_text('[[4100,false]]')
+            self.assertGreater(plan.predict(self.job),4900)
 
     def test_remote_hints_update_windows_plan(self):
         import peer

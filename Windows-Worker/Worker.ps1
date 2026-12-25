@@ -4,6 +4,7 @@ param(
   [string]$Action='Status',
   [string]$Project,
   [string]$Suite='test',
+  [ValidateSet('small','normal','large')][string]$Size='normal',
   [switch]$FailFast,
   [switch]$ListenerOnly,
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
@@ -75,7 +76,7 @@ if($Action -in 'Queue','Priority'){
   if(!$Project){throw 'Use -Project with a name from List.'}
   $flags=@()
   if($FailFast){$flags+='--fail-fast'}
-  & $python -B $scriptPath submit $Project $Suite @flags --priority $Priority
+  & $python -B $scriptPath submit $Project $Suite @flags --priority $Priority --size $Size.ToLowerInvariant()
 }else{
   & $python -B $scriptPath $Action.ToLowerInvariant()
 }

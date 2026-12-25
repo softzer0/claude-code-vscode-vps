@@ -41,18 +41,24 @@ def projects_for(r,host,kind,plan=None):
             names.append('run-'+k+('_file' if '{file}' in v['argv'] else ''))
         # A static overestimate here prevents eligible work from ever reaching
         # the local memory check. Use the same per-suite history on both sides.
-        def cost(suite):
-            if plan is None:return r.estimate(cfg,suite)
-            return plan.predict({'project':name,'suite':suite})
-        costs={s:min(65536,max(128,cost(s))) for s in names}
+        costs={}
+        sizes={}
+        for suite in names:
+            if plan is None:
+                costs[suite]=min(65536,max(128,r.estimate(cfg,suite)))
+                continue
+            budgets=plan.budgets({'project':name,'suite':suite})
+            costs[suite]=budgets['normal']
+            if budgets['small']!=budgets['large']:sizes[suite]=[budgets['small'],budgets['large']]
         roster[name]={'slug':cfg['slug'],'profile':profile,'suites':costs}
+        if sizes:roster[name]['sizes']=sizes
     return roster
 
 def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
     data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,'testIndex':True,
           'busy':min(6,busy),'slots':slots,'free':min(16777216,max(0,int(free))),'renew':renew}
-    if kind=='windows' and plan is not None:
-        data.update(wantOffers=True,minPriority=plan.floor)
+    if plan is not None:
+        data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True)
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if data.get('wantOffers') and isinstance(value,dict) and 'offers' in value:
         rows=value['offers']
@@ -69,6 +75,9 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
         if value['failFast'] is not True or j['suite'] not in ('check','test'):
             raise ValueError('Invalid fail-fast request')
         j['failFast']=True
+    if 'sizeHint' in value:
+        if value['sizeHint'] not in ('small','normal','large'):raise ValueError('Unexpected size hint')
+        j['sizeHint']=value['sizeHint']
     j['host']=host
     key=suite_key(j['suite'])
     if (status!='ready' or j['worker']!=data['worker'] or not r.valid(j)

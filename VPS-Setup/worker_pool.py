@@ -17,6 +17,7 @@ def validate(data,projects):
     result={k:data[k] for k in ('worker','state','busy','slots','free')}
     result['failFast']=data.get('failFast') is True
     result['projects']={}
+    result['sizes']={}
     for name,info in data['projects'].items():
         if name not in projects or info.get('slug')!=projects[name]['slug']:continue
         if projects[name].get('profile') and info.get('profile')!=projects[name]['profile']:continue
@@ -25,6 +26,12 @@ def validate(data,projects):
         require(all((s in SUITES or re.fullmatch(r'(?:docker-[a-z][a-z0-9_-]{0,30}|run-[a-z][a-z0-9-]{0,23}(?:_file)?)',s))
                     and type(cost) is int and 128<=cost<=65536 for s,cost in suites.items()))
         result['projects'][name]=suites
+        sizes=info.get('sizes',{})
+        require(type(sizes) is dict and len(sizes)<=len(suites))
+        for key,pair in sizes.items():
+            require(key in suites and type(pair) is list and len(pair)==2 and all(type(x) is int for x in pair))
+            require(max(128,suites[key]*3//4)<=pair[0]<=suites[key]<=pair[1]<=min(65536,(suites[key]*5+3)//4))
+        result['sizes'][name]=sizes
     return result
 
 def permits(peer,j):
@@ -32,7 +39,10 @@ def permits(peer,j):
     suites=peer['projects'].get(j['project'],{})
     key='docker-auto' if re.fullmatch('docker-auto-[a-f0-9]{24}',j['suite']) else j['suite']
     if key.startswith('run-') and '_' in key:key=key.split('_')[0]+'_file'
-    return suites.get(key,0)
+    cost=suites.get(key,0)
+    pair=peer.get('sizes',{}).get(j['project'],{}).get(key)
+    if pair and j.get('sizeHint') in ('small','large'):return pair[0 if j['sizeHint']=='small' else 1]
+    return cost
 
 def runtimes(base,project):
     names=set()
@@ -98,6 +108,7 @@ def poll(base,data,projects,jobs,save,now=None):
     if candidate:
         ticket={k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
         if data.get('testIndex') is True:ticket['testIndex']=True
+        if data.get('sizeHints') is True:ticket['sizeHint']=candidate.get('sizeHint','normal')
     if data.get('wantOffers') is True:return {'ticket':ticket,'offers':offers[:20]}
     return ticket
 

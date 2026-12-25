@@ -39,7 +39,11 @@ python3 Linux-Worker/install.py example-dev sample owner/repository npm --mib 30
 systemctl --user status claude-check-worker.service
 ```
 
-Repeat the installer to add a project or host. The Linux service uses one slot. Use `systemctl --user restart claude-check-worker.service` after upgrading its code when idle. Image setup for ordinary npm and pnpm checks can require network access. Test execution runs offline. Prepared [runtime profiles](RUNTIMES.md) can run other languages. Docker fixture tests, Windows preview profiles, browser layout runs and the full-stack database suite remain on configured Windows workers.
+Repeat the installer to add a project or host. The standalone Linux service admits one job per two CPUs in its affinity mask, with a minimum of one and a maximum of three. It spaces starts by at least 12 seconds and checks load, free memory, cgroup limits and projected growth. The separate on-VPS development fallback stays single-job. The experimental macOS worker retains one slot. Use `systemctl --user restart claude-check-worker.service` after upgrading its code when idle. Image setup for ordinary npm and pnpm checks can require network access. Test execution runs offline. Prepared [runtime profiles](RUNTIMES.md) can run other languages. Docker fixture tests, Windows preview profiles, browser layout runs and the full-stack database suite remain on configured Windows workers.
+
+## Scheduling across machines
+
+Windows and standalone Linux workers learn from their own managed container peaks per project and suite. The coordinator gets the worker's estimates, including adjustments for optional `--size small` and `--size large` hints. It orders eligible jobs by priority and age. The chosen worker rechecks its own capacity before starting. See [memory estimates and hints](Windows-Worker/README.md#how-the-queue-learns-memory-use). The Linux listener samples Podman while work runs. A short job with no usable samples retains its starting estimate. The Windows shell hook is separate from the managed worker.
 
 ## Inspect and recover
 

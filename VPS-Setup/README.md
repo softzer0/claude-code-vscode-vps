@@ -234,6 +234,8 @@ For the literal Bash command shown above, the Claude guard runs a small launcher
 
 When several titles matter, use one repository watcher and filter the events in the session. Retire only your own obsolete tasks. Check missed activity with one-shot commands like `gh pr view` or `gh run view` while a slot is unavailable. The hook leaves existing processes running. Direct terminal launches, arbitrary scripts and approvals delayed beyond the reservation window can escape this best-effort check. The systemd limits remain in force.
 
+For a focused test or broad build, give the worker a [memory hint](../Windows-Worker/README.md#how-the-queue-learns-memory-use) with `local-check test --size small` or `local-check build --size large`. Leave it out when uncertain.
+
 For an explicit order, use `local-check check --priority 90`, `local-check queue` and `local-check priority JOBID 80`. Higher values from 0 to 100 go first, with 50 as the default. See [cross-session ordering](../Windows-Worker/README.md#direct-test-order-across-sessions).
 
 Inside a clean Git checkout run `local-check test` and later `local-check status JOBID`. See the [worker reference](../Windows-Worker/README.md) for suites, results and offline behavior. If the worker is unavailable, leave the request queued.

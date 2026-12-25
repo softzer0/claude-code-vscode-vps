@@ -19,6 +19,45 @@ with patch.object(sys, "path", [p for p in sys.path if Path(p).resolve() != HERE
 
 @unittest.skipUnless(sys.platform=='linux' and shutil.which('git'),'Linux and git required')
 class QueueTest(unittest.TestCase):
+    def test_linux_scheduler_memory_and_slots(self):
+        # Exercise the actual installed files with simulated Podman and SSH.
+        import runpy
+        src=HERE.parent
+        install=runpy.run_path(str(src/'Linux-Worker/install.py'))['install']
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=Path(tmp)/'worker'
+            install(src,dest,'example','sample','example/demo','npm',4096)
+            program="""
+import sys
+from unittest.mock import patch
+sys.path.insert(0,sys.argv[1])
+import worker as w
+r=w.r
+plan=r.MemoryPlan()
+with patch.object(w.os,'sched_getaffinity',return_value=set(range(8))):assert w.slots()==3
+with patch.object(w.os,'sched_getaffinity',return_value={0,1}):assert w.slots()==1
+job=dict(project='sample',suite='test',id='a'*16)
+row=plan.start(job,'opscheck-'+'a'*14)
+assert row['estimate']==4096
+with patch.object(r,'dc',return_value=row['name']+'-js 1.0GiB / 4GiB'):
+    plan.refresh([row],force=True)
+with patch.object(w,'capacity',return_value=('ready',5000)):
+    assert w.available(plan,[row])==('ready',1928)
+assert row['used']==row['peak']==1024
+for i in range(2):
+    row['id']=str(i)*16
+    folder=r.state/row['id']
+    folder.mkdir()
+    (folder/'result.json').write_text('{"status":"passed"}')
+    plan.record(row)
+new=r.MemoryPlan()
+assert new.predict(job)==2048
+assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['test']==2048
+assert new.predict(dict(job,sizeHint='small'))==2048
+assert new.predict(dict(job,sizeHint='large'))==2560
+"""
+            subprocess.run([sys.executable,'-I','-B','-c',program,str(dest)],check=True,timeout=20)
+
     def test_claim_race_and_inbox(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -57,7 +96,10 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(call('run'),'local-check run rust FILE')
             call('run','rust','../untrusted',ok=False)
             call('run','rust','demo.rs','--priority','101',ok=False)
-            receipt=call('run','rust','demo.rs','--priority','70','--wake')
+            call('run','rust','demo.rs','--size','tiny',ok=False)
+            receipt=call('run','rust','demo.rs','--priority','70','--size','small','--wake')
+            self.assertIn('size=small',receipt)
+            self.assertIn('size=small',call('queue'))
             key=receipt.split()[0]
             self.assertIn(sha,receipt)
             self.assertIn('priority=70',call('queue'))

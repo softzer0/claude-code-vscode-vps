@@ -9,6 +9,7 @@ import secrets
 import shlex
 import sys
 import time
+import threading
 
 ROOT=Path(__file__).resolve().parent
 
@@ -90,18 +91,263 @@ def classify(command):
     return max(sizes,key=COSTS.get,default=None)
 
 
+PROFILE=re.compile('[a-f0-9]{32}')
+EXTERNAL=re.compile(r'(?i)(?:^|[^\w])(?:docker|podman|wsl|ssh|kubectl|nerdctl)(?:\.exe)?\b')
+
+
+def container_key(command):
+    # Accept a single literal target. Do not evaluate variables, shell code
+    # or alternate contexts, or attribute managed worker containers twice.
+    if re.search(r'(?i)\b(?:podman|ssh|kubectl|nerdctl|wsl|DOCKER_HOST|DOCKER_CONTEXT)\b',command):return '-'
+    names=set()
+    for part in re.split(r'[;&|\n]',command):
+        if part.strip().startswith('#'):continue
+        tool=re.search(r'(?i)(?:^|\s)docker(?:\.exe)?\s+(?:--context\s+desktop-linux\s+)?(\S+)\s+(.*)',part)
+        if not tool:continue
+        op,tail=tool.groups()
+        if op in ('rm','stop','cp','logs','ps','inspect','wait'):continue
+        if op=='run':match=re.search(r'(?:^|\s)--name[= ]+["\x27]?([a-zA-Z0-9][\w.-]*)["\x27]?(?:\s|$)',tail,re.ASCII)
+        elif op=='exec':
+            match=re.match(r'(?:(?:-i|-t|-it|--interactive|--tty)\s+|(?:-w|-u|-e|--workdir|--user|--env)[= ]\S+\s+)*["\x27]?([a-zA-Z0-9][\w.-]*)["\x27]?\s+',tail,re.ASCII)
+        else:return '-'
+        if not match or match[1].startswith('opscheck-'):return '-'
+        names.add(match[1])
+    if len(names)!=1:return '-'
+    return hashlib.sha256(names.pop().encode()).hexdigest()[:32]
+
+
+def fingerprint(event,command):
+    # Labels and priority are routing metadata, not part of the workload.
+    lines=command.splitlines()
+    while lines and re.match(r'#\s*queue-(?:priority|size):',lines[0].strip()):lines=lines[1:]
+    if not event.get('cwd') or (EXTERNAL.search('\n'.join(lines)) and container_key(command)=='-'):return '-'
+    key=[os.path.normcase(os.path.normpath(event['cwd'])),event['tool_name'],'\n'.join(lines).strip()]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+
+
+def load_peaks(state):
+    path=state/'shell-ram.json'
+    try:
+        if path.resolve()!=path or path.stat().st_size>524288:return {}
+        raw=json.loads(path.read_bytes())
+        if not isinstance(raw,dict):return {}
+        now=int(time.time())
+        return {key:[stamp,rows] for key,(stamp,rows) in raw.items()
+                if PROFILE.fullmatch(key) and type(stamp) is int and 0<=now-stamp<30*86400
+                and type(rows) is list and 1<=len(rows)<=6
+                and all(type(p) is int and 0<p<=1048576 and type(ok) is bool for p,ok in rows)}
+    except (ValueError,OSError,TypeError):return {}
+
+
+def forecast(info,history):
+    default=COSTS[info['size']]
+    _,rows=history.get(info.get('profile'),(0,()))
+    successes=sum(ok for _,ok in rows)
+    hint=info.get("sizeHint")
+    if hint=="large":default=default*5//4
+    if not rows:
+        if hint=="small" and PROFILE.fullmatch(info.get("profile","")):default=default*3//4
+        return default,0
+    peak=max(value for value,_ in rows)
+    padded=peak+max(384,(peak+3)//4)
+    # Lower only on reliable repeats. A spike immediately increases the estimate.
+    floor=max(1024,default*3//8) if successes>=2 else default
+    if hint=="large":floor=default
+    return max(floor,((padded+127)//128)*128),successes
+
+
+def _track_shell(info):
+    # Keep a handle for the exit status. A newly reused PID cannot qualify.
+    handle=api.OpenProcess(0x101000,False,info['pid'])
+    if not handle:return None
+    if birth(info['pid'])==info['birth']:return w.HANDLE(handle)
+    api.CloseHandle(w.HANDLE(handle))
+    return None
+
+
+def _group(info):
+    """Account for shell descendants after a short-lived launcher exits."""
+    if not info.get('waiter') or birth(info['waiter'])!=info['started']:return None
+    children,_=_children()
+    # Only group the shell while the slot helper is still waiting below it.
+    direct=children.get(info['pid'],())
+    if info['waiter'] not in direct and not any(info['waiter'] in children.get(p,()) for p in direct):
+        return None
+    process=api.OpenProcess(0x1101,False,info['pid'])
+    if not process:return None
+    try:
+        if birth(info['pid'])!=info['birth']:return None
+        group=api.CreateJobObjectW(None,None)
+        if not group:return None
+        # Accounting only. No quotas, termination flags, UI limits or callbacks.
+        if api.AssignProcessToJobObject(w.HANDLE(group),w.HANDLE(process)):return w.HANDLE(group)
+        api.CloseHandle(w.HANDLE(group))
+        return None
+    finally:api.CloseHandle(w.HANDLE(process))
+
+
+def _members(group):
+    # JOBOBJECT_BASIC_PROCESS_ID_LIST has two DWORDs followed by ULONG_PTRs.
+    for limit in (128,1024,4096):
+        data=ctypes.create_string_buffer(8+limit*ctypes.sizeof(ctypes.c_size_t))
+        if api.QueryInformationJobObject(group,3,data,len(data),None):
+            assigned,count=(w.DWORD*2).from_buffer(data)
+            if assigned==count and count<=limit:return list((ctypes.c_size_t*count).from_buffer(data,8))
+        elif ctypes.get_last_error()!=234:break
+    return None
+
+
+def _close_job(job):
+    api.CloseHandle(job['handle'])
+    if job.get('group'):api.CloseHandle(job['group'])
+
+
+def _finished(handle):
+    if api.WaitForSingleObject(handle,0)==258:return None
+    code=w.DWORD()
+    return bool(api.GetExitCodeProcess(handle,ctypes.byref(code)) and code.value==0)
+
+
+class ShellHistory:
+    """One sampler per listener. Never infer success from a disappeared ticket."""
+    def __init__(self,state,read_containers=None):
+        self.state=state
+        self.read_containers=read_containers
+        self.probe=threading.Thread(target=self._containers,daemon=True,name='shell-containers')
+        self.history=load_peaks(state)
+        self.jobs={}
+        self.lock=threading.Lock()
+        self.stop=threading.Event()
+        self.thread=threading.Thread(target=self._run,daemon=True,name='shell-memory')
+
+    def __enter__(self):
+        self.thread.start()
+        if self.read_containers:self.probe.start()
+        return self
+
+    def __exit__(self,*args):
+        self.stop.set()
+        self.thread.join()
+        if self.read_containers:self.probe.join(timeout=1)
+
+    def watch(self,path):
+        try:
+            info=json.loads(path.read_bytes())
+            handle=_track_shell(info)
+            if handle:
+                try:group=_group(info)
+                except (OSError,AttributeError,KeyError):group=None
+                with self.lock:
+                    self.jobs[path.stem]=dict(info=info,handle=handle,group=group,peak=0,count=0)
+        except (OSError,ValueError,TypeError,KeyError):pass
+
+    def learn(self,key,peak,ok):
+        if not peak:return
+        now=int(time.time())
+        history={k:v for k,v in self.history.items() if 0<=now-v[0]<30*86400}
+        rows=history.get(key,[0,[]])[1]
+        history.pop(key,None)
+        history[key]=[now,(rows+[[peak,ok]])[-6:]]
+        self.history=dict(list(history.items())[-512:])
+        tmp=self.state/('shell-ram-'+secrets.token_hex(8)+'.tmp')
+        try:
+            with tmp.open('x') as f:json.dump(self.history,f,separators=(',',':'))
+            os.replace(tmp,self.state/'shell-ram.json')
+        finally:tmp.unlink(missing_ok=True)
+
+    def _update_containers(self,rows,now):
+        with self.lock:
+            keys=[j['info'].get('container') for j in self.jobs.values()]
+            for job in self.jobs.values():
+                key=job['info'].get('container')
+                if key not in rows:continue
+                if keys.count(key)!=1:
+                    job['ambiguous']=True
+                    continue
+                used=rows[key]
+                job['vm']=used
+                job['vm_at']=now
+                job['vm_samples']=job.get('vm_samples',0)+int(used>=64)
+                job['peak']=max(job['peak'],used)
+
+    def _containers(self):
+        while not self.stop.wait(1):
+            with self.lock:
+                needed=any(j['info'].get('container') for j in self.jobs.values())
+            if not needed:continue
+            try:self._update_containers(self.read_containers(),time.monotonic())
+            except Exception:pass  # A failed probe must never stall shell admission.
+            self.stop.wait(2)
+
+    @staticmethod
+    def _vm(job):
+        if job.get('ambiguous') or time.monotonic()-job.get('vm_at',-10)>8:return 0
+        return job.get('vm',0)
+
+    def _sample_jobs(self):
+        with self.lock:jobs=list(self.jobs.items())
+        if not jobs:return
+        for _,job in jobs:
+            if job.get('group'):
+                members=_members(job['group'])
+                if members is None:job['info']['unmeasured']=True
+                job['info']['members']=members or []
+        samples=reservations([job['info'] for _,job in jobs],observe=True)
+        for (key,job),(_,used) in zip(jobs,samples):
+            info=job['info']
+            used+=self._vm(job)
+            job['peak']=max(job['peak'],used)
+            job['count']+=int(used>=32)
+            ok=_finished(job['handle'])
+            if ok is None:continue
+            with self.lock:
+                if self.jobs.pop(key,None) is None:continue
+            _close_job(job)
+            if not PROFILE.fullmatch(info.get('profile','')):continue
+            if info.get('container'):
+                if not job.get('ambiguous') and job.get('vm_samples',0)>=2:
+                    self.learn(info['profile'],job['peak'],ok)
+            elif not info.get('external'):
+                self.learn(info['profile'],job['peak'],ok and job['count']>=3 and not info.get('unmeasured'))
+
+    def _run(self):
+        try:
+            while not self.stop.wait(.5):
+                try:self._sample_jobs()
+                except (AttributeError,ValueError,OSError,OverflowError):pass
+        finally:
+            for job in self.jobs.values():_close_job(job)
+
+    def estimate(self,path,info):
+        cost,_=forecast(info,self.history)
+        with self.lock:
+            job=self.jobs.get(path.stem)
+            if job:
+                info['members']=job['info'].get('members',())
+                if job['info'].get('container'):
+                    info['vmMiB']=self._vm(job)
+                    if not info['vmMiB']:cost=max(cost,COSTS[info['size']])
+                elif job['info'].get('external') or job['info'].get('unmeasured'):cost=max(cost,COSTS[info['size']])
+                cost=max(cost,job['peak'])
+        return cost
+
+
 def ticket_options(event,command):
     # Optional first-line directive, identical in Bash and PowerShell. Never
     # copy a command, working directory or raw session identifier to the queue.
-    first=command.splitlines()[0].strip()
-    match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',first,re.ASCII)
-    if not match and re.match(r'#\s*queue-priority:',first):
-        raise ValueError('Use # queue-priority: 0..100 and an optional short label.')
-    rank=match[1] if match else '50'
-    label=(match[2] if match else None) or re.sub('[^a-zA-Z0-9_.-]','_',Path(event.get('cwd') or '.').name)[:48] or 'shell'
+    rank=label=hint=None
+    for line in command.splitlines():
+        line=line.strip()
+        if not re.match(r'#\s*queue-(?:priority|size):',line):break
+        match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',line,re.ASCII)
+        size=re.fullmatch(r'#\s*queue-size:\s*(small|normal|large)',line)
+        if match and rank is None:rank,label=match.groups()
+        elif size and hint is None:hint=size[1]
+        else:raise ValueError('Use # queue-priority: 0..100 [label] and # queue-size: small|normal|large once each.')
+    label=label or re.sub('[^a-zA-Z0-9_.-]','_',Path(event.get('cwd') or '.').name)[:48] or 'shell'
     session=event.get('session_id') or os.environ.get('CLAUDE_CODE_SESSION_ID','')
     source=hashlib.sha256(session.encode()).hexdigest()[:10] if session else '-'
-    return [rank,label,source]
+    return [rank or '50',label,source,fingerprint(event,command),hint or 'normal']
 
 
 def hook(event):
@@ -117,7 +363,7 @@ def hook(event):
     try:options=ticket_options(event,command)
     except ValueError as exc:
         return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(exc)}}
-    args+=options
+    args+=options+[container_key(command)]
     if tool=='Bash':
         # Git Bash forks a short-lived launcher for the helper. The shell's
         # Windows PID survives that launcher and owns the actual check.
@@ -138,6 +384,7 @@ if sys.platform=='win32':
     from ctypes import wintypes as w
     api=ctypes.WinDLL('kernel32',use_last_error=True)
     api.OpenProcess.restype=w.HANDLE
+    api.CreateJobObjectW.restype=w.HANDLE
     api.CreateToolhelp32Snapshot.restype=w.HANDLE
 
     class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
@@ -176,7 +423,7 @@ def birth(pid):
     return _sample(pid,False)[0]
 
 
-def _children():
+def _children(external=None):
     # Reject PIDs born after the snapshot began, even if Windows recycles one.
     if sys.platform!='win32':raise OSError('Windows process data unavailable')
     cutoff=ctypes.c_uint64()
@@ -190,30 +437,36 @@ def _children():
         more=api.Process32FirstW(w.HANDLE(snapshot),ctypes.byref(entry))
         while more:
             children.setdefault(entry.parent,[]).append(entry.pid)
+            if external is not None and EXTERNAL.search(entry.exe):external.add(entry.pid)
             more=api.Process32NextW(w.HANDLE(snapshot),ctypes.byref(entry))
         return children,cutoff.value
     finally:api.CloseHandle(w.HANDLE(snapshot))
 
 
-def reservations(active):
+def reservations(active,observe=False):
     """Pair each forecast with only the private RAM already charged to Windows."""
     if not active:return []
-    fallback=[(COSTS[t['size']],0) for t in active]
+    fallback=[(t.get('estimateMiB',COSTS[t['size']]),0) for t in active]
     try:
-        children,cutoff=_children()
+        external=set()
+        children,cutoff=_children(external) if observe else _children()
         roots={t['pid'] for t in active}
         seen=set()
         result=[]
         for ticket,(cost,_) in zip(active,fallback):
             root=ticket['pid']
             used=0
-            stack=[(root,ticket['birth'])]
+            stack=[(p,ticket['started']) for p in ticket.get('members',()) if p not in roots]
+            stack.append((root,ticket['birth']))
             while stack:
                 pid,earliest=stack.pop()
                 if pid in seen:continue
                 seen.add(pid)
                 opened,resident=_sample(pid)
                 if not opened or not earliest<=opened<=cutoff:continue
+                if observe:
+                    if pid in external:ticket['external']=True
+                    if resident is None:ticket['unmeasured']=True
                 if pid==root:
                     if opened!=ticket['birth']:continue
                     # Exclude pre-existing shell memory and its older children.
@@ -226,13 +479,15 @@ def reservations(active):
                     used+=resident or 0
                 # An inner ticket owns its subtree. Never credit a PID twice.
                 stack.extend((child,opened) for child in children.get(pid,()) if child not in roots)
-            result.append((cost,used//1048576))
+            result.append((cost,used//1048576+ticket.get('vmMiB',0)))
         return result
     except (AttributeError,OSError,OverflowError):
+        if observe:
+            for ticket in active:ticket['unmeasured']=True
         return fallback
 
 
-def tickets(state,now):
+def tickets(state,now,history=None):
     active=[];pending=[]
     root=state/'slots'
     if not root.is_dir() or root.resolve()!=root:return active,pending
@@ -241,6 +496,7 @@ def tickets(state,now):
         try:
             if path.resolve()!=path or path.stat().st_size>512:continue
             info=json.loads(path.read_bytes())
+            for field in ('members','estimateMiB','vmMiB'):info.pop(field,None)
             if info['size'] not in COSTS or not (0<info['pid']<2**32 and info['birth']>0):continue
             created=path.stat().st_mtime
             if (birth(info['pid'])!=info['birth'] or
@@ -248,28 +504,35 @@ def tickets(state,now):
                 path.unlink(missing_ok=True)
                 path.with_suffix('.priority').unlink(missing_ok=True)
                 continue
+            cost=history.estimate(path,info) if history else COSTS[info['size']]
             if path.suffix=='.live':
+                if history:info['estimateMiB']=cost
                 if type(info.get('started')) is not int or type(info.get('waiter')) is not int:
                     # Unknown ticket format still occupies a slot without a RAM discount.
                     info.update(started=2**64,waiter=0,baseline=None)
                 active.append(info)
-            else:pending.append((created,path,COSTS[info['size']]))
+            else:pending.append((created,path,cost))
         except (ValueError,KeyError,TypeError,OSError,OverflowError):continue
     return active,sorted(pending)
 
 
-def grant(pending,free):
+def grant(pending,free,history=None):
     for _,path,cost in pending:
         if free<cost:continue
+        if history:history.watch(path)
         try:path.rename(path.with_suffix('.live'))
-        except OSError:continue
+        except OSError:
+            if history:
+                with history.lock:job=history.jobs.pop(path.stem,None)
+                if job:_close_job(job)
+            continue
         try:path.with_suffix('.priority').unlink(missing_ok=True)
         except OSError:pass
         return True
     return False
 
 
-def wait(size,shell_pid=None,rank='50',label='shell',source='-'):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-'):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -282,9 +545,13 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-'):
     opened,baseline=_sample(pid)
     if (not re.fullmatch(r'100|[1-9]?[0-9]',rank) or not re.fullmatch(r'[\w.-]{1,48}',label,re.ASCII)
             or not re.fullmatch('[0-9a-f]{10}|-',source)):raise SystemExit('Invalid ticket metadata')
+    if (profile!='-' and not PROFILE.fullmatch(profile)) or hint not in ('small','normal','large'):
+        raise SystemExit('Invalid check metadata')
     data={'size':size,'priority':int(rank),'label':label,'sourceSession':source,
+          'profile':profile,'sizeHint':hint,
           'pid':pid,'birth':opened,'baseline':baseline,
           'waiter':os.getpid(),'started':birth(os.getpid())}
+    if PROFILE.fullmatch(container):data['container']=container
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
     tmp=path.with_suffix('.new')
@@ -353,7 +620,8 @@ def queue_guidance(folder,enable):
     wrapper=(ROOT/'Worker.ps1').as_posix().replace("'","''")
     text=("Use priority when the user or orchestrator specifies an order. Default 50, range 0 to 100, higher first. "
           "For a queued Bash or PowerShell test put `# queue-priority: 90 PR-123` on its own first line "
-          "(optional short label). In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
+          "(optional short label). Add a separate leading `# queue-size: small` line for a focused, low-memory check "
+          "or `# queue-size: large` for a heavy build. Omit when uncertain. In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
           "Replace Queue with `Priority -JobId ID -Priority 80` to reorder a waiting job across sessions. "
           "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work.")
     if before.count(start)!=before.count(end) or before.count(start)>1 or before.find(end)<before.find(start):
@@ -400,7 +668,7 @@ def configure(home,enable):
 if __name__=='__main__':
     mode=sys.argv[1]
     if mode=='wait':
-        if len(sys.argv)==7:wait(sys.argv[2],sys.argv[6],*sys.argv[3:6])
+        if len(sys.argv) in (7,9,10):wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
         else:wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
     elif mode=='hook':
         result=hook(json.load(sys.stdin.buffer))

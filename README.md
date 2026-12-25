@@ -38,6 +38,7 @@ The worker pulls committed source over SSH. Your branch can stay local to the de
 
 | Need | Command in the remote checkout |
 | --- | --- |
+| Give a [memory hint](Windows-Worker/README.md#how-the-queue-learns-memory-use) for a focused test or heavy build | `local-check test --size small` or `local-check build --size large` |
 | Set [queue priority](Windows-Worker/README.md#direct-test-order-across-sessions) from 0 to 100 (default 50, higher first) | `local-check test --priority 90` |
 | View and reorder waiting jobs across sessions | `local-check queue` then `local-check priority JOBID 80` |
 | Receive an independent result as soon as it finishes | `local-check build --wake` |

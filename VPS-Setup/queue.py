@@ -50,7 +50,7 @@ def show(j,detail=False):
   age=max(0,int(time.time())-p['time'])
   summary='stage='+p['stage']+' elapsed='+str(p['elapsed'])+'s quiet='+str(p['quiet'])+'s'
   if age>240:summary+=' last-update='+str(age)+'s ago'
- print(j['id'],j['status'],j['project'],j['suite'],j['commit'],j.get('route','windows'),'priority='+str(j.get('priority',50)),summary)
+ print(j['id'],j['status'],j['project'],j['suite'],j['commit'],j.get('route','windows'),'priority='+str(j.get('priority',50)),'size='+j.get('sizeHint','normal'),summary)
  if j.get('failFast'):print('Fail-fast enabled')
  if j['status']=='running' and j.get('alert'):
   print('First failure reported, still running. Use local-check logs '+j['id'])
@@ -69,6 +69,14 @@ def receipt(j):
  show(j)
 cmd=sys.argv[1] if len(sys.argv)>1 else 'status'
 rank=None
+hint='normal'
+if '--size' in sys.argv[2:]:
+ if cmd not in ('test','check','lint','typecheck','build','js','php','incident','layout','run','docker'):stop('Set size when submitting a job.')
+ i=sys.argv.index('--size',2)
+ if i+1>=len(sys.argv) or sys.argv.count('--size')!=1 or sys.argv[i+1] not in ('small','normal','large'):
+  stop('Use --size small|normal|large once.')
+ hint=sys.argv[i+1]
+ del sys.argv[i:i+2]
 if '--priority' in sys.argv[2:]:
  if cmd not in ('test','check','lint','typecheck','build','js','php','incident','layout','run','docker'):stop('Set priority when submitting a job.')
  i=sys.argv.index('--priority',2)
@@ -89,7 +97,7 @@ if cmd in ('queue','priority'):
    waiting=[j for j in jobs() if j['status']=='queued']
    for j in sorted(waiting,key=worker_pool.order):
     print(j['id'],'priority='+str(j.get('priority',50)),j['project'],j['suite'],j['commit'][:10],
-          'session='+j.get('sourceSession','-'),'wait='+str(max(0,int(time.time()-j['created'])))+'s')
+          'size='+j.get('sizeHint','normal'),'session='+j.get('sourceSession','-'),'wait='+str(max(0,int(time.time()-j['created'])))+'s')
    if not waiting:print('Queue empty.')
  sys.exit(0)
 fail_fast=cmd in ('test','check') and '--fail-fast' in sys.argv[2:]
@@ -313,12 +321,14 @@ else:
   for j in queue:
    if (name,sha,cmd)==(j['project'],j['commit'],j['suite']):
     if bool(j.get('failFast'))!=fail_fast:print('Existing job retained its original failure mode.',file=sys.stderr)
+    if hint!='normal' and hint!=j.get('sizeHint','normal'):print('Existing size hint retained.',file=sys.stderr)
     if rank is not None and rank!=j.get('priority',50):
      print('Existing priority retained. Use local-check priority JOBID NUMBER for a queued job.',file=sys.stderr)
     receipt(j);sys.exit(0)
   if len(queue)>=20:stop('Queue full. Cancel unneeded queued jobs.')
   j=dict(id=secrets.token_hex(8),created=int(time.time()),project=name,commit=sha,suite=cmd,folder=str(path),status='queued')
   j['priority']=50 if rank is None else rank
+  j['sizeHint']=hint
   j['submittedNs']=time.time_ns()
   session=os.environ.get('CLAUDE_CODE_SESSION_ID')
   if session:j['sourceSession']=hashlib.sha256(session.encode()).hexdigest()[:10]
