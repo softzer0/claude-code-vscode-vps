@@ -632,20 +632,103 @@ class Worker(unittest.TestCase):
         path.write_text('--- test ---\n❯ example.test.ts (2 tests | 1 failed)\n × message 4ms\n',encoding='utf8')
         self.assertIn(reports.TEST_ROW+'example.test.ts > message',reports.extract(path,'test'))
 
-    def test_probe_retries_only_a_timeout_and_rechecks_admission(self):
+    def test_background_probe_single_flight_and_fresh_admission(self):
+        import threading
         engine=runner.EngineHealth()
-        with patch.object(runner.time,'monotonic',return_value=10),patch.object(runner,'dc',
-              side_effect=[subprocess.TimeoutExpired('docker',18),'docker-desktop']) as run:
-            self.assertTrue(engine.ready())
-            self.assertTrue(engine.ready(admission=True))
-            self.assertEqual(run.call_count,2)
-        with patch.object(runner.time,'monotonic',return_value=21),patch.object(runner,'dc',return_value='other') as run:
-            self.assertTrue(engine.ready())
+        started,release=threading.Event(),threading.Event()
+        def slow():
+            started.set()
+            release.wait(3)
+            return 12
+        with patch.object(engine,'probe',side_effect=slow) as probe:
+            try:
+                engine.refresh()
+                self.assertTrue(started.wait(1))
+                self.assertTrue(engine.thread.is_alive())
+                self.assertFalse(engine.ready())
+                engine.refresh(force=True)
+                self.assertEqual(probe.call_count,1)
+            finally:
+                release.set()
+                engine.thread.join(4)
+        self.assertTrue(engine.ready(admission=True))
+        self.assertEqual(engine.cores(),12)
+        engine.sample=(runner.time.monotonic()-10,12)
+        self.assertTrue(engine.ready())
+        with patch.object(engine,'probe',side_effect=subprocess.TimeoutExpired('probe',6)):
             self.assertFalse(engine.ready(admission=True))
-            self.assertEqual(run.call_count,1)
-        with patch.object(runner,'dc',side_effect=subprocess.TimeoutExpired('docker',25)) as run:
-            self.assertFalse(engine.ready())
-            self.assertEqual(run.call_count,2)
+        self.assertIsNone(engine.cores())
+
+    def test_probe_checks_context_identity_and_does_not_enumerate_plugins(self):
+        import engine_probe
+        engine=runner.EngineHealth()
+        with patch.object(runner,'get',side_effect=[engine_probe.ENDPOINT,'["docker-desktop","linux",12]']) as calls:
+            self.assertEqual(engine.probe(),12)
+            self.assertEqual(calls.call_args.args[0][1:4],['-I','-B','-S'])
+            self.assertTrue(calls.call_args.args[0][-1].endswith('engine_probe.py'))
+            self.assertEqual(calls.call_args.kwargs['timeout'],6)
+        for response in ['["other","linux",8]','["docker-desktop","windows",4]',
+                         '["docker-desktop","linux",true]','{}']:
+            with patch.object(runner,'get',return_value=response),self.assertRaises(ValueError):
+                engine.probe()
+        with patch.object(runner,'get',return_value='tcp://remote'),self.assertRaises(ValueError):
+            runner.EngineHealth().probe()
+        with patch.object(runner,'get',return_value='npipe:////./pipe/alternative'), \
+             patch.object(runner,'dc',return_value='["docker-desktop","linux",4]'):
+            self.assertEqual(runner.EngineHealth().probe(),4)
+
+    def test_listener_pulse_is_not_a_grant_or_capacity_sample(self):
+        import local_slots as slots
+        monitor=runner.ListenerMonitor()
+        path=self.root/('a'*32+'.wait')
+        path.write_text('{}')
+        now=runner.time.time()
+        beat=self.root/'status.json'
+        data=dict(pid=os.getpid(),localQueue=True,listenerId=monitor.token,time=int(now-210))
+        runner.publish_status(data)
+        os.utime(beat,(now-210,now-210))
+        monitor.progress-=210
+        monitor.operation=('SSH poll',monitor.progress)
+        monitor.write()
+        self.assertIn('operation=SSH poll',(self.root/'worker.log').read_text())
+        self.assertEqual(json.loads(beat.read_text()),data)
+        self.assertTrue(slots.recovering(beat,now+1))
+        def grant(_):
+            self.assertTrue(path.exists())
+            path.rename(path.with_suffix('.live'))
+        with patch.object(slots.time,'sleep',side_effect=grant) as delay:
+            slots.await_grant(path,beat)
+            self.assertEqual(delay.call_count,1)
+        side=self.root/'listener.json'
+        pulse=json.loads(side.read_text())
+        for change in [dict(pid=-1),dict(listenerId='old'),dict(time=now-60),
+                       dict(dispatchAge=600),dict(dispatchAge=-1)]:
+            side.write_text(json.dumps({**pulse,**change}))
+            self.assertFalse(slots.recovering(beat,now+1))
+        side.write_text('invalid')
+        self.assertFalse(slots.recovering(beat,now))
+        monitor.progress=runner.time.monotonic()
+        monitor.write()
+        self.assertIn('Dispatcher recovered',(self.root/'worker.log').read_text())
+        runner.publish_status({**data,'time':int(now-605)})
+        self.assertFalse(slots.recovering(beat,now+1))
+
+    def test_monitor_survives_a_blocked_dispatcher_and_stops_on_exit(self):
+        import threading
+        saved=runner.publish_status
+        published=threading.Event()
+        def observe(pulse,stem='status'):
+            saved(pulse,stem)
+            if stem=='listener' and pulse['operation']=='SSH poll':
+                published.set()
+        with patch.object(runner,'publish_status',side_effect=observe):
+            with runner.ListenerMonitor() as monitor:
+                monitor.phase('SSH poll')
+                self.assertTrue(published.wait(8))
+                self.assertTrue((self.root/'listener.json').exists())
+                self.assertFalse((self.root/'status.json').exists())
+        self.assertFalse((self.root/'listener.json').exists())
+        self.assertFalse(monitor.thread.is_alive())
 
     def test_timeout_rechecks_progress_and_has_ceiling(self):
         w=runner.Watch(0,0,10800,12600)

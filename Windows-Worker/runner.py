@@ -397,7 +397,7 @@ class CpuPlan:
   if count*2>cores-reserve or free<RAM_TARGET or (busy is not None and busy>=.85):return 1
   if busy is not None and busy<.70 and free>=RAM_TARGET+512:return 2
   return prior
- def refresh(self,entries,free,unknown=0):
+ def refresh(self,entries,free,unknown=0,engine_cores=None):
   now=time.monotonic()
   if now<self.next:return
   self.next=now+25
@@ -407,7 +407,8 @@ class CpuPlan:
   try:
    host=len(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else os.cpu_count() or 1
    busy=self.utilization(host)
-   if P(docker[0]).name=='podman':
+   if engine_cores is not None:engine=engine_cores
+   elif P(docker[0]).name=='podman':
     engine=int(json.loads(dc('info','--format','json',timeout=5))['host']['cpus'])
    else:engine=int(dc('info','--format','{{.NCPU}}',timeout=5))
    cores=min(host,engine)
@@ -874,37 +875,132 @@ def local_job(name,suite):
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
 class EngineHealth:
- # A slow Docker CLI must not block lease renewals indefinitely. Only a
- # successful probe can authorize dispatch. Never start or restart Docker.
+ # Keep at most one probe in flight. A slow CLI or a wedged pipe can deny
+ # Docker admission, but cannot stop the listener or native ticket grants.
  def __init__(self):
-  self.ok_at=None
- def ready(self,admission=False):
+  self.sample=None
+  self.endpoint=None
+  self.next_probe=0
+  self.thread=None
+  self.started=0
+  self.last_failure=None
+
+ def probe(self):
+  import engine_probe
   now=time.monotonic()
-  if self.ok_at is not None and now-self.ok_at<(5 if admission else 30):return True
-  for timeout in (18,25):
-   try:
-    name=dc('info','--format','{{.Name}}',timeout=timeout)
-   except sp.TimeoutExpired:
-    continue
-   except (OSError,sp.SubprocessError):
-    break
-   if name=='docker-desktop':
-    self.ok_at=time.monotonic()
-    return True
-   break
-  self.ok_at=None
-  return False
+  if self.endpoint is None or now-self.endpoint[0]>=300:
+   endpoint=get(['docker.exe','context','inspect','desktop-linux','--format','{{.Endpoints.docker.Host}}'],timeout=20)
+   if not endpoint.startswith('npipe:////./pipe/'):raise ValueError('Expected a local Docker context')
+   self.endpoint=(now,endpoint)
+  if self.endpoint[1]==engine_probe.ENDPOINT:
+   # The isolated child never launches CLI plugins and can be timed out
+   # even if the Windows pipe blocks inside a system call.
+   raw=get([sys.executable,'-I','-B','-S',str(base/'engine_probe.py')],timeout=6)
+  else:
+   # Other local Desktop pipe names retain the CLI compatibility path.
+   raw=dc('info','--format','[{{json .Name}},{{json .OSType}},{{json .NCPU}}]',timeout=12)
+  name,platform,cores=json.loads(raw)
+  if name!='docker-desktop' or platform!='linux' or type(cores)!=int or cores<1:
+   raise ValueError('Unexpected Docker Desktop engine')
+  return cores
+
+ def _update(self):
+  try:
+   cores=self.probe()
+  except Exception as exc:
+   self.sample=None
+   self.endpoint=None
+   now=time.monotonic()
+   if self.last_failure is None or now-self.last_failure>120:
+    self.last_failure=now
+    log('Docker health probe failed: '+type(exc).__name__)
+  else:
+   self.sample=(time.monotonic(),cores)
+   if self.last_failure is not None:
+    self.last_failure=None
+    log('Docker health probe recovered')
+  finally:
+   elapsed=time.monotonic()-self.started
+   if elapsed>=10:log('Slow Docker health probe seconds='+str(int(elapsed)))
+
+ def refresh(self,force=False):
+  now=time.monotonic()
+  if self.thread and self.thread.is_alive():return
+  if now<self.next_probe and not force:return
+  self.started=now
+  self.next_probe=now+20
+  self.thread=threading.Thread(target=self._update,name='docker-health',daemon=True)
+  self.thread.start()
+
+ def cores(self,max_age=30):
+  sample=self.sample
+  if sample and 0<=time.monotonic()-sample[0]<max_age:return sample[1]
+  return None
+
+ def ready(self,admission=False):
+  if not admission:return self.cores() is not None
+  if self.cores(5) is None:
+   self.refresh(force=True)
+   self.thread.join(6)
+  return self.cores(5) is not None
 
 
-DISPATCH_VERSION=16
+class ListenerMonitor:
+ # Only a successful dispatcher iteration can refresh status.json. This
+ # separate pulse is proof of life, never a capacity sample or a grant.
+ def __init__(self):
+  self.token=secrets.token_hex(16)
+  self.stopped=threading.Event()
+  self.progress=time.monotonic()
+  self.operation=('starting',self.progress)
+  self.warning=None
+  self.thread=threading.Thread(target=self._run,name='listener-pulse',daemon=True)
+
+ def phase(self,name):
+  self.operation=(name,time.monotonic())
+
+ def beat(self):
+  name,start=self.operation
+  now=time.monotonic()
+  return dict(pid=os.getpid(),listenerId=self.token,time=int(time.time()),
+              operation=name,operationSeconds=max(0,int(now-start)),
+              dispatchAge=max(0,int(now-self.progress)))
+
+ def write(self):
+  pulse=self.beat()
+  publish_status(pulse,'listener')
+  if self.warning is None and pulse['dispatchAge']>=30:
+   self.warning=pulse['operation']
+   log('Dispatcher delayed operation='+self.warning+' seconds='+str(pulse['dispatchAge']))
+  elif self.warning and pulse['dispatchAge']<30:
+   log('Dispatcher recovered after '+self.warning)
+   self.warning=None
+
+ def _run(self):
+  while not self.stopped.wait(5):
+   try:self.write()
+   except OSError:pass  # Never advertise a heartbeat we could not save.
+
+ def __enter__(self):
+  self.write()
+  self.thread.start()
+  return self
+
+ def __exit__(self,*args):
+  self.stopped.set()
+  self.thread.join()
+  (state/'listener.json').unlink(missing_ok=True)
+
+
+DISPATCH_VERSION=17
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
-def publish_status(snapshot):
- tmp=state/'status.tmp'
+def publish_status(snapshot,stem='status'):
+ tmp=state/(stem+'.tmp')
  tmp.write_text(json.dumps(snapshot))
  for attempt in range(6):
   try:
-   os.replace(tmp,state/'status.json')
+   os.replace(tmp,state/(stem+'.json'))
    return
   except PermissionError:
    if attempt==5:raise
@@ -948,12 +1044,13 @@ def serve(launch_id=None):
  # Keep the legacy stop marker in place until the old executor finishes.
  (state/STOP_MARKER).unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
- # Keep slow Docker removal retries off the queue and heartbeat thread.
+ # Keep slow Docker removal retries off the dispatcher.
  sweep=None
- with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor:
+ with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor:
   jobs={};index=0;laststart=0;offer_remote=False;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
    try:
+    monitor.phase('configuration')
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
     current=json.loads((base/'projects.json').read_text(encoding='utf8'))
@@ -962,6 +1059,8 @@ def serve(launch_id=None):
      for key in set(projects)-set(current):del projects[key]
     hosts=['local']+list(dict.fromkeys(config['hosts']))
     limit=min(6,max(1,int(config.get('maxJobs',3))))
+    if len(hosts)>1 or active:engine.refresh()
+    monitor.phase('job accounting')
     ram=mem()
     draining=[k for k in draining if not (state/k/'result.json').exists()]
     live=draining+[j.j['id'] for j in jobs.values()]
@@ -979,11 +1078,15 @@ def serve(launch_id=None):
      lastcleanup=time.monotonic()
      candidates=frozenset(p for p in state.iterdir() if p.name not in live)
      sweep=janitor.submit(housekeeping,tuple(live),candidates)
+    monitor.phase('native tickets')
     plan.native,pending=local_slots.tickets(state,time.time())
     busy=len(live)+len(plan.native)
+    monitor.phase('Docker memory stats')
     plan.refresh(active.values())
     ram=mem()
-    cpu.refresh(active.values(),ram,busy-len(active))
+    monitor.phase('Docker CPU update')
+    cpu.refresh(active.values(),ram,busy-len(active),engine.cores() or 1)
+    monitor.phase('capacity calculation')
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
@@ -996,10 +1099,16 @@ def serve(launch_id=None):
                     nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
                     nativeGrowthMiB=growth_budget(plan.native_samples)[1])
     if launch_id:snapshot['launchId']=launch_id
+    snapshot['listenerId']=monitor.token
+    snapshot['dockerReady']=engine.ready()
+    monitor.phase('status publication')
     publish_status(snapshot)
+    monitor.progress=time.monotonic()
     if time.time()>=nextflush:
      nextflush=time.time()+30
+     monitor.phase('result delivery')
      peer.flush(sys.modules[__name__],hosts,live)
+    monitor.phase('local dispatch')
     ready=busy<limit and time.time()-laststart>=12 and not stage_busy()
     index=(index+1)%len(hosts);h=hosts[index];j=None
     if h=='local':
@@ -1031,11 +1140,13 @@ def serve(launch_id=None):
       if claim and free<128:status='memory'
       if status=='ready' and not engine.ready():status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
+      monitor.phase('SSH poll')
       j=peer.poll(sys.modules[__name__],h,'windows',status,busy,limit,free,renew,plan=plan)
      except Exception:
       if time.time()-lastfailure.get(h,0)>300:log(h+' unavailable');lastfailure[h]=time.time()
       nextpoll[h]=time.time()+60
     if not j:time.sleep(2);continue
+    monitor.phase('claim validation')
     if not valid(j) or j.get('host')!=h:raise ValueError()
     folder=state/j['id']
     if folder.exists():
@@ -1048,12 +1159,16 @@ def serve(launch_id=None):
      if h!='local':rpc(j,'_release')
      time.sleep(10);continue
     try:
-     if not engine.ready(admission=True) or not plan.can_start(j,list(active.values()),len(live)-len(active)):
+     monitor.phase('Docker admission')
+     healthy=engine.ready(admission=True)
+     if healthy:monitor.phase('container memory check')
+     if not healthy or not plan.can_start(j,list(active.values()),len(live)-len(active)):
       if h!='local':rpc(j,'_release')
       time.sleep(10);continue
     except Exception:
      if h!='local':rpc(j,'_release')
      log('Docker Desktop unavailable');time.sleep(20);continue
+    monitor.phase('job preparation')
     if folder.exists() and not prepare_retry(j,folder):continue
     if h=='local':selected.unlink();offer_remote=True
     job=Job(j);active[j['id']]=plan.start(j,job.name)
@@ -1088,7 +1203,13 @@ if __name__=='__main__':
   t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'])
  elif op=='status':
   if (state/'status.json').exists():
-   status=json.loads((state/'status.json').read_text());print(json.dumps(status))
+   status=json.loads((state/'status.json').read_text())
+   try:
+    pulse=json.loads((state/'listener.json').read_bytes())
+    if pulse['listenerId']==status['listenerId'] and pulse['pid']==status['pid']:
+     status['listener']=pulse
+   except (OSError,ValueError,KeyError):pass
+   print(json.dumps(status))
    for key in status.get('active',[]):
     if not re.fullmatch('[0-9a-f]{16}',key):continue
     p=state/key/'progress.json'

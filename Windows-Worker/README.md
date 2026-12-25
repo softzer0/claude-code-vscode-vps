@@ -77,9 +77,13 @@ Local commands still run in the original shell with its permissions and unsaved-
 
 Windows already counts memory in use when reporting available RAM. The queue allows for only the remaining growth of a local check. It measures the shell's increase in private resident memory and the private RAM of its new child processes. Worker.ps1 Status shows the totals in `nativeMeasuredMiB` and `nativeGrowthMiB`. For example, a 3,072 MiB estimate with 1,024 MiB measured leaves 2,048 MiB of potential growth. Unmeasurable processes and memory inside a manually launched Docker VM receive no discount.
 
-Start the listener before using this hook. A live shell can wait for capacity as long as the listener keeps sending heartbeats. There is no two-hour queue deadline. The worker tolerates transient heartbeat file errors and stops waiting after 150 seconds without a fresh heartbeat. Closing a session or cancelling the tool can still stop a waiting command. Claude's own tool limits still apply. Managed job execution timers start when the job is dispatched.
+Start the listener before using this hook. A live shell can wait for capacity as long as the listener keeps sending heartbeats. There is no two-hour queue deadline. After 150 seconds without a scheduler update, the hook checks the independent five-second listener heartbeat. It keeps the ticket only when the heartbeat is less than 30 seconds old, belongs to the same process and launch, and the scheduler has been stalled for less than ten minutes. These limits apply to missing progress. Normal waits for a free slot have no deadline. Closing a session or cancelling the tool can still stop a waiting command. Claude's own tool limits still apply. Managed job execution timers start when the job is dispatched.
 
-Check nativeActive, nativeWaiting and oldestNativeSeconds in Worker.ps1 Status. Start a new Claude session if an existing session has not loaded the hook.
+Check `nativeActive`, `nativeWaiting` and `oldestNativeSeconds` in `Worker.ps1 Status`. Start a new Claude session if an existing session has not loaded the hook.
+
+The top-level `time` is the last scheduler sample. `listener.time` comes from a separate thread. Look at `listener.operation`, `listener.operationSeconds` and `listener.dispatchAge` to track a delay. The worker logs stalls of 30 seconds or more and their recovery in `state/worker.log`. Only the scheduler can grant a ticket. A fresh listener heartbeat cannot authorize a preview or a build using stale capacity data.
+
+Docker health checks run in the background. The default local Desktop Linux pipe uses a bounded read-only engine query in an isolated Python process. Other local Desktop pipes use the CLI. `dockerReady` can be false briefly during startup. A managed job needs a successful probe within five seconds of its admission check. Slow Docker probes leave the local shell queue available. The listener never restarts Docker.
 
 ## Add a repository
 

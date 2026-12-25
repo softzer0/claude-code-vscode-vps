@@ -255,6 +255,21 @@ def wait(size,shell_pid=None):
     finally:path.unlink(missing_ok=True)
 
 
+def recovering(heartbeat,now):
+    # Sidecar health can extend a wait, but only the dispatcher can grant it.
+    # Ignore a stale file left by another launch, even after Windows reuses a PID.
+    try:
+        status=json.loads(heartbeat.read_bytes())
+        pulse=json.loads(heartbeat.with_name('listener.json').read_bytes())
+        token=status['listenerId']
+        return (status['localQueue'] is True and isinstance(token,str) and TICKET.fullmatch(token)
+                and pulse['listenerId']==token and pulse['pid']==status['pid']
+                and 0<=now-pulse['time']<30 and 0<=pulse['dispatchAge']<600
+                and 0<=now-status['time']<600)
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
 def await_grant(path,heartbeat):
     # No capacity deadline. The live shell and waiter own this ticket.
     # Job execution limits start after admission. A dead listener still fails closed.
@@ -276,8 +291,11 @@ def await_grant(path,heartbeat):
             age=151
         if live.is_file():return
         if age>150:
-            raise SystemExit('Windows worker heartbeat lost. Check Worker.ps1 Status. The command did not run.')
-        last_good=time.monotonic()-max(0,age)
+            if not recovering(heartbeat,time.time()):
+                if live.is_file():return
+                raise SystemExit('Windows worker heartbeat lost or dispatcher stalled. Check Worker.ps1 Status. The command did not run.')
+        else:
+            last_good=time.monotonic()-max(0,age)
         if not path.is_file() and not live.is_file():
             raise SystemExit('Local queue ticket removed. The command did not run.')
         time.sleep(1)
