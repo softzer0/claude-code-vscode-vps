@@ -124,6 +124,102 @@ class Usage(unittest.TestCase):
             os.environ["CLAUDE_CODE_SESSION_ID"] = ""
             self.assertEqual(usage.active_sessions(self.home, NOW+1900), 2)
 
+    def quiet_session(self, pid=101, start=100):
+        root = self.home / ".claude/sessions"
+        root.mkdir(parents=True, exist_ok=True)
+        sid = f"{pid:036x}"
+        (root / f"{pid}.json").write_text(json.dumps(dict(
+            sessionId=sid, pid=pid, procStart=start, status="idle", updatedAt=(NOW-7200)*1000,
+            kind="interactive", entrypoint="claude-vscode")))
+        return sid
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch.object(usage, "WIN", True)
+    @patch.object(usage, "live_process", new=lambda pid, start: start == 100)
+    def test_windows_running_and_waiting_tickets_keep_one_share(self):
+        sid = self.quiet_session()
+        self.quiet_session(102)
+        script = self.home / "worker folder/local_slots.py"
+        slots = script.parent / "state/slots"
+        slots.mkdir(parents=True)
+        script.touch()
+        hook = {"command": f'python -I -B -S "{script.as_posix()}" hook'}
+        settings = {"hooks": {"PreToolUse": [{"hooks": [{"command": None}, hook]}]}}
+        (self.home / ".claude/settings.json").write_text(json.dumps(settings))
+        ticket = dict(sourceSession=usage.session_key(sid), pid=7, birth=100, waiter=8, started=100)
+        waiting = slots / ("a"*32 + ".wait")
+        running = slots / ("b"*32 + ".live")
+        waiting.write_text(json.dumps(ticket))
+        self.assertEqual(usage.activity(self.home, NOW), {sid: "worker"})
+        running.write_text(json.dumps(ticket))
+        self.assertEqual(usage.active_sessions(self.home, NOW), 1)
+        waiting.write_text(json.dumps(dict(ticket, started=99)))
+        self.assertEqual(usage.activity(self.home, NOW), {sid: "worker"})
+        running.write_text(json.dumps(dict(ticket, birth=99)))
+        self.assertFalse(usage.activity(self.home, NOW))
+        running.write_text(json.dumps(ticket))
+        self.quiet_session(start=99)
+        self.assertFalse(usage.activity(self.home, NOW))
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch.object(usage, "WIN", False)
+    @patch.object(usage, "live_process", new=lambda pid, start: True)
+    def test_vps_counts_only_current_subscriptions(self):
+        sid = self.quiet_session()
+        self.quiet_session(102)
+        root = self.home / ".local/state/claude-checks"
+        folder = root / "notifications" / usage.hashlib.sha256(sid.encode()).hexdigest()
+        jid, commit = "1"*16, "a"*40
+        for bucket in ("batch", "records"):
+            (folder / bucket).mkdir(parents=True)
+            (folder / bucket / jid).write_text(commit + "\nwake")
+        path = root / (jid + ".json")
+        for status, expires, expected in [("queued", 0, 1), ("running", NOW+5, 1),
+                                           ("running", NOW, 0), ("passed", 0, 0), ("failed", 0, 0)]:
+            path.write_text(json.dumps(dict(id=jid, commit=commit, status=status, expires=expires)))
+            self.assertEqual(usage.active_sessions(self.home, NOW), expected)
+        path.write_text(json.dumps(dict(id=jid, commit="b"*40, status="queued")))
+        self.assertFalse(usage.activity(self.home, NOW))
+        path.write_text("{")
+        self.assertFalse(usage.activity(self.home, NOW))
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch.object(usage, "live_process", new=lambda pid, start: start == 100)
+    def test_idle_watcher_grace_and_resumed_work(self):
+        sid = self.quiet_session()
+        path = self.home / ".claude/projects/example" / (sid + ".jsonl")
+        path.parent.mkdir(parents=True)
+        def event(kind, when):
+            with path.open("a") as stream:
+                stream.write(json.dumps(dict(type=kind, timestamp=window(1, when)["resets_at"])) + "\n")
+            os.utime(path, (NOW + when, NOW + when))
+
+        event("assistant", -1800)
+        self.assertEqual(usage.activity(self.home, NOW-1), {sid: "recent"})
+        # Monitor progress can touch the transcript without a conversation turn.
+        event("progress", 0)
+        self.assertEqual(usage.activity(self.home, NOW), {})
+        event("assistant", 1)
+        self.assertEqual(usage.activity(self.home, NOW+1), {sid: "recent"})
+        self.assertEqual(usage.activity(self.home, NOW+1801), {})
+        record = self.home / ".claude/sessions/101.json"
+        data = json.loads(record.read_bytes())
+        record.write_text(json.dumps(dict(data, status="busy")))
+        self.assertEqual(usage.activity(self.home, NOW+1801), {sid: "busy"})
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch.object(usage, "live_process", new=lambda pid, start: start == 100)
+    def test_activity_report_is_offline_and_omits_idle_sessions(self):
+        self.quiet_session()
+        sid = self.quiet_session(102)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": sid}), \
+                patch.object(Path, "home", return_value=self.home), patch.object(usage, "snapshot") as query, \
+                patch("sys.argv", ["claude-usage", "--activity"]), patch("builtins.print") as output:
+            usage.main()
+            output.assert_any_call("1 active here")
+            output.assert_any_call(usage.session_key(sid), "caller")
+            query.assert_not_called()
+
     def test_pacing_switch_precedes_any_query(self):
         with patch.object(Path, "home", return_value=self.home), patch.dict(os.environ, {}, clear=True), \
                 patch.object(usage, "snapshot", return_value=({}, None)) as snapshot, \

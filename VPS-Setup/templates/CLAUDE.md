@@ -39,7 +39,7 @@ If SessionStart or the helper reports pacing disabled, skip this entire section,
 
 Use `claude-usage` at start, resume or wake unless SessionStart supplied a fresh reading. Recheck before a large task or delegation, after a reset, and about every 15 minutes during sustained work. Avoid polling. Both the five-hour and seven-day percentages are **remaining** across all sessions on this account. Compare both with the time until their UTC resets and follow the tighter constraint.
 
-Budget only your equal share of **each** remaining window across active sessions here. Recheck when another session starts or finishes. The helper counts a live busy parent and its agents once, with 30 minutes of grace after recent messages. Its shares are planning estimates, never a fresh allowance on every call. Account for any known activity on other machines separately.
+Budget only your equal share of **each** remaining window across active sessions here. Recheck when another session starts or finishes. The helper counts each live parent and its agents once. Busy sessions count throughout a stall. After 30 minutes without messages, an idle session keeps its share only while waiting on a queued or running check. A GitHub watcher alone takes no share. Recheck both windows when work resumes. Its shares are planning estimates, never a fresh allowance on every call. Account for any known activity on other machines separately.
 
 - Normal means continue the approved plan within the existing resource limits.
 - Conserve means focus on one priority at a time, keep context and replies short, avoid parallel agents and batch worker results.

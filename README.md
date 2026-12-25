@@ -16,7 +16,7 @@ This is an independent project. The scripts provision a development account and 
 
 ### Usage pacing
 
-**Enabled by default on the VPS.** Run `claude-usage` in the remote terminal to see the five-hour and weekly balances, UTC reset times and suggested pace. Claude uses the tighter of the two budgets and shares it across active sessions on that machine. Live busy sessions count throughout a stall. Recently active sessions keep their share for 30 minutes. These estimates guide Claude's work without enforcing a quota.
+**Enabled by default on the VPS.** Run `claude-usage` in the remote terminal to see the five-hour and weekly balances, UTC reset times and suggested pace. Claude uses the tighter of the two budgets and shares it across active sessions on that machine. Live busy sessions count throughout a stall. Quiet sessions keep their share for 30 minutes after a message, or longer while waiting on a queued or running check. A passive GitHub watcher does not extend that period. Use `claude-usage --activity` to see which sessions count and why. These estimates guide Claude's work without enforcing a quota.
 
 Run `claude-usage --disable-pacing` to stop the checks and guidance for your VPS login. Run `claude-usage --enable-pacing` to turn them back on. The setting survives upgrades and leaves ClaudeWake and resource safeguards unchanged. See [how usage is measured](VPS-Setup/README.md#claude-plan-usage).
 

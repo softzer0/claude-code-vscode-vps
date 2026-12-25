@@ -3,11 +3,13 @@
 import argparse
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -71,11 +73,104 @@ def recent_message(path, now):
     return False
 
 
-def active_sessions(home, now):
+def session_key(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:10]
+
+
+def worker_states(home):
+    """Find the registered shell hook without executing settings or hook commands."""
+    try:
+        data = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8-sig"))
+        for rule in data.get("hooks", {}).get("PreToolUse", []):
+            if not isinstance(rule, dict):
+                continue
+            for hook in rule.get("hooks", []):
+                if not isinstance(hook, dict):
+                    continue
+                try:
+                    command = hook.get("command")
+                    if not isinstance(command, str) or "local_slots.py" not in command:
+                        continue
+                    args = shlex.split(command)
+                except (TypeError, ValueError):
+                    continue
+                if len(args) != 6 or args[1:4] != ["-I", "-B", "-S"] or args[-1] != "hook":
+                    continue
+                script = Path(args[-2])
+                if script.name != "local_slots.py" or not script.is_absolute() or str(script).startswith("\\\\"):
+                    continue
+                if script.is_file() and not script.is_symlink():
+                    # A registered worker may have moved its state to a different drive.
+                    yield (script.parent / "state").resolve()
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError):
+        return
+
+
+def shell_pending(home, wanted):
+    result = set()
+    for state in worker_states(home):
+        slots = state / "slots"
+        if slots.is_symlink():
+            continue
+        for path in slots.glob("*"):
+            if not re.fullmatch(r"[a-f0-9]{32}\.(?:wait|live)", path.name):
+                continue
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 512:
+                    continue
+                ticket = json.loads(path.read_bytes())
+                sid = wanted.get(ticket.get("sourceSession"))
+                if not sid or not live_process(ticket["pid"], ticket["birth"]):
+                    continue
+                if path.suffix == ".live" or live_process(ticket["waiter"], ticket["started"]):
+                    result.add(sid)
+            except (OSError, AttributeError, ValueError, KeyError, TypeError):
+                continue
+    return result
+
+
+def relay_pending(home, sid, now):
+    # Match subscriptions, including followed jobs, to their original commit.
+    digest = hashlib.sha256(sid.encode()).hexdigest()
+    for root in (home / ".local/state").glob("*-checks"):
+        folder = root / "notifications" / digest
+        try:
+            if folder.resolve() != folder:
+                continue
+        except (OSError, RuntimeError):
+            continue
+        for bucket in ("records", "batch"):
+            directory = folder / bucket
+            if directory.is_symlink():
+                continue
+            for item in directory.glob("*"):
+                if not re.fullmatch("[a-f0-9]{16}", item.name):
+                    continue
+                try:
+                    path = root / (item.name + ".json")
+                    if item.is_symlink() or path.is_symlink() or item.stat().st_size > 128 or path.stat().st_size > 65536:
+                        continue
+                    if not item.is_file() or not path.is_file():
+                        continue
+                    commit, _, mode = item.read_text().partition("\n")
+                    if mode not in ("", "wake"):
+                        continue
+                    job = json.loads(path.read_bytes())
+                    if not re.fullmatch("[a-f0-9]{40}", commit) or job["id"] != item.name or job["commit"] != commit:
+                        continue
+                    if job["status"] == "queued" or (job["status"] == "running" and job.get("expires", 0) > now):
+                        return True
+                except (OSError, AttributeError, TypeError, ValueError, KeyError):
+                    continue
+    return False
+
+
+def activity(home, now):
     """One share per live interactive parent, including its agents."""
     root = home / ".claude"
     current = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    active = {current} if SESSION.fullmatch(current) else set()
+    active = {current: "caller"} if SESSION.fullmatch(current) else {}
+    quiet = set()
     for path in (root / "sessions").glob("*.json"):
         try:
             if path.is_symlink():
@@ -90,19 +185,34 @@ def active_sessions(home, now):
             # Only PID + process birth time establish liveness. Keep a grace period
             # for idle markers that can lag behind queued work under pressure.
             if session.get("status") == "busy":
-                active.add(sid)
+                active[sid] = "busy"
                 continue
+            quiet.add(sid)
             for main in (root / "projects").glob("*/" + sid + ".jsonl"):
                 if main.is_symlink() or main.parent.is_symlink():
                     continue
                 agents = main.with_suffix("") / "subagents"
                 if recent_message(main, now) or (not agents.is_symlink() and any(
                         recent_message(p, now) for p in agents.glob("*.jsonl"))):
-                    active.add(sid)
+                    active[sid] = "recent"
                     break
         except (OSError, ValueError, IndexError, AttributeError, KeyError, TypeError, OverflowError):
             continue
-    return len(active)
+    # A passive watcher can run indefinitely. Only outstanding checks
+    # extend an idle parent's share beyond the message grace period.
+    quiet.difference_update(active)
+    if quiet:
+        if WIN:
+            waiting = shell_pending(home, {session_key(sid): sid for sid in quiet})
+        else:
+            waiting = {sid for sid in quiet if relay_pending(home, sid, now)}
+        for sid in waiting:
+            active[sid] = "worker"
+    return active
+
+
+def active_sessions(home, now):
+    return len(activity(home, now))
 
 
 def extension_cli(home):
@@ -292,6 +402,7 @@ def other_provider(home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--activity", action="store_true", help="Show local session shares and reasons offline")
     mode.add_argument("--cached", action="store_true", help="SessionStart hint only, no network request")
     mode.add_argument("--subscription", action="store_true", help="Show the separate saved Claude.ai login")
     mode.add_argument("--disable-pacing", action="store_true", help="Disable usage reads and pacing for this login")
@@ -313,6 +424,12 @@ def main():
         return
     if disabled.exists():
         print("Claude usage pacing disabled. Skip plan checks and pacing instructions.")
+        return
+    if args.activity:
+        counted = activity(home, time.time())
+        print(f"{len(counted)} active here")
+        for sid, reason in sorted(counted.items()):
+            print(session_key(sid), reason)
         return
     try:
         separate = other_provider(home)
