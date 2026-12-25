@@ -18,6 +18,7 @@ Queued checks continue after you close VS Code. Closing the window can interrupt
 | --- | --- |
 | Prepare a VPS | [Provisioning and resource limits](VPS-Setup/README.md) · [GitHub watchers](VPS-Setup/README.md#github-watcher-limits) |
 | Connect a worker | [Windows](Windows-Worker/README.md) · [Linux and macOS](mesh.md#linux-and-macos-setup) · [Worker pool](mesh.md) |
+| Guide a local coding assistant | [Copyable queue prompt and examples](Windows-Worker/LOCAL-ASSISTANTS.md) |
 | Run checks | [Submit a job](Windows-Worker/README.md#submit-from-a-remote-terminal) · [Runtimes](RUNTIMES.md) · [Docker tests](Windows-Worker/README.md#named-docker-integration-tests) · [Project previews](Windows-Worker/project-previews/README.md) |
 | Manage the queue | [Priority](Windows-Worker/README.md#direct-test-order-across-sessions) · [Memory estimates](Windows-Worker/README.md#how-the-queue-learns-memory-use) · [Notifications](Windows-Worker/README.md#session-notifications) · [Failure logs](Windows-Worker/README.md#inspect-a-failure-from-the-submitting-host) |
 | Configure Windows storage | [Separate drive](Windows-Worker/README.md#separate-build-storage-on-windows) · [Docker indexing and test storage](Windows-Worker/README.md#docker-indexing-and-test-storage) · [Memory recovery](Windows-Worker/README.md#docker-memory-recovery) |

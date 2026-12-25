@@ -175,6 +175,8 @@ Use `Worker.ps1 Queue` to see the estimate and qualified sample count for each w
 
 ## Local Claude checks
 
+Use the [local assistant prompt](LOCAL-ASSISTANTS.md) for Claude Code and other Windows harnesses. It covers uncommitted edits, explicit slot requests and checking the result of a registered commit.
+
 On Windows, Setup-Windows.ps1 -Start also connects an existing Claude Code installation to the worker. Pass -SkipLocalQueue to leave its settings alone. To enable or remove this hook later, run one of these commands from the checkout.
 
 ~~~powershell
