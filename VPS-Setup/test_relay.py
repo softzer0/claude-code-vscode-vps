@@ -135,8 +135,9 @@ with patch.object(r.time,'monotonic') as clock,patch.object(w,'capacity',return_
     assert row['projected']==768
     # Verify both the first Linux offer and the post-claim capacity check.
     gate=r.Admission()
-    gate.budget(0,.2,1,None,2688)
-    gate.budget(3,.2,1,None,2688)
+    gate.budget(117,.2,1,None,2688)
+    gate.budget(120,.2,1,None,2688)
+    new.room=[(117,3456)]
     stable=dict(row,projected=1280)
     with patch.object(w,'capacity',return_value=('ready',3456)):
         _,free=w.available(new,[stable])
@@ -144,20 +145,36 @@ with patch.object(r.time,'monotonic') as clock,patch.object(w,'capacity',return_
     with patch.object(w,'capacity',return_value=('ready',3400)):
         _,free=w.available(new,[stable])
     assert new.flexible(free,gate)<3072
+    # Check a 4 GiB request that needs another 575 MiB, then shrink
+    # the cgroup budget before dispatch. Retain the job's real estimate.
+    larger=dict(row,projected=1853)
+    new.room=[(117,4862)]
+    with patch.object(w,'capacity',return_value=('ready',4862)):
+        _,free=w.available(new,[larger])
+    assert free==3521 and new.lendable==1085
+    assert new.flexible(free,gate,.8)>=4096
+    with patch.object(w,'capacity',return_value=('ready',4400)):
+        _,free=w.available(new,[larger])
+    assert new.flexible(free,gate,.8)<4096
     stale=dict(stable,observedAt=1)
+    new.room=[(117,3456+4096)]
     with patch.object(w,'capacity',return_value=('ready',3456+4096)):
         _,free=w.available(new,[stale,stable])
     assert free==2688 and new.flexible(free,gate)==3072
     with patch.object(w,'capacity',return_value=('ready',2688+4096)):
         _,free=w.available(new,[stale])
     assert free==2688 and new.flexible(free,gate)==2688
-    # A different test selector shares only this project's matching runtime.
+    # Adding a runtime must preserve the two recorded base suite peaks.
+    assert new.predict(job)==2048
     w.r.projects['sample']['runtimes']={'py':{'argv':['pytest','{file}']}}
     first=dict(job,suite='run-py_'+'b'*24)
     second=dict(job,suite='run-py_'+'c'*24)
+    assert new.predict(job)==2048 and new.predict(first)==4096
     new.history(first).write_text('[[550,true]]')
-    assert new.predict(second)==3072 and new.predict(job)==4096
+    assert new.predict(second)==3072 and new.predict(job)==2048
     assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['run-py_file']==3072
+    w.r.projects['sample']['runtimes']['py']['argv']=['python','-m','pytest','{file}']
+    assert new.predict(second)==4096 and new.predict(job)==2048
     with patch.object(r,'dc',side_effect=OSError):
         new.refresh([row],force=True)
     assert row['missed'] and row['projected']==row['estimate']==4096

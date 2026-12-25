@@ -13,6 +13,10 @@ import unittest
 from unittest.mock import patch
 
 here=Path(__file__).resolve().parent
+# The relay's queue.py is Linux-only. Prime the executor's standard-library
+# queue import before the standalone test script can shadow it.
+with patch.object(sys, 'path', [p for p in sys.path if Path(p).resolve() != here]):
+    from concurrent.futures import ThreadPoolExecutor
 if not (here/'runner.py').is_file():
     sys.path.insert(0,str(here.parent/'Windows-Worker'))
 import runner
@@ -1420,6 +1424,125 @@ class Worker(unittest.TestCase):
         self.assertNotIn('vitest',(self.root/'shell-ram.json').read_text())
         self.assertEqual(slots.forecast(ticket,{family:[0,[[150,False]]]}),(4096,0))
 
+    def test_logged_workloads_share_peaks_without_merging_unrelated_commands(self):
+        import local_slots as slots
+        (self.root/'.git').mkdir()
+        event=dict(tool_name='Bash',cwd=str(self.root))
+        command='pnpm check'
+        wrapped='cd -- . && pnpm check > /tmp/log.42 2>&1; rc=$?; tail -20 /tmp/log.42; echo "exit $rc"; exit $rc'
+        key=slots.fingerprint(event,command)
+        self.assertEqual(slots.fingerprint(event,wrapped),key)
+        for other in [wrapped.replace('tail','pnpm build; tail'),command+' --prod',command+' && pnpm test']:
+            self.assertNotEqual(slots.fingerprint(event,other),key)
+        test='vitest run src/demo.test.ts --maxWorkers=2'
+        self.assertEqual(slots.fingerprint(event,test),slots.fingerprint(event,
+                         'set -o pipefail; timeout 300 node_modules/.bin/'+test.replace('=2',' 2')+' 2>&1 | tail -5'))
+        self.assertNotEqual(slots.fingerprint(event,test),slots.fingerprint(event,test+' --coverage'))
+
+    def test_disposable_limits_are_literal_and_scoped(self):
+        import local_slots as slots
+        event=dict(tool_name='Bash',cwd=str(self.root))
+        cmd='docker run --rm --memory 3g --name task-A image:1 pnpm check'
+        key=slots.fingerprint(event,cmd)
+        self.assertRegex(key,'^[a-f0-9]{32}$')
+        for other in [cmd.replace('task-A','task-B'),cmd.replace('--name task-A ','')]:
+            self.assertEqual(slots.fingerprint(event,other),key)
+        self.assertNotEqual(slots.fingerprint(event,cmd.replace('image:1','image:2')),key)
+        self.assertNotEqual(slots.fingerprint(event,cmd+' --coverage'),key)
+        self.assertEqual(slots.disposable(cmd)[1],3072)
+        self.assertEqual(slots.disposable('docker run --rm image run --memory 1g')[1],0)
+        for other in [cmd+' && pnpm test',cmd+'; npm run build',cmd.replace('3g','$SIZE'),
+                      cmd.replace('--rm','--rm -m 1g'),cmd.replace('run','--context remote run')]:
+            self.assertIsNone(slots.disposable(other),other)
+        ticket=dict(profile=key,size='large',dockerLimitMiB=3072)
+        self.assertEqual(slots.forecast(ticket,{}),(3328,0))
+        self.assertEqual(slots.forecast(dict(ticket,dockerLimitMiB=0),{}),(4096,0))
+        output=slots.hook(dict(event,tool_input=dict(command=cmd)))['hookSpecificOutput']
+        self.assertIn(' - 3072 "$__cw_pid"',output['updatedInput']['command'])
+        self.assertTrue(output['updatedInput']['command'].endswith(cmd))
+
+    def test_anonymous_peak_requires_continuous_exclusive_measurements(self):
+        import local_slots as slots
+        history=slots.ShellHistory(self.root)
+        owner=(123,456)
+        for change in ('steady','gap','replacement','ambiguous','short'):
+            key='a'*32
+            info=dict(pid=123,started=1,profile=key,clients={owner:True},external=True,
+                      dockerLimitMiB=2048,container='demo')
+            job=dict(info=info,group=None,handle=1,peak=0,count=0,discovered=True,lookup=owner)
+            history.jobs={key:job}
+            def measured(tickets,observe):
+                tickets[0]['external']=True
+                return [(2048,10)]
+            with patch.object(slots,'reservations',side_effect=measured), \
+                 patch.object(slots,'_finished',return_value=True),patch.object(slots,'_close_job'), \
+                 patch.object(slots.time,'monotonic',return_value=18),patch.object(history,'learn') as learn:
+                job['dockerSince']=0
+                for t in ([6,12] if change=='short' else [4,8,12,16]):
+                    cid='b' if change=='replacement' and t==12 else 'a'
+                    if change=='gap' and t in (8,12):continue
+                    history._update_containers({'demo':(700,2048,cid*64)},t)
+                job['ambiguous']=change=='ambiguous'
+                history._sample_jobs()
+                self.assertEqual(learn.called,change=='steady',change)
+
+    def test_repeated_peaks_expire_and_reset_on_genuine_growth(self):
+        for step in (1,6):
+            row={}
+            for t in range(0,91,step):
+                cost=runner.projected(row,5120,1100 if t in (24,54,90) else 280,t)
+                if t in (24,54):self.assertEqual(cost,5120)
+            self.assertTrue(1100<=cost<3000)
+            self.assertIn('steadySince',row)
+            self.assertEqual(runner.projected(row,5120,2050,91),5120)
+            self.assertNotIn('steadySince',row)
+            for t in range(92,231,step):runner.projected(row,5120,280,t)
+            self.assertEqual(runner.projected(row,5120,1100,232),5120)
+            self.assertLessEqual(len(row['plateau']),122)
+
+    def test_gradual_sharing_and_confirmed_ram_recovery(self):
+        self.assertEqual(runner.growth_share(1280,15),0)
+        self.assertTrue(0<runner.growth_share(1280,20)<runner.growth_share(1280,25)<1024)
+        self.assertEqual(runner.growth_share(1280,30),1024)
+        self.assertEqual(runner.growth_share(128,70),0)
+        plan=runner.MemoryPlan()
+        gate=runner.Admission()
+        gate.budget(57,.3,2,None,3000)
+        gate.budget(60,.3,2,None,3000)
+        plan.lendable=1024
+        with patch.object(runner.time,'monotonic',return_value=60):
+            plan.room=[(48,7200),(52,3900),(60,7200)]
+            self.assertEqual(plan.flexible(3000,gate),3000)
+            plan.room=[(48,7200),(52,3900),(53,7200),(56,7150),(60,7100)]
+            self.assertGreater(plan.flexible(3000,gate),3000)
+            plan.room[-1]=(60,4000)
+            self.assertEqual(plan.flexible(3000,gate),3000)
+
+    def test_managed_keys_follow_only_the_selected_suite_across_workers(self):
+        import peer
+        plan=runner.MemoryPlan()
+        cfg=dict(profile='monorepo',slug='sample/repository',workerHosts=['worker'],
+                 runtimes={'python':dict(argv=['python','{file}'])})
+        with patch.dict(runner.projects,{'demo':cfg}):
+            prior=plan.history(self.job,all_settings=True)
+            prior.write_text('[[490,true],[505,true],[510,true]]')
+            self.assertEqual(plan.predict(self.job),1024)
+            plan.history(self.job).write_text(prior.read_text())
+            other=dict(self.job,suite='run-python_file')
+            exact=plan.history(other)
+            cfg['runtimes']['other']=dict(argv=['tool'])
+            cfg['layout']=dict(script='ui')
+            self.assertEqual(exact,plan.history(other))
+            self.assertEqual(plan.predict(self.job),1024)
+            for kind in ('windows','linux'):
+                data=peer.projects_for(runner,'worker',kind,plan)
+                self.assertEqual(data['demo']['suites']['check'],1024)
+            cfg['runtimes']['python']['argv'][0]='another'
+            self.assertNotEqual(exact,plan.history(other))
+            self.assertEqual(plan.predict(dict(self.job,suite='test')),4096)
+            self.assertGreaterEqual(runner.estimate(cfg,'check',[[3900,False]]+[[500,True]]*3),4680)
+            self.assertEqual(runner.estimate(dict(cfg,jobMiB=4096),'check',[[500,True]]*3),2048)
+
     def test_throughput_reduces_only_long_stable_growth(self):
         row={}
         for t in range(90):
@@ -1434,20 +1557,85 @@ class Worker(unittest.TestCase):
                 result=runner.projected(row,4096,320,t,policy=mode)
             self.assertGreaterEqual(result,4096*mode.fraction/100)
 
+    def test_dynamic_borrowing_uses_room_cpu_history_and_donor_limits(self):
+        plan=runner.MemoryPlan()
+        gate=runner.Admission()
+        gate.budget(57,.42,2,None,3521)
+        gate.budget(60,.42,2,None,3521)
+        row=dict(estimate=5120,peak=600,projected=1941,used=600,
+                 observedAt=58,steadySince=10,limitMiB=5120)
+        with patch.object(runner.time,'monotonic',return_value=60):
+            plan.room=[(57,5386)]
+            free=plan.capacity(5386,[row])
+            self.assertEqual((free,plan.lendable),(3521,1085))
+            # A 575 MiB shortfall exceeds both former caps, on a 4 GiB check.
+            effective=plan.flexible(free,gate,.8)
+            self.assertGreaterEqual(effective,4096)
+            self.assertLessEqual(effective,free+plan.lendable)
+            self.assertLess(plan.flexible(free,gate,.3),4096)
+            self.assertLess(plan.flexible(1300,gate,.8)-1300,effective-free)
+            self.assertGreater(plan.flexible(free,gate,1),effective)
+            plan.room=[(57,7400),(60,5386)]
+            self.assertLess(plan.flexible(free,gate),4096)
+            plan.room=[(57,9600),(60,5386)]
+            self.assertEqual(plan.flexible(free,gate),free)
+            plan.room=[(57,5386),(60,5386)]
+            gate.budget(61,.68,2,None,free)
+        with patch.object(runner.time,'monotonic',return_value=61):
+            self.assertLess(plan.flexible(free,gate),4096)
+            gate.budget(62,.96,2,None,free)
+            self.assertEqual(plan.flexible(free,gate),free)
+        with patch.object(runner.time,'monotonic',return_value=80):
+            gate.budget(78,.2,2,None,free)
+            gate.budget(80,.2,2,None,free)
+            self.assertEqual(plan.flexible(free,gate),free)
+
+    def test_borrower_confidence_and_queue_order(self):
+        plan=runner.MemoryPlan()
+        gate=runner.Admission()
+        gate.budget(57,.35,2,None,3521)
+        gate.budget(60,.35,2,None,3521)
+        plan.room=[(57,7000),(60,7000)]
+        plan.lendable=1085
+        keys=['a'*32,'b'*32]
+        history={keys[0]:[1,[[250,True],[250,True],[5800,True]]],
+                 keys[1]:[1,[[2800,True],[2900,True]]]}
+        pending=[]
+        for i,key in enumerate(keys):
+            path=self.root/(key+'.wait')
+            path.write_text(json.dumps(dict(size='large',profile=key)))
+            pending.append((1+i,path,4096))
+        with patch.object(runner.time,'monotonic',return_value=60):
+            high=plan.flexible(3521,gate)
+            choice=plan.choose(pending,[],2,high,61,base=3521,gate=gate,history=history)
+            self.assertEqual(choice[2],pending[1][1])
+            self.assertEqual(plan.selected_confidence,1)
+            self.assertEqual(gate.target(2,high,plan,choice),3)
+            self.assertEqual(plan.choose(pending,[],2,5000,61,base=5000,gate=gate,history=history)[2],pending[0][1])
+            with patch.dict(runner.projects,demo=dict(profile='monorepo')):
+                with patch.object(plan,'prior',return_value=[[200,True],[220,True],[5700,True]]):
+                    self.assertLess(plan.confidence(self.job),.5)
+                with patch.object(plan,'prior',return_value=[[200,False]]):
+                    self.assertEqual(plan.confidence(self.job),0)
+            plan.restricted_offers['host']=(4096,.1,60)
+            self.assertLess(plan.offer_budget('host',3521,gate,high),4096)
+            self.assertEqual(plan.offer_budget('host',4096,gate,high),high)
+
     def test_growth_allowance_rechecks_visibility_and_pressure(self):
         gate=runner.Admission()
         plan=runner.MemoryPlan()
-        gate.budget(0,.2,2,None,2688)
+        gate.budget(57,.2,2,None,2688)
         self.assertEqual(plan.flexible(2688,gate),2688)
-        gate.budget(3,.3,2,None,2688)
+        gate.budget(60,.3,2,None,2688)
+        plan.room=[(57,4600),(60,4600)]
         row=dict(estimate=4096,peak=600,projected=1368,used=600,steadySince=10,
                  observedAt=58,limitMiB=4096)
         with patch.object(runner.time,'monotonic',return_value=60):
             plan.running([row],0)
             self.assertEqual(plan.flexible(2688,gate),3072)
             self.assertEqual(plan.flexible(2687,gate),3070)
-            self.assertEqual(plan.flexible(3999,gate),3999)
-            self.assertEqual(plan.flexible(1400,gate),1600)
+            self.assertGreater(plan.flexible(3999,gate),3999)
+            self.assertGreater(plan.flexible(1400,gate),1400)
             self.assertEqual(plan.flexible(0,gate),0)
             for changes in (dict(observedAt=10),dict(used=0),dict(steadySince=59),dict(limitMiB=0)):
                 plan.running([dict(row,**changes)],0)
@@ -1455,13 +1643,14 @@ class Worker(unittest.TestCase):
             plan.running([row],1)
             self.assertEqual(plan.flexible(2688,gate),2688)
             plan.running([row],0)
-            gate.budget(6,.89,2,None,2688)
+            gate.budget(60,.89,2,None,2688)
             self.assertEqual(plan.flexible(2688,gate),2688)
-            gate.budget(10,.1,2,None,2688)
-            gate.started(10)
-            gate.budget(11,.2,2,None,2688)
+            gate.budget(60,.1,2,None,2688)
+            gate.started(59)
+            gate.budget(60,.2,2,None,2688)
             self.assertEqual(plan.flexible(2688,gate),2688)
-            gate.budget(14,.2,2,None,2688)
+            gate.last_start=None
+            gate.budget(60,.2,2,None,2688)
             plan.policy=runner.BALANCED
             self.assertEqual(plan.flexible(2688,gate),2688)
 
@@ -1471,8 +1660,8 @@ class Worker(unittest.TestCase):
         plan.native=[dict(pid=n,birth=n,started=1,rootSeen=True,sampled=True,
                           inherited=True,groupVerified=n==3) for n in (1,2,3)]
         gate=runner.Admission()
-        gate.budget(0,.2,3,None,2816)
-        gate.budget(3,.2,3,None,2816)
+        gate.budget(42,.2,3,None,2816)
+        gate.budget(45,.2,3,None,2816)
         with patch.object(slots,'reservations',return_value=[(4096,600)]*3), \
              patch.object(runner.time,'monotonic') as clock:
             for t in range(46):
@@ -1481,7 +1670,7 @@ class Worker(unittest.TestCase):
             self.assertEqual((plan.partial,free),(2,2816))
             self.assertEqual(plan.native_samples,[(1112,600)]*3)
             self.assertEqual([r['lendableMiB'] for r in plan.native_readings],[0,0,256])
-            self.assertEqual(plan.flexible(free,gate),3072)
+            self.assertTrue(free<plan.flexible(free,gate)<=free+256)
             # Losing the last verified group removes only its contribution.
             plan.native[-1]['groupVerified']=False
             clock.return_value=46
@@ -1501,9 +1690,10 @@ class Worker(unittest.TestCase):
 
     def test_only_qualified_managed_jobs_supply_growth_allowance(self):
         gate=runner.Admission()
-        gate.budget(0,.2,3,None,2688)
-        gate.budget(3,.2,3,None,2688)
+        gate.budget(57,.2,3,None,2688)
+        gate.budget(60,.2,3,None,2688)
         plan=runner.MemoryPlan()
+        plan.room=[(57,8500),(60,8500)]
         stable=dict(estimate=4096,peak=600,projected=1368,used=600,
                     observedAt=58,steadySince=10,limitMiB=4096)
         stale=dict(stable,observedAt=8)
@@ -1519,12 +1709,13 @@ class Worker(unittest.TestCase):
 
     def test_near_fit_checked_again_after_docker_probe(self):
         gate=runner.Admission()
-        gate.budget(0,.2,1,None,2688)
-        gate.budget(3,.2,1,None,2688)
+        gate.budget(57,.2,1,None,2688)
+        gate.budget(60,.2,1,None,2688)
         row=dict(estimate=4096,peak=600,projected=1368,used=600,steadySince=10,
                  observedAt=58,limitMiB=4096)
         plan=runner.MemoryPlan()
-        with patch.object(runner.time,'monotonic',return_value=60),patch.object(plan,'refresh'), \
+        plan.room=[(57,3980)]
+        with patch.object(runner.time,'monotonic',return_value=60),patch.object(plan,'refresh'), patch.object(plan,'confidence',return_value=1.), \
              patch.object(runner,'mem',return_value=3980),patch.object(plan,'predict',return_value=3072):
             with patch.object(runner,'dockmem',return_value=3980):
                 self.assertFalse(plan.can_start(self.job,[row]))
@@ -1626,6 +1817,13 @@ class Worker(unittest.TestCase):
         history._update_containers(samples,slots.time.monotonic())
         self.assertTrue(job['ambiguous'])
         self.assertEqual(history._vm(job),0)
+        del history.jobs['two']
+        job['info']['clients']={(781,999):True}
+        history._update_containers({key:(800,4096)},slots.time.monotonic())
+        self.assertEqual(history._vm(job),0)
+        history._update_containers({key:(800,4096,'a'*64)},slots.time.monotonic())
+        self.assertEqual(history._vm(job),800)
+        self.assertTrue(job['missed'])
 
     def test_shell_profile_scope_hints_and_retention(self):
         import local_slots as slots
@@ -2588,6 +2786,255 @@ class PoolTests(unittest.TestCase):
                 notices.inbox('next',[job['id']],True)
                 self.assertFalse(notices.inbox('next'))
                 self.assertTrue(path.is_file())
+
+
+class ContainerStorageTests(unittest.TestCase):
+    def setUp(self):
+        import check_storage
+        self.storage = check_storage
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / 'a worktree'
+        self.root.mkdir()
+        self.config = self.root / 'phpstan.neon.dist'
+        self.config.write_text('parameters:\n    tmpDir: storage/cache/phpstan\n')
+        self.run_php = ('docker run --rm --memory 3g --cpus 2 -v "' + self.root.as_posix() +
+                        ':/app" -v libraries:/app/vendor -w /app example/php:8 sh -c "php test.php; sh /q/static.sh"')
+
+    def test_docker_hooks_keep_payload_and_isolate_cache_per_worktree(self):
+        import local_slots
+        cmd = self.run_php
+        first = self.storage.docker_command(cmd)
+        self.assertRegex(first, r'--mount=type=volume,src=check-phpstan-[0-9a-f]{24},dst=/app/storage/cache/phpstan,volume-nocopy ')
+        self.assertTrue(first.endswith(cmd.removeprefix('docker run ')))
+        self.assertEqual(self.storage.docker_command(first), first)
+        other = self.root.parent / 'another'
+        other.mkdir()
+        (other / self.config.name).write_bytes(self.config.read_bytes())
+        second = self.storage.docker_command(cmd.replace(self.root.as_posix(),other.as_posix()))
+        self.assertNotEqual(first.split()[2], second.split()[2])
+        for tool in ('Bash','PowerShell'):
+            prefix = 'MSYS_NO_PATHCONV=1 ' if tool == 'Bash' else ''
+            raw = '# queue-size: small\n' + prefix + cmd
+            result=local_slots.hook(dict(tool_name=tool,tool_input=dict(command=raw)))
+            self.assertTrue(result['hookSpecificOutput']['updatedInput']['command'].endswith(prefix+first))
+
+    def test_unsafe_or_ambiguous_cache_paths_and_commands_unchanged(self):
+        cmd = self.run_php
+        for option in ('--user=1000', '--workdir=$DIR', '--env-file .env',
+                       '-v old:/app/storage/cache', '--mount=type=volume,src=old,dst=/app/storage/cache/phpstan',
+                       '--tmpfs /app/storage/cache/phpstan'):
+            case=cmd.replace('--rm','--rm '+option)
+            self.assertEqual(self.storage.docker_command(case),case)
+        for case in ('echo '+cmd,cmd.replace('--rm',''),cmd.replace('docker run','docker --context remote run')):
+            self.assertEqual(self.storage.docker_command(case),case)
+        for path in ('../../escape','cache/../../phpstan','src','tmp/$(touch x)','cache/other',
+                     '/tmp/phpstan','cache/phpstan\n    tmpDir: tmp/phpstan'):
+            self.config.write_text('parameters:\n    tmpDir: '+path+'\n')
+            self.assertEqual(self.storage.docker_command(cmd),cmd)
+
+    def test_custom_cache_and_scratch_overrides(self):
+        import local_slots
+        self.config.unlink()
+        cmd=self.run_php.replace('example/php:8','node:24')
+        keys=['DEMO_TEST_TMP','PATH','OTHER=bad']
+        new=self.storage.docker_command(cmd,keys)
+        self.assertIn('--env=TMPDIR=/tmp',new)
+        self.assertIn('--env=DEMO_TEST_TMP=/tmp',new)
+        self.assertNotIn('PATH=',new)
+        self.assertNotIn('OTHER',new)
+        self.assertEqual(self.storage.docker_command(new,keys),new)
+        explicit=cmd.replace('--rm','--rm -e TMPDIR=/explicit')
+        self.assertNotIn('TMPDIR=/tmp',self.storage.docker_command(explicit))
+        bound=cmd.replace('--rm','--rm -v custom:/tmp')
+        self.assertEqual(self.storage.docker_command(bound),bound)
+        self.assertIn('DEMO_TEST_TMP=/tmp',runner.container_temp({'testTemp':keys}))
+        self.assertNotIn('PATH=/tmp',runner.container_temp({'testTemp':keys}))
+        self.assertIsNotNone(local_slots.classify('python "C:/tools/check_storage.py" node script.mjs'))
+
+    def test_node_scratch_no_mount_network_or_argument_interpolation(self):
+        file=self.root/'bundle.mjs'
+        file.write_text('console.log(1)')
+        with patch.object(self.storage.subprocess,'run',return_value=types.SimpleNamespace(returncode=13)) as call:
+            self.assertEqual(self.storage.node_scratch(file,['a b','$(test)']),13)
+            args=call.call_args.args[0]
+            self.assertIn('--network=none',args)
+            self.assertIn('--rm',args)
+            self.assertNotIn('-v',args)
+            self.assertNotIn('--mount',args)
+            self.assertNotIn(str(file),args)
+            self.assertEqual(args[-2:],['a b','$(test)'])
+            self.assertIn('stdin',call.call_args.kwargs)
+
+    def test_desktop_offline_only_and_preserve_manual_scout(self):
+        import scout_setup
+        settings=self.root/'settings-store.json'
+        before=b'{"UseBackgroundIndexing": true, "SbomIndexing": true, "unrelated": [123]}'
+        settings.write_bytes(before)
+        marker=self.root/'request'
+        marker.touch()
+        scout_setup.apply(self.root,marker,lambda:True)
+        self.assertTrue(marker.exists())
+        self.assertEqual(settings.read_bytes(),before)
+        scout_setup.apply(self.root,marker,lambda:False)
+        self.assertFalse(marker.exists())
+        self.assertEqual(settings.read_bytes(),before.replace(b'true',b'false',1))
+        self.assertEqual(scout_setup.setting(b'{"newSchema":true}'),b'{"newSchema":true}')
+        with self.assertRaises(ValueError):
+            scout_setup.setting(b'{"UseBackgroundIndexing":true,"UseBackgroundIndexing":true}')
+
+    def test_cancel_deferred_change(self):
+        import scout_setup
+        marker=self.root/'scout-setup.pending'
+        marker.touch()
+        scout_setup.configure(types.SimpleNamespace(STATE=self.root),'keep')
+        self.assertFalse(marker.exists())
+
+
+class WslCacheTests(unittest.TestCase):
+    sample = ('5.15-microsoft-standard-WSL2\nMemFree: 4194304 kB\n'
+              'Cached: 8388608 kB\nShmem: 1048576 kB\nDirty: 1048576 kB\n'
+              'Writeback: 1048576 kB\nInactive(file): 6291456 kB\n'
+              'Node 0, zone Normal 0 0 0 0 0 0 0 0 512 9999 25\n')
+
+    def setUp(self):
+        import wsl_cache as w
+        self.w = w
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        self.cache = w.Reclaimer(self.state, None, lambda: self.host, lambda msg: None)
+        self.host = 3000
+        self.cache.request = (w.time.monotonic(), self.host, 900)
+        self.commands = []
+
+    def recover(self, probe):
+        with patch.object(self.w, 'permitted', return_value=True), \
+             patch.object(self.w.time, 'sleep'), patch.object(self.cache, '_wsl', side_effect=probe):
+            self.cache._recover()
+
+    def vm(self, *args):
+        if args[0] == '--list':
+            return 'docker-desktop\r\n'.encode('utf-16-le')
+        self.commands.append(args[-1])
+        if args[-1] == self.w.READ:
+            return self.sample.encode()
+        return b''
+
+    def test_clean_file_and_fragment_bounds(self):
+        self.assertEqual(self.w.memory(self.sample), (5120, 512))
+        with self.assertRaises(ValueError):
+            self.w.memory(self.sample.replace('WSL2', 'generic'))
+        self.assertFalse(self.w.only_desktop(b'docker-desktop\nUbuntu\n'))
+        self.assertFalse(self.w.only_desktop(b''))
+        self.assertTrue(self.w.only_desktop(b'docker-desktop\r\n'))
+        path = self.state / 'test.ini'
+        self.assertTrue(self.w.permitted(path))
+        for value in ('[experimental]\nautoMemoryReclaim=disabled','[wsl2]\npageReporting=false'):
+            path.write_text(value)
+            self.assertFalse(self.w.permitted(path))
+
+    def test_only_for_sustained_memory_holds_and_healthy_engine(self):
+        snap = dict(queueHold='waiting for memory', smallestWaitingMiB=4096,
+                    dispatchBudgetMiB=3010, availableMiB=self.host)
+        engine = unittest.mock.Mock()
+        engine.ready.return_value = False
+        with patch.object(self.w.time, 'monotonic') as now, patch.object(self.w.threading, 'Thread') as thread:
+            thread.return_value.is_alive.return_value = False
+            for second in range(0, 36, 5):
+                now.return_value = second
+                self.cache.tick(snap, engine, True, True)
+            engine.refresh.assert_called()
+            thread.assert_not_called()
+            engine.ready.return_value = True
+            for enabled, cpu, hold in [(False, True, snap['queueHold']), (True, False, snap['queueHold']),
+                                        (True, True, None), (True, True, 'older job priority')]:
+                self.cache.tick(dict(snap, queueHold=hold), engine, cpu, enabled)
+                self.assertIsNone(self.cache.request)
+            for second in range(40, 65, 5):
+                now.return_value = second
+                self.cache.tick(snap, engine, True, True)
+            thread.assert_not_called()
+            now.return_value = 65
+            self.cache.tick(snap, engine, True, True)
+            self.cache.tick(snap, engine, True, True)
+            thread.return_value.start.assert_called_once()
+
+    def test_drop_once_and_persist_cooldown_even_on_reload(self):
+        def probe(*args):
+            if args[-1] == self.w.DROP:
+                self.host += 1500
+            return self.vm(*args)
+        self.recover(probe)
+        self.assertEqual(self.commands, [self.w.READ, self.w.DROP])
+        self.assertEqual(self.cache.last['afterMiB'], 4500)
+        self.assertEqual(self.cache.last['beforeMiB'], 3000)
+        self.cache = self.w.Reclaimer(self.state, None, lambda: self.host, None)
+        self.recover(self.vm)
+        self.assertEqual(self.cache.last['result'], 'cooldown')
+        self.assertEqual(len(self.commands), 2)
+
+    def test_pressure_disappears_or_distro_joins_before_write(self):
+        def probe(*args):
+            if self.commands and args[0] == '--list':
+                self.cache.request = None
+            return self.vm(*args)
+        self.recover(probe)
+        self.assertEqual(self.commands, [self.w.READ])
+        self.assertEqual(self.cache.last['result'], 'pressure cleared')
+        self.cache.marker.unlink()
+        self.recover(lambda *a: b'docker-desktop\nUbuntu\n')
+        self.assertEqual(self.commands, [self.w.READ])
+        self.assertEqual(self.cache.last['result'], 'unavailable')
+
+    def test_small_cache_no_write_and_timeout_is_bounded(self):
+        self.sample = self.sample.replace('6291456', '65536')
+        self.recover(self.vm)
+        self.assertEqual(self.commands, [self.w.READ])
+        self.assertFalse(self.cache.marker.exists())
+        self.recover(subprocess.TimeoutExpired('wsl', 10))
+        self.assertEqual(self.cache.last['reason'], 'TimeoutExpired')
+
+    def test_fragmentation_first_and_backoff_if_windows_does_not_gain(self):
+        self.sample = self.sample.replace('512 9999', '2048 9999')
+        self.recover(self.vm)
+        self.assertEqual(self.commands, [self.w.READ, self.w.COMPACT])
+        self.assertGreater(int(self.cache.marker.read_text()) - self.w.time.time(), 2 * self.w.COOLDOWN)
+
+    def test_compact_only_if_still_blocked_after_drop(self):
+        def probe(*args):
+            if args[-1] == self.w.DROP:
+                self.sample = self.sample.replace('512 9999', '2048 9999')
+            return self.vm(*args)
+        self.recover(probe)
+        self.assertEqual(self.commands, [self.w.READ, self.w.DROP, self.w.READ, self.w.COMPACT])
+
+    def test_slow_compaction_keeps_successful_drop_and_cooldown(self):
+        def probe(*args):
+            if args[-1] == self.w.DROP:
+                self.sample = self.sample.replace('512 9999', '2048 9999')
+            if args[-1] == self.w.COMPACT:
+                self.host += 1700
+                raise subprocess.TimeoutExpired('wsl', 45)
+            return self.vm(*args)
+        self.recover(probe)
+        self.assertEqual(self.cache.last['result'], 'clean-cache')
+        self.assertEqual(self.cache.last['phase'], 'compact')
+        self.assertEqual(self.cache.last['reason'], 'TimeoutExpired')
+        self.assertEqual(self.cache.last['afterMiB'], 4700)
+        self.recover(probe)
+        self.assertEqual(self.commands.count(self.w.DROP), 1)
+
+    def test_only_fixed_commands_with_bounded_timeouts(self):
+        self.cache.run = unittest.mock.Mock()
+        self.cache.run.return_value.stdout = b''
+        with patch.dict(os.environ, SystemRoot='system'):
+            for action, timeout in [(self.w.READ, 10), (self.w.DROP, 20), (self.w.COMPACT, 45)]:
+                self.cache._wsl(action)
+                self.assertEqual(self.cache.run.call_args.kwargs['timeout'], timeout)
+            with self.assertRaises(ValueError):
+                self.cache._guest('echo arbitrary-input')
+            self.assertEqual(self.cache.run.call_count, 3)
 
 
 if __name__=='__main__':

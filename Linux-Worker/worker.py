@@ -94,7 +94,9 @@ def slots():
 def available(plan,active):
     status,free=capacity(plan.policy)
     # capacity() has already deducted Linux host and parent cgroup headroom.
+    plan.observe_room(free)
     growth=r.growth_budget(plan.running(active,0))[1]
+    plan.maximum=max(0,free-r.growth_budget(plan.retained)[1])
     free=max(0,free-growth)
     if status=='ready' and free<128:status='memory'
     return status,free
@@ -162,9 +164,10 @@ def serve():
                     for host in ordered:
                         try:
                             renew={j.j['id']:j.j['lease'] for j in jobs.values() if j.j['host']==host}
-                            budget=admission.budget(time.monotonic(),used,len(jobs),limit,free,cores)
-                            if not MAC:budget=plan.flexible(budget,admission)
-                            choice=plan.choose([],[],len(jobs),budget,time.time(),hosts)
+                            base=admission.budget(time.monotonic(),used,len(jobs),limit,free,cores)
+                            budget=base if MAC else plan.flexible(base,admission)
+                            choice=plan.choose([],[],len(jobs),budget,time.time(),hosts,base=base,gate=admission)
+                            budget=plan.dispatch_budget
                             plan.floor=0
                             if choice:
                                 rank,_,target,cost=choice
@@ -172,26 +175,32 @@ def serve():
                             busy=bool(admission.reason and status=='ready') or plan.floor>100
                             target_slots=admission.target(len(jobs),budget,plan,choice)
                             advertised=max(1,target_slots,len(jobs)+int(not busy and status=='ready'))
+                            offer=plan.offer_budget(host,base,admission,plan.backfill_budget) if not busy else free
                             j=peer.poll(r,host,'macos' if MAC else 'linux','busy' if busy else status,
-                                        len(jobs),advertised,free if busy else plan.backfill_budget,renew,plan=plan)
+                                        len(jobs),advertised,offer,renew,plan=plan)
                             if not j:continue
                             folder=r.state/j['id']
                             if folder.exists():
                                 if r.replay_result(j,folder):continue
                                 if (folder/'podman.pending').exists():clean(folder)
                                 if not r.prepare_retry(j,folder):continue
+                            if active:plan.refresh(active.values())
                             current,remaining=available(plan,active.values())
                             cost=plan.predict(j)
-                            reserve=admission.reserve(len(jobs))
-                            checked=remaining-reserve
-                            if not MAC:checked=plan.flexible(checked,admission)
+                            baseline=remaining-admission.reserve(len(jobs))
+                            checked=baseline
+                            if not MAC and cost>baseline:
+                                score=plan.confidence(j)
+                                checked=plan.flexible(baseline,admission,score)
+                                if checked<cost<=plan.flexible(baseline,admission):
+                                    plan.restricted_offers[host]=(cost,score,time.monotonic())
                             if busy or current!='ready' or cost>min(budget,checked):
                                 r.rpc(j,'_release')
                                 continue
                             job=r.Job(j) if MAC else local_job.LocalJob(j)
                             # The prediction is an admission estimate. A lighter history
                             # does not shrink the configured heap or container limit.
-                            job.cost=min(remaining,5120,r.estimate(r.projects[j['project']],j['suite']))
+                            job.cost=min(max(remaining,cost),5120,r.estimate(r.projects[j['project']],j['suite']))
                             item=plan.start(j,job.name)
                             # Include this claim even on the very first poll.
                             width,_=r.parallelism(cores,admission.mean,remaining,len(jobs),max(1,waiting),limit,plan.policy)
@@ -200,6 +209,7 @@ def serve():
                             jobs[pool.submit(execute,job)]=job
                             active[j['id']]=item
                             admission.started(time.monotonic())
+                            if cost>baseline:r.log('Admitted managed check borrowedMiB='+str(cost-baseline))
                             plan.admitted()
                             free=max(0,remaining-cost)
                         except Exception as ex:

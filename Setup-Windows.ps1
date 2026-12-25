@@ -1,5 +1,7 @@
 [CmdletBinding()]
 param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue,
+      [ValidateSet('auto','off')][string]$DockerMemoryReclaim,
+      [ValidateSet('off','keep')][string]$ScoutBackgroundIndexing='off',
       [string]$StorageRoot,[switch]$DeveloperCaches,[string[]]$TestTempVariable=@())
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
@@ -31,6 +33,16 @@ foreach($name in 'hosts.json','projects.json'){
   }
 }
 if($CheckOnly){Write-Output 'Prerequisites available. Nothing changed.';return}
+& $python -I -B -S "$folder\scout_setup.py" $ScoutBackgroundIndexing.ToLowerInvariant()
+if($LASTEXITCODE){throw 'Could not configure the Docker Desktop background indexing preference.'}
+if($DockerMemoryReclaim){
+  $path=Join-Path $folder 'hosts.json'
+  $config=Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+  $config | Add-Member -Force -NotePropertyName dockerMemoryReclaim -NotePropertyValue ($DockerMemoryReclaim -eq 'auto')
+  $tmp="$path.$([guid]::NewGuid().ToString('N')).tmp"
+  [IO.File]::WriteAllText($tmp,($config | ConvertTo-Json -Depth 32))
+  [IO.File]::Replace($tmp,$path,[NullString]::Value)
+}
 $image=& docker.exe --context desktop-linux image ls --quiet node:24-bookworm
 if($LASTEXITCODE){throw 'Cannot inspect Docker images.'}
 if(!$image){& docker.exe --context desktop-linux pull node:24-bookworm; if($LASTEXITCODE){throw 'Cannot prepare the Node image.'}}

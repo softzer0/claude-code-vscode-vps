@@ -141,6 +141,7 @@ class Admission:
   self.last_start=None
   self.mean=None
   self.low_pressure=False
+  self.cpu_factor=0.
   self.delay=0
   self.ceiling=1
   self.reason=None
@@ -159,6 +160,7 @@ class Admission:
   sustained=len(self.samples)>=2 and self.samples[-1][0]-self.samples[0][0]>=2
   load=self.mean if sustained else .7
   self.low_pressure=bool(sustained and load<.65 and cpu is not None and 0<=cpu<.75)
+  self.cpu_factor=min(1.,(.65-load)/.25,(.75-cpu)/.25) if self.low_pressure else 0.
   # CPU usage already includes active jobs. Charge only the incremental
   # demand of additional ones. The last fraction can fit a light check.
   # Estimate incremental slots from spare CPU. Jobs already in flight
@@ -188,6 +190,8 @@ class Admission:
   count=busy+1
   left=budget-choice[3]
   if plan.backfill:return count
+  # The speculative portion is available to one start at a time.
+  if getattr(plan,'base_budget',None) is not None:left=min(left,plan.base_budget-choice[3])
   for row in plan.options:
    if row is choice:continue
    if count>=self.ceiling:break
@@ -205,6 +209,22 @@ def recent_memory(samples,now,policy):
  first=len(samples)-3
  while first>0 and now-samples[first][0]<seconds:first-=1
  return [v for _,v in samples[max(0,first):]]
+
+
+def recurring_peak(samples,now):
+ # A single high reading (or several samples from the same short burst)
+ # must not qualify a new workload phase. Require two earlier high points
+ # separated by at least one short observation window.
+ prior=[(v,t) for t,v in samples if 6<=now-t<=120]
+ if not prior:return 0
+ _,top=max(prior)
+ return max((v for v,t in prior if abs(t-top)>=6),default=0)
+
+
+def growth_share(growth,seconds):
+ # Retain a burst allowance. Start sharing gradually after a measured
+ # plateau, reaching the full allowance after 30 seconds.
+ return int(max(0,growth-256)*max(0.,min(1.,(seconds-15)/15)))
 
 
 def projected(row,estimate,used,now,reliable=True,policy=FAST):
@@ -231,9 +251,15 @@ def projected(row,estimate,used,now,reliable=True,policy=FAST):
   row.pop('steadySince',None)
  if not samples or now-samples[-1][0]>=1:
   samples.append((now,used))
-  while len(samples)>4 and now-samples[1][0]>=policy.window:samples.pop(0)
+  horizon=120 if policy==FAST else policy.window
+  while len(samples)>4 and now-samples[1][0]>=horizon:samples.pop(0)
  if len(samples)<4 or samples[-1][0]-samples[0][0]<policy.window:return full
- values=[v for _,v in samples]+[used]
+ # The longer trace is only for recognizing returning peaks. It must not
+ # keep an old transient alive in the short-term working set.
+ start=len(samples)-4
+ while start>0 and now-samples[start][0]<policy.window:start-=1
+ window=samples[start:]
+ values=[v for _,v in window]+[used]
  fraction=policy.fraction
  if policy==FAST:
   # Disregard an old startup peak only for this live projection. New growth
@@ -242,9 +268,11 @@ def projected(row,estimate,used,now,reliable=True,policy=FAST):
   if used-min(values)>max(256,min(values)//3):
    # Compare with the previous part of the window, excluding the
    # current six-second burst. Repeated test waves can revisit a peak.
-   earlier=sorted((v for t,v in samples if now-t>=6),reverse=True)
+   earlier=sorted((v for t,v in window if now-t>=6),reverse=True)
    # A single transient spike is not a recurring pattern.
    prior=earlier[1] if len(earlier)>1 else 0
+   if not prior or used>prior+max(128,prior//8):
+    prior=recurring_peak(samples,now)
    if not prior or used>prior+max(128,prior//8):
     row.pop('steadySince',None)
     return full
@@ -352,6 +380,11 @@ def estimate(profile,suite,history=()):
  # discounting the project profile, and keep all measured peaks as a lower bound.
  if suite=='lint' and passed and not profile.get('jobMiB'):
   floor=min(floor,1536)
+ # Three recent, successful measurements can replace a broad profile floor.
+ # Keep the padded maximum over the full history and explicit operator limits.
+ if (not profile.get('jobMiB') and len(samples)>=3 and all(ok is True for _,ok in samples[-3:])
+     and not suite.startswith('docker-') and not (suite.startswith('run-') and cfg.get('fixtures'))):
+  floor=min(floor,max(768,(initial+3)//4))
  return max(floor,((safe+127)//128)*128)
 
 def growth_budget(running):
@@ -550,6 +583,9 @@ class MemoryPlan:
   self.options=[]
   self.native_trends={}
   self.lendable=0
+  self.room=[]
+  self.maximum=None
+  self.restricted_offers={}
   self.backfill=False
   self.backfill_after=0
   self.backfill_limit=0
@@ -565,20 +601,28 @@ class MemoryPlan:
   learned=sum(bool(ok) for _,ok in measurements(recent))>=2
   large=cost if learned else max(cost,min(5120,(cost*5+3)//4))
   return dict(normal=cost,small=min(cost,small),large=large)
- def history(self,j,legacy=False):
+ def history(self,j,legacy=False,all_settings=False):
   # Shared by Windows and Linux. Aliases of the same repository can
   # reuse observations only with matching execution settings.
   suite=peer.suite_key(j['suite'])
   cfg=projects.get(j['project'],{})
   identity=j['project']
   if cfg.get('slug') and not legacy:
-   identity=json.dumps([cfg.get(k) for k in ('slug','profile','jobMiB','runtimes','layout','dockerTests')],
-                       sort_keys=True,separators=(',',':'))
+   settings=[cfg.get(k) for k in ('slug','profile','jobMiB','runtimes','layout','dockerTests')]
+   if not all_settings:
+    # Registering a different tool must not invalidate every suite's peaks.
+    # Keep the old key shape for projects without optional settings.
+    runtime=suite[4:].split('_')[0] if suite.startswith('run-') else None
+    settings[3]=({runtime:settings[3][runtime]} if runtime and runtime in (settings[3] or {}) else None)
+    if suite!='layout':settings[4]=None
+    if not suite.startswith('docker-'):settings[5]=None
+   identity=json.dumps(settings,sort_keys=True,separators=(',',':'))
   key=hashlib.sha256((identity+'/'+suite).encode()).hexdigest()[:20]
   return state/('ram-'+key+'.json')
  def prior(self,j):
   path=self.history(j)
   try:
+   if not path.exists():path=self.history(j,all_settings=True)
    if not path.exists():path=self.history(j,legacy=True)
    rows=json.loads(path.read_text())
    return rows if isinstance(rows,list) else []
@@ -632,6 +676,8 @@ class MemoryPlan:
   self.native_samples=[]
   self.native_readings=[]
   self.lendable=0
+  self.maximum=None
+  self.retained=[]
   self.low_water=0
   self.partial=0
   self.resumed=0
@@ -685,11 +731,13 @@ class MemoryPlan:
       self.quiet+=1
       self.low_water=max(self.low_water,miss)
     else:trend.pop('headroom',None)
-    # Charge every ticket as usual. Require 30 seconds of stable,
-    # verified readings from this ticket before sharing its headroom.
+    # An unreliable reading restarts this ticket's eligibility only.
     since=max(trend.get('steadySince',now),trend.get('lastPartial',-1))
-    share=max(0,need-used-256) if verified and now-since>=30 else 0
+    measured=observed if matched else now
+    recovered='lastPartial' not in trend or measured-trend['lastPartial']>=30
+    share=growth_share(need-used,measured-since) if verified and recovered else 0
     self.lendable+=share
+    self.retained.append((need-share,used))
     self.native_samples.append((need,used))
     self.native_readings.append(dict(pid=info['pid'],source=source,usedMiB=used,estimateMiB=need,
                                      containerMiB=vm if matched else 0,growthMiB=max(0,need-used),lendableMiB=share))
@@ -702,8 +750,10 @@ class MemoryPlan:
    fresh=0<=now-item.get('observedAt',now)<=15 and item.get('mode',self.policy.name)==self.policy.name
    need,used=(item.get('projected',full),item['used']) if fresh else (full,0)
    managed.append((need,used))
-   if fresh and 'observedAt' in item and used and item.get('limitMiB') and now-item.get('steadySince',now)>=30:
-    self.lendable+=max(0,need-used-256)
+   stable=fresh and 'observedAt' in item and used and item.get('limitMiB')
+   share=growth_share(need-used,item['observedAt']-item.get('steadySince',now)) if stable else 0
+   self.lendable+=share
+   self.retained.append((need-share,used))
   # A draining job without any ticket or estimate still has only a
   # placeholder reservation. Keep the existing guard for that case.
   if unknown:self.lendable=0
@@ -716,27 +766,92 @@ class MemoryPlan:
   if self.wait and time.time()-self.wait['at']>=6:self.wait=None
   if self.wait:free=min(host,self.wait['dockerMiB'])
   running=self.running(active,unknown,host)
-  return admissible(min(free,host-self.low_water),running,self.policy)
- def flexible(self,budget,gate):
-  # Lend only part of measured, stable jobs' projected growth. Preserve
-  # at least 256 MiB per donor and the host/VM/cgroup free-memory floors.
-  # 1/7 of the base budget is at most 1/8 of the incoming estimate.
-  if (self.policy!=FAST or not 0<budget<3072 or self.wait or gate.reason
-      or not gate.low_pressure):return budget
-  return budget+min(384,3072-budget,budget//7,self.lendable)
+  return self.windows_budget(min(free,host-self.low_water),running)
+ def observe_room(self,free):
+  # Track real free memory before forecasts, not a jump in a job's estimate.
+  # A drop immediately reduces lending. An isolated rebound is not recovery.
+  now=time.monotonic()
+  if self.room and not 0<=now-self.room[-1][0]<=15:self.room.clear()
+  self.room=[row for row in self.room if now-row[0]<=12]
+  if self.room and now-self.room[-1][0]<.5:
+   t,prior=self.room[-1]
+   self.room[-1]=(t,min(prior,free))
+  else:self.room.append((now,free))
+
+ def windows_budget(self,free,running):
+  self.observe_room(free)
+  # Check the normal target as well as the high-side floor after subtracting
+  # only the explicitly eligible growth of each measured check.
+  self.maximum=admissible(free,self.retained,self.policy)
+  return admissible(free,running,self.policy)
+
+ def flexible(self,budget,gate,confidence=1.):
+  if (self.policy!=FAST or budget<=0 or not self.lendable or self.wait or gate.reason
+      or not gate.low_pressure or not self.room):return budget
+  # Discount borrowing as recent RAM swings consume the base budget.
+  # A large drop or stale CPU sample suspends borrowing, never ordinary work.
+  now=time.monotonic()
+  if (len(self.room)<2 or not 0<=now-self.room[-1][0]<=6 or not gate.samples or
+      not 0<=now-gate.samples[-1][0]<=6):return budget
+  low=min(x for _,x in self.room)
+  high=max(x for _,x in self.room)
+  # Price a drop immediately. Count a recovery only after multiple readings,
+  # keeping a quarter of its range as protection against the next dip.
+  recovered=min(recent_memory(self.room,now,self.policy)) if len(self.room)>=3 else low
+  swing=high-low-(recovered-low)*3//4
+  if low<=self.policy.target or swing>=budget:return budget
+  # Scale smoothly with CPU headroom and the base budget relative to the
+  # memory target. Each start still requires a fresh capacity check.
+  factor=gate.cpu_factor*(budget-swing)/(budget+self.policy.target)
+  total=budget+int(self.lendable*factor*confidence)
+  return max(budget,min(total,self.maximum)) if self.maximum is not None else total
+
+ def confidence(self,j,history=None):
+  # Replay recent forecasts against later peaks. Overestimates already cost
+  # capacity, so only underprediction and incomplete runs reduce confidence.
+  if history is not None:
+   import local_slots
+   key=j.get('profile')
+   samples=measurements(history.get(key,(0,()))[1])
+   def predict(rows):return local_slots.forecast(j,{key:(0,rows)})[0]
+  else:
+   samples=measurements(self.prior(j))
+   def predict(rows):return estimate(projects[j['project']],j['suite'],rows)
+  if not samples:return .8
+  score=min(1.,.8+.1*sum(bool(ok) for _,ok in samples))
+  score*=sum(bool(ok) for _,ok in samples)/len(samples)
+  error=max((max(0,1-predict(samples[:i])/peak)
+             for i,(peak,_) in enumerate(samples) if i),default=0.)
+  return score*(1-error)
+
  def admitted(self):
   # Consume a bypass only after the selected job actually started. Allow
   # another after the slot drains and a long-running blocker is still present.
   self.backfill_after=self._choice_time+BACKFILL_COOLDOWN if self.backfill else 0
   self.backfill_limit=self._choice_busy if self.backfill else 0
   self.blockers=self.occupants if self.backfill else None
- def choose(self,pending,queue,busy,free,now,hosts=(),engine_ready=True):
+ def offer_budget(self,host,base,gate,free):
+  # SSH offers contain only priority, size and age. If an exact claim
+  # failed its history check, avoid repeatedly claiming that same size.
+  limit=self.restricted_offers.get(host)
+  if limit:
+   cost,score,at=limit
+   if time.monotonic()-at>30 or cost<=self.flexible(base,gate,score):
+    self.restricted_offers.pop(host,None)
+   else:free=min(free,cost-1)
+  return free
+
+ def choose(self,pending,queue,busy,free,now,hosts=(),engine_ready=True,*,base=None,gate=None,history=None):
   # One order across shell tickets, local archives and current SSH offers.
   self.backfill=False
   self.backfill_blocked=False
   self._choice_time=now
   self._choice_busy=busy
   self.backfill_budget=free
+  self.dispatch_budget=free
+  self.selected_confidence=1.
+  self.base_budget=base
+  tickets={}
   # Refill only a vacated bypass slot. If an original blocker finishes
   # first, drain the bypass instead of perpetually replacing that blocker.
   if not busy or (self.blockers and self.occupants==self.blockers and len(self.blockers)==busy):
@@ -750,13 +865,15 @@ class MemoryPlan:
   options=[]
   if not engine_ready:queue,hosts=(),()
   for stamp,path,cost in pending:
-   try:_,rank=ticket_info(path)
+   try:info,rank=ticket_info(path)
    except (OSError,ValueError,TypeError,AttributeError):continue
+   tickets[path]=info
    options.append((rank,stamp,path,cost))
   for path in queue:
    try:
     job,rank=ticket_info(path)
     if not valid(job) or job.get('host')!='local':continue
+    tickets[path]=job
     options.append((rank,path.stat().st_mtime,path,self.predict(job)))
    except (OSError,ValueError,TypeError,AttributeError):continue
   for host in hosts:
@@ -768,8 +885,19 @@ class MemoryPlan:
   self.options=sorted(options,key=lambda row:(-row[0],row[1],str(row[2])))
   for row in self.options:
    rank,stamp,target,cost=row
-   if cost<=free:
-    if not protected:return row
+   allowed=free
+   score=1.
+   if gate is not None and base is not None and base<cost<=free:
+    if isinstance(target,str):
+     allowed=self.offer_budget(target,base,gate,free)
+    else:
+     score=self.confidence(tickets[target],history if target.suffix=='.wait' else None)
+     allowed=min(free,self.flexible(base,gate,score))
+   if cost<=allowed:
+    if not protected:
+     self.selected_confidence=score
+     self.dispatch_budget=allowed
+     return row
     # Cap the bypass relative to the protected job. Limit SSH claims
     # too, since the coordinator may see a newer list of eligible jobs.
     bound=min(3072,protected[3]*3//4)
@@ -777,11 +905,14 @@ class MemoryPlan:
     if cost<=bound and (refill or expand):
      self.backfill=True
      self.backfill_blocked=False
-     self.backfill_budget=min(free,bound)
+     self.selected_confidence=score
+     self.dispatch_budget=allowed
+     self.backfill_budget=min(allowed,bound)
      return row
     self.backfill_blocked=True
    elif not protected and busy and now-stamp>=AGE_SECONDS:
     protected=row
+    self.dispatch_budget=allowed
   return protected
  def local_candidate(self,queue,free):
   # Recheck the selected request against a fresh memory sample.
@@ -799,11 +930,14 @@ class MemoryPlan:
   running=self.running(active,unknown,host)
   host=min(mem(),host-self.low_water)
   ok,remaining,growth=fit(host,vm,cost,running,self.policy)
-  if not ok and gate and cost<=3072:
-   baseline=admissible(min(host,vm),running,self.policy)
-   if cost<=self.flexible(baseline,gate):
-    # Only the shortfall comes from the established growth allowance.
-    ok,remaining,growth=fit(host,vm,baseline,running,self.policy)
+  if not ok and gate:
+   baseline=self.windows_budget(min(host,vm),running)
+   score=self.confidence(j)
+   if cost<=self.flexible(baseline,gate,score):
+    ok,remaining,growth=fit(host,vm,cost,self.retained,self.policy)
+    if ok:log('Managed check fits with borrowedMiB='+str(cost-baseline))
+   elif j.get('host','local')!='local' and cost<=self.flexible(baseline,gate):
+    self.restricted_offers[j['host']]=(cost,score,time.monotonic())
   self.wait=None if ok else {'job':j['id'],'estimateMiB':cost,'growthMiB':growth,
        'projectedMiB':remaining,'hostMiB':host,'dockerMiB':vm,'at':int(time.time())}
   return ok
@@ -1144,6 +1278,17 @@ export PATH="$sync_dir:$PATH"
 echo "worker: bare sync restricted to the test filesystem"
 """
 
+def container_temp(config):
+ # Only variable names cross the boundary. The host directory is never mounted.
+ names={'TEMP','TMP','TMPDIR'}
+ extra=config.get('testTemp',[])
+ if isinstance(extra,list):
+  names.update(k for k in extra if isinstance(k,str) and re.fullmatch('[A-Z][A-Z0-9_]*_TEST_TMP',k))
+ if os.name=='nt':
+  names.update(k for k in local_slots.BUILD_ENV if k.endswith('_TEST_TMP'))
+ return [arg for k in sorted(names) for arg in ('-e',k+'=/tmp')]
+
+
 def unit_command(config,command):
  return (SCOPED_SYNC if config.get('scopeTestSync') is True else '')+command
 
@@ -1231,6 +1376,7 @@ class Job:
    env=[arg for key in ('TURBO_CONCURRENCY','npm_config_workspace_concurrency',
         'GOMAXPROCS','RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL')
         for arg in ('-e',key+'='+width)]
+   env+=container_temp(projects.get(self.j.get('project'),{}))
    proc=sp.Popen(docker+['exec',*env,'-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
    try:
     while True:
@@ -1622,7 +1768,8 @@ def publish_status(snapshot,stem='status'):
    time.sleep(.02*(attempt+1))
 
 def serve(launch_id=None,held=None):
- import msvcrt,local_slots
+ import msvcrt,local_slots,wsl_cache,scout_setup
+ reclaim=wsl_cache.Reclaimer(state,run,mem,log)
  f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
@@ -1665,13 +1812,21 @@ def serve(launch_id=None,held=None):
   if held is not None:held.close()  # ShellHistory has reopened the active tickets.
   reload_marker=state/('reload-'+launch_id) if launch_id else None
   load=CpuPlan();admission=Admission()
-  jobs={};index=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
+  jobs={};index=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0;next_scout=0
   while not (state/STOP_MARKER).exists():
    if reload_marker and reload_marker.exists():
     reload_marker.unlink()
     break
    try:
     monitor.phase('configuration')
+    if time.monotonic()>=next_scout:
+     next_scout=time.monotonic()+15
+     try:
+      message=scout_setup.configure(local_slots)
+      if message and not (state/'scout-setup.pending').exists():log(message)
+     except (OSError,ValueError,KeyError) as error:
+      log('Deferred Docker preference: '+type(error).__name__)
+      next_scout=time.monotonic()+600
     plan.policy=admission.policy=scheduling()
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
@@ -1721,7 +1876,9 @@ def serve(launch_id=None,held=None):
     base_budget=admission.budget(time.monotonic(),used,busy,limit,free,processors)
     budget=plan.flexible(base_budget,admission)
     if queue and len(hosts)==1 and not active:engine.refresh()
-    choice=plan.choose(pending,queue,busy,budget,now,hosts[1:],engine.ready())
+    choice=plan.choose(pending,queue,busy,budget,now,hosts[1:],engine.ready(),
+                       base=base_budget,gate=admission,history=history.history)
+    budget=plan.dispatch_budget
     target_slots=admission.target(busy,budget,plan,choice)
     # Keep room for one competing job even while spacing starts.
     waiting=max(target_slots-busy,int(bool(plan.options)))
@@ -1741,7 +1898,7 @@ def serve(launch_id=None,held=None):
      elif isinstance(target,str):hold='next SSH poll'
     if hold and hold!='next SSH poll':snapshot['slotTarget']=busy
     snapshot.update(queueHold=hold,nextEstimateMiB=cost if choice else None,
-                    dispatchBudgetMiB=budget,growthAllowanceMiB=budget-base_budget,lendableMiB=plan.lendable,
+                    dispatchBudgetMiB=budget,baseBudgetMiB=base_budget,growthAllowanceMiB=budget-base_budget,lendableMiB=plan.lendable,
                     smallestWaitingMiB=min((row[3] for row in plan.options),default=None),concurrencyLimit=admission.ceiling,startSpacingSeconds=admission.delay,
                     recentCpuPercent=round(admission.mean*100) if admission.mean is not None else None,
                     backfill=plan.backfill,backfillCooldown=max(0,int(plan.backfill_after-now)),
@@ -1759,6 +1916,8 @@ def serve(launch_id=None,held=None):
     if launch_id:snapshot.update(launchId=launch_id,canReload=not jobs and not draining)
     snapshot['listenerId']=monitor.token
     snapshot['dockerReady']=engine.ready()
+    snapshot['dockerReclaim']=reclaim.tick(snapshot,engine,admission.low_pressure,
+                                           config.get('dockerMemoryReclaim',True))
     monitor.phase('status publication')
     publish_status(snapshot)
     monitor.progress=time.monotonic()
@@ -1772,11 +1931,16 @@ def serve(launch_id=None,held=None):
     if h=='local':
      if not ready or not isinstance(target,P) or cost>budget:time.sleep(1);continue
      fresh=plan.capacity(mem(),active.values(),len(live)-len(active))
-     free=min(budget,plan.flexible(max(0,fresh-admission.reserve(busy)),admission))
+     baseline=max(0,fresh-admission.reserve(busy))
+     score=plan.selected_confidence
+     if baseline<cost<=base_budget:
+      info,_=ticket_info(target)
+      score=plan.confidence(info,history.history if target.suffix=='.wait' else None)
+     free=min(budget,plan.flexible(baseline,admission,score))
      if target.suffix=='.wait':
       if local_slots.grant([(stamp,target,cost)],free,history):
        admission.started(time.monotonic());plan.admitted()
-       log('Granted a local Claude check slot occupied='+str(busy+1)+' cpuTarget='+str(admission.ceiling)+' priority='+str(rank)+' waited='+str(int(now-stamp))+'s')
+       log('Granted a local Claude check slot occupied='+str(busy+1)+' cpuTarget='+str(admission.ceiling)+' priority='+str(rank)+' waited='+str(int(now-stamp))+'s borrowedMiB='+str(max(0,cost-baseline)))
       continue
      selected,j=plan.local_candidate([target],free)
     elif time.time()>nextpoll.get(h,0):
@@ -1793,7 +1957,8 @@ def serve(launch_id=None,held=None):
       monitor.phase('SSH poll')
       # Leave one discovery slot for new work that has not been offered yet.
       slots=max(1,target_slots,busy+int(status=='ready'))
-      j=peer.poll(sys.modules[__name__],h,'windows',status,busy,slots,plan.backfill_budget if claim else free,renew,plan=plan)
+      offer=plan.offer_budget(h,base_budget,admission,plan.backfill_budget) if claim else free
+      j=peer.poll(sys.modules[__name__],h,'windows',status,busy,slots,offer,renew,plan=plan)
       if plan.offers.get(h,(0,()))[1]:
        nextpoll[h]=time.time()+(max(3,admission.delay) if limit is None or busy<limit else 12)
      except Exception:
@@ -1833,6 +1998,7 @@ def serve(launch_id=None,held=None):
     tune_jobs([job],active,width)
     jobs[pool.submit(job.execute)]=job;admission.started(time.monotonic());plan.admitted()
    except Exception as e:log('poll failure: '+type(e).__name__);time.sleep(8)
+ reclaim.request=None
  for item in active.values():
   if item['id'] not in draining:plan.record(item)
  status_file=state/'status.json'

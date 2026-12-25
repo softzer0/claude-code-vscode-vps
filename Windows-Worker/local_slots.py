@@ -84,7 +84,7 @@ def classify(command):
         if not part or part.startswith('#'):continue
         if READER.match(part) and '$(' not in part and chr(96) not in part:continue
         value=part.replace('\\','/').replace('"','').replace("'","")
-        if not HEAVY.search(value):continue
+        if not HEAVY.search(value) and not re.search(r'(?i)\bcheck_storage\.py\s+node\s+',value):continue
         if re.search(r'\b(?:lint|eslint)\b',value,re.I):sizes.append('light')
         elif re.search(r'\b(?:phpunit|pytest|pest|artisan|typecheck|tsc|install)\b',value,re.I):sizes.append('regular')
         elif bounded_vitest(value):sizes.append('regular')
@@ -117,7 +117,7 @@ def container_key(command):
     return hashlib.sha256(names.pop().encode()).hexdigest()[:32]
 
 
-def docker_target(args,anonymous=False):
+def docker_target(args,anonymous=False,profile=False):
     """Identify a single local CLI target before the image or command."""
     if args[:2]==['--context','desktop-linux']:args=args[2:]
     elif args[:1]==['--context=desktop-linux']:args=args[1:]
@@ -129,12 +129,19 @@ def docker_target(args,anonymous=False):
              '--memory-swap','--security-opt','--cap-drop','--tmpfs','--mount','--pull',
              '--add-host','--pids-limit','--shm-size','--network-alias','--publish'}
     target=None
+    shape=[]
+    ceiling=0
     i=1
     while i<len(args):
         arg=args[i]
         i+=1
-        if arg in flags:continue
+        if arg in flags:
+            shape.append(arg)
+            continue
         if not arg.startswith('-'):
+            if profile:
+                if op!='run' or '--rm' not in shape or not re.fullmatch(r'[\w.:/@-]+',arg):return None
+                return [*shape,*args[i-1:]],ceiling
             if op=='exec':target=arg
             elif anonymous and target is None and '--rm' in args[1:i-1] and i<len(args):
                 # Compare the post-expansion invocation without storing it.
@@ -150,6 +157,12 @@ def docker_target(args,anonymous=False):
         if key=='--name':
             if op!='run' or target is not None:return None
             target=value
+        elif profile:
+            shape.extend([key,value])
+            if key in ('--memory','-m'):
+                match=re.fullmatch(r'([1-9]\d{0,4})([mMgG])',value)
+                if not match or ceiling:return None
+                ceiling=int(match[1])*(1024 if match[2].lower()=='g' else 1)
     else:return None
     if not target or target.startswith('opscheck-') or not re.fullmatch(r'[a-zA-Z0-9][\w.-]*',target,re.ASCII):
         return None
@@ -201,10 +214,40 @@ def worktree_scope(folder):
     return None
 
 
+def without_reporting(text):
+    """Discard simple log/exit wrappers for matching only. Never execute or rewrite them."""
+    text=re.sub(r'^set -o pipefail[ \t]*(?:;|\n)\s*','',text.strip())
+    # Keep a compound workload distinct if anything except reporting follows it.
+    status=re.search(r'(?:;|\n)\s*(\w{1,32})=\$\?\s*(?:;|\n)',text)
+    if status:
+        var=r'\$'+re.escape(status[1])
+        tail=[x.strip() for x in re.split(r'[;\n]',text[status.end():]) if x.strip()]
+        if (tail and re.fullmatch(r'exit\s+"?'+var+'"?',tail[-1])
+            and all(re.fullmatch(r'(?:head|tail)\s+(?:-n\s*)?-?\d+\s+[\w.:/-]+|echo\s+["\w .:=-]*'+var+'"?',x)
+                    for x in tail[:-1])):
+            text=text[:status.start()].strip()
+    text=re.sub(r'\s+2>&1(?=\s|$)','',text)
+    text=re.sub(r'\s*\|\s*(?:head|tail)\s+(?:-n\s*)?-?\d+\s*$','',text)
+    text=re.sub(r'\s+(?:1?>|>>)\s*[\w.:/-]+\s*$','',text)
+    return re.sub(r'^timeout\s+\d+[smh]?\s+','',text).strip()
+
+
+def disposable(command):
+    """One literal Docker run. Never treat a limit inside the image command as a host limit."""
+    text=re.sub(r'\A(?:\s*#\s*queue-(?:priority|size):[^\n]*\n)*','',command)
+    text=without_reporting(text)
+    if re.search(r'[;&|\n\r$\x60<>%*?]',text):return None
+    match=re.match(r'^(?:MSYS_NO_PATHCONV=1\s+)?docker(?:\.exe)?\s+',text)
+    if not match:return None
+    try:args=shlex.split(text[match.end():].replace('\\','/'))
+    except ValueError:return None
+    return docker_target(args,profile=True)
+
+
 def command_shape(cwd,command):
     # Resolve one literal cd. Complex shell scripts retain exact matching.
-    text=command.strip()
-    move=re.match(r"""^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)\s*""",text)
+    text=without_reporting(command)
+    move=re.match(r"""^cd\s+(?:--\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)\s*""",text)
     if move:
         dest=next(x for x in move.groups() if x is not None)
         if re.search(r'[$\x60~%*?]',dest) or dest.startswith(('//','\\\\')):return None
@@ -216,16 +259,18 @@ def command_shape(cwd,command):
     common,relative,root=scope
     # Ignore cosmetic output differences. Keep filters, coverage, concurrency,
     # package selection and the number and directories of test files.
-    text=re.sub(r'\s+2>&1(?=\s|$)','',text)
-    text=re.sub(r'\s*\|\s*(?:head|tail)\s+(?:-n\s*)?-?\d+\s*$','',text)
-    # A log destination and a wall-time bound are not workload identity.
-    text=re.sub(r'\s+(?:1?>|>>)\s*[\w.:/-]+\s*$','',text)
-    text=re.sub(r'^timeout\s+\d+[smh]?\s+','',text)
+    text=without_reporting(text)
     if re.search(r'[;&|\n$\x60<>]',text):return None
     try:args=shlex.split(text.replace('\\','/'))
     except ValueError:return None
     if not args:return None
     args=[a.replace(root.as_posix()+'/', './') for a in args]
+    if args[0].startswith('node_modules/.bin/'):args[0]='./'+args[0]
+    if args[0].startswith('./node_modules/.bin/') and re.fullmatch(r'vitest|jest|tsc|eslint',args[0].split('/')[-1]):
+        args[0]=args[0].split('/')[-1]
+    if 'vitest' in args and args.count('--maxWorkers')==1:
+        pos=args.index('--maxWorkers')
+        if pos+1<len(args) and args[pos+1].isdigit():args[pos:pos+2]=['--maxWorkers='+args[pos+1]]
     if not re.fullmatch(r'(?:[.]/node_modules/.bin/)?(?:pnpm|npm|npx|yarn|bun|vitest|jest|node|tsc|tsgo|eslint|pytest|python3?|cargo|go|dotnet|turbo)(?:\.cmd)?',args[0]):return None
     shape=[]
     for arg in args:
@@ -242,8 +287,16 @@ def fingerprint(event,command):
     # Labels and priority are routing metadata, not part of the workload.
     lines=command.splitlines()
     while lines and re.match(r'#\s*queue-(?:priority|size):',lines[0].strip()):lines=lines[1:]
-    if not event.get('cwd') or (EXTERNAL.search('\n'.join(lines)) and container_key(command)=='-'):return '-'
+    if not event.get('cwd'):return '-'
     body='\n'.join(lines).strip()
+    if EXTERNAL.search(body):
+        run=disposable(body)
+        if run:
+            scope=worktree_scope(event['cwd'])
+            location=scope[:2] if scope else os.path.normcase(os.path.normpath(event['cwd']))
+            key=['docker-run-v1',location,event['tool_name'],run[0]]
+            return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+        if container_key(command)=='-':return '-'
     shape=command_shape(event['cwd'],body)
     key=[event['tool_name'],shape] if shape else [os.path.normcase(os.path.normpath(event['cwd'])),event['tool_name'],body]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
@@ -300,6 +353,16 @@ def load_peaks(state):
 
 
 def forecast(info,history):
+    cost,hits=_forecast(info,history)
+    limit=info.get('dockerLimitMiB')
+    # Only a literal single-container command supplies this bound. Allow
+    # for the native CLI and never use it for a running job's measured peak.
+    if type(limit) is int and 0<limit<=65536:
+        cost=min(cost,max(1024,limit+256))
+    return cost,hits
+
+
+def _forecast(info,history):
     default=COSTS[info['size']]
     _,rows=history.get(info.get('profile'),(0,()))
     successes=sum(ok for _,ok in rows)
@@ -328,6 +391,7 @@ def forecast(info,history):
     floor=default
     if successes>=2:floor=max(1024,default*3//8)
     elif successes==len(rows)==1:floor=max(1024,(default*3+3)//4)
+    if len(rows)>=3 and all(ok for _,ok in rows[-3:]):floor=min(floor,max(768,default//4))
     return max(floor,((padded+127)//128)*128),successes
 
 
@@ -626,6 +690,8 @@ class ShellHistory:
                     continue
                 if keys.count(key)!=1:
                     job['ambiguous']=True
+                    job['missed']=True
+                    job.pop('vm_at',None)
                     continue
                 clients=job['info'].get('clients',{})
                 if ((job.get('discovered') and job.get('lookup') not in clients)
@@ -639,6 +705,21 @@ class ShellHistory:
                     job.pop('vm_at',None)
                     job['missed']=True
                     continue
+                if job.get('ambiguous'):
+                    # A peer has left. Resume only after a fresh, exclusive
+                    # observation. The incomplete history stays disqualified.
+                    if not (len(clients)==1 and all(clients.values()) and used and limit and
+                            len(ids)==1 and re.fullmatch('[a-f0-9]{64}',ids[0])):continue
+                    job.pop('ambiguous')
+                if 'dockerLimitMiB' in job['info']:
+                    # A disposable container can get a new name on each run.
+                    # Require one immutable ID, promptly sampled without gaps.
+                    first=job.get('dockerSince',now)
+                    if (not ids or not ids[0] or not clients
+                            or job.setdefault('measuredId',ids[0])!=ids[0]
+                            or now-job.get('measuredAt',first)>8):
+                        job['missed']=True
+                    job['measuredAt']=now
                 job['limit']=limit
                 job['vm']=used
                 job['vm_at']=now
@@ -679,7 +760,13 @@ class ShellHistory:
         samples=reservations([job['info'] for _,job in jobs],observe=True)
         for (key,job),(_,used) in zip(jobs,samples):
             info=job['info']
-            if info.get('external') and not info.get('container'):job['missed']=True
+            if 'dockerLimitMiB' in info and info.get('external'):
+                clients=info.get('clients',{})
+                job.setdefault('dockerSince',time.monotonic())
+                if (len(clients)!=1 or not all(clients.values())
+                        or job.setdefault('singleClient',clients)!=clients):
+                    job['missed']=True
+            elif info.get('external') and not info.get('container'):job['missed']=True
             used+=self._vm(job)
             job['peak']=max(job['peak'],used)
             job['count']+=int(used>=32)
@@ -693,9 +780,14 @@ class ShellHistory:
             try:(self.state/'slots'/(key+'.sample')).unlink(missing_ok=True)
             except OSError:pass
             # A listener handover may miss an interim peak or container.
-            if job.get('inherited') or job.get('missed') or info.get('unmeasured') or job.get('discovered'):continue
+            if job.get('inherited') or job.get('missed') or info.get('unmeasured'):continue
             if not PROFILE.fullmatch(info.get('profile','')):continue
-            if info.get('container'):
+            if 'dockerLimitMiB' in info:
+                if (not job.get('ambiguous') and job.get('singleClient') and job.get('measuredId')
+                        and job.get('vm_samples',0)>=3 and time.monotonic()-job['measuredAt']<=8):
+                    self.learn(info['profile'],job['peak'],ok)
+            elif job.get('discovered'):continue
+            elif info.get('container'):
                 if not job.get('ambiguous') and job.get('vm_samples',0)>=2:
                     self.learn(info['profile'],job['peak'],ok)
             elif not info.get('external'):
@@ -774,7 +866,9 @@ def hook(event):
         return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(exc)}}
     args+=options+[container_key(command)]
     family=family_key(event,command)
-    if family!='-':args.append(family)
+    run=disposable(command)
+    if run and run[1]<=65536:args.extend([family,str(run[1])])
+    elif family!='-':args.append(family)
     # Only the validated digit crosses back to the shell. Capture the parent
     # before command substitution so the ticket belongs to the actual shell.
     keys=('TURBO_CONCURRENCY','npm_config_workspace_concurrency','GOMAXPROCS',
@@ -796,8 +890,10 @@ def hook(event):
             prefix+='export '+' '.join(k+'='+shlex.quote(v) for k,v in BUILD_ENV.items())+'\n'
         else:
             prefix+=''.join("$env:"+k+"='"+v.replace("'","''")+"'\n" for k,v in BUILD_ENV.items())
+    import check_storage
+    adjusted=check_storage.docker_command(command,BUILD_ENV)
     return {'hookSpecificOutput':{'hookEventName':'PreToolUse',
-            'updatedInput':dict(inputs,command=prefix+command),
+            'updatedInput':dict(inputs,command=prefix+adjusted),
             'additionalContext':'This command waits for a shared Windows worker slot. Use the background option for long checks. A wait is not a pass.'}}
 
 
@@ -850,7 +946,7 @@ def birth(pid):
     return _sample(pid,False)[0]
 
 
-def _children(external=None):
+def _children(external=None,names=None):
     # Reject PIDs born after the snapshot began, even if Windows recycles one.
     if sys.platform!='win32':raise OSError('Windows process data unavailable')
     cutoff=ctypes.c_uint64()
@@ -863,6 +959,7 @@ def _children(external=None):
         entry.size=ctypes.sizeof(entry)
         more=api.Process32FirstW(w.HANDLE(snapshot),ctypes.byref(entry))
         while more:
+            if names is not None:names.add(entry.exe.lower())
             children.setdefault(entry.parent,[]).append(entry.pid)
             if external is not None and EXTERNAL.search(entry.exe):external[entry.pid]=entry.exe.lower()=='docker.exe'
             more=api.Process32NextW(w.HANDLE(snapshot),ctypes.byref(entry))
@@ -972,7 +1069,7 @@ def grant(pending,free,history=None):
     return False
 
 
-def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-'):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-'):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -993,6 +1090,8 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
           'waiter':os.getpid(),'started':birth(os.getpid())}
     if PROFILE.fullmatch(container):data['container']=container
     elif PROFILE.fullmatch(family) and PROFILE.fullmatch(profile):data['family']=family
+    if re.fullmatch('0|[1-9][0-9]{0,4}',docker_limit) and int(docker_limit)<=65536:
+        data['dockerLimitMiB']=int(docker_limit)
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
     tmp=path.with_suffix('.new')
@@ -1069,7 +1168,11 @@ def queue_guidance(folder,enable):
           "(optional short label). Add a separate leading `# queue-size: small` line for a focused, low-memory check "
           "or `# queue-size: large` for a heavy build. Omit when uncertain. In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
           "Replace Queue with `Priority -JobId ID -Priority 80` to reorder a waiting job across sessions. "
-          "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work.")
+          "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work. "
+          "For a self-contained disposable Node test bundle prefer `python \""+
+          (ROOT/'check_storage.py').as_posix()+"\" node FILE.mjs` (no host mounts, dependencies or network). "
+          "Use the native runner for Windows, network, sibling file or installed dependency requirements. "
+          "Keep native scratch in the worker temp directory. Avoid overriding TEMP or TMP with worktree paths.")
     if before.count(start)!=before.count(end) or before.count(start)>1 or before.find(end)<before.find(start):
         raise ValueError('Ambiguous queue guidance section')
     nl=b'\r\n' if b'\r\n' in before else b'\n'
@@ -1114,10 +1217,12 @@ def configure(home,enable):
 if __name__=='__main__':
     mode=sys.argv[1]
     if mode in ('wait','wait-width'):
-        if len(sys.argv) in (7,9,10,11):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
+        if len(sys.argv) in (7,9,10,11,12):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
         else:width=wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
         if mode=='wait-width':print(width)
     elif mode=='hook':
+        # Isolated Python excludes even the directory of this trusted script.
+        sys.path.insert(0,str(ROOT))
         result=hook(json.load(sys.stdin.buffer))
         if result:print(json.dumps(result))
     elif mode in ('enable','disable'):configure(Path.home(),mode=='enable')
