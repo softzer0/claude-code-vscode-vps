@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
-  [ValidateSet('Start','Status','Stop','Submit','List','Register','Queue','Priority')]
+  [ValidateSet('Start','Reload','Status','Stop','Submit','List','Register','Queue','Priority','Mode')]
   [string]$Action='Status',
   [string]$Project,
+  [ValidateSet('throughput','balanced','conservative')][string]$SchedulingMode,
   [string]$Suite='test',
   [ValidateSet('small','normal','large')][string]$Size='normal',
   [switch]$FailFast,
@@ -15,7 +16,7 @@ param(
 $ErrorActionPreference='Stop'
 $scriptPath=Join-Path $PSScriptRoot 'runner.py'
 $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-if($Action -eq 'Start'){
+if($Action -in 'Start','Reload'){
   $dir=Join-Path $PSScriptRoot 'state'
   if(!(Test-Path -LiteralPath $dir -PathType Container)){
     if(Test-Path -LiteralPath "$PSScriptRoot\storage.local.json"){throw 'Worker storage unavailable. Check the configured volume.'}
@@ -30,7 +31,16 @@ if($Action -eq 'Start'){
   $launch=[guid]::NewGuid().ToString('N')
   $log=Join-Path $dir "startup-$launch.txt"
   $statusPath=Join-Path $dir 'status.json'
-  $desktop.ShellExecute($python,('-B "{0}" serve {1}' -f $scriptPath,$launch),$PSScriptRoot,'open',0)
+  $arguments='-B "{0}" serve {1}' -f $scriptPath,$launch
+  if($Action -eq 'Reload'){
+    $prior=Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+    if(!$prior.canReload -or $prior.active.Count -or $prior.draining.Count -or $prior.launchId -cnotmatch '^[0-9a-f]{32}$'){
+      throw 'Reload requires a compatible listener with no managed container jobs. Native checks can keep running.'
+    }
+    $arguments+=' '+$prior.launchId
+    $ListenerOnly=$true
+  }
+  $desktop.ShellExecute($python,$arguments,$PSScriptRoot,'open',0)
   # ShellExecute has no process handle. Accept only this launch's first
   # heartbeat, never a leftover status file or a different running worker.
   $deadline=[DateTime]::UtcNow.AddSeconds(30)
@@ -64,7 +74,11 @@ if($Action -eq 'Register'){
   Write-Output "Registered $SshAlias"
   return
 }
-if($Action -in 'Queue','Priority'){
+if($Action -eq 'Mode'){
+  $flags=@()
+  if($SchedulingMode){$flags+=$SchedulingMode.ToLowerInvariant()}
+  & $python -B $scriptPath mode @flags
+}elseif($Action -in 'Queue','Priority'){
   $flags=@()
   if($Action -eq 'Priority'){
     if(!$JobId -or !$PSBoundParameters.ContainsKey('Priority')){throw 'Use Priority -JobId ID -Priority 0..100'}

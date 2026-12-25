@@ -2,6 +2,7 @@
 import hashlib, json, os, re, secrets, stat, time
 
 LEASE=300
+SLOT_LIMIT=256
 OFFLINE=120
 PEER=re.compile(r'(?:windows|linux|macos)-[a-f0-9]{16}')
 STATES={'ready','busy','memory','preview','engine','starting','storage'}
@@ -11,7 +12,7 @@ def require(ok):
 
 def validate(data,projects):
     require(isinstance(data,dict) and PEER.fullmatch(data['worker']) and data['state'] in STATES)
-    for k,limit in [('busy',6),('slots',6),('free',16777216)]:
+    for k,limit in [('busy',SLOT_LIMIT),('slots',SLOT_LIMIT),('free',16777216)]:
         require(type(data[k]) is int and 0<=data[k]<=limit)
     require(1<=data['slots'] and isinstance(data['projects'],dict) and len(data['projects'])<=256)
     result={k:data[k] for k in ('worker','state','busy','slots','free')}
@@ -60,7 +61,7 @@ def poll(base,data,projects,jobs,save,now=None):
     peer=validate(data,projects)
     worker=peer['worker']
     renew=data.get('renew',{})
-    require(isinstance(renew,dict) and len(renew)<=6)
+    require(isinstance(renew,dict) and len(renew)<=SLOT_LIMIT)
     peer['at']=now
     pending=[j for j in jobs() if j['status'] in ('queued','running')]
     candidate=None
@@ -109,7 +110,10 @@ def poll(base,data,projects,jobs,save,now=None):
         ticket={k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
         if data.get('testIndex') is True:ticket['testIndex']=True
         if data.get('sizeHints') is True:ticket['sizeHint']=candidate.get('sizeHint','normal')
-    if data.get('wantOffers') is True:return {'ticket':ticket,'offers':offers[:20]}
+    if data.get('wantOffers') is True:
+        reply={'ticket':ticket,'offers':offers[:20]}
+        if data.get('wantSlotLimit') is True:reply['slotLimit']=SLOT_LIMIT
+        return reply
     return ticket
 
 LOCK_TTL=30*86400

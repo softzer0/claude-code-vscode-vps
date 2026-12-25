@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Resource-aware outbound worker for a dedicated Linux user, independent of the development host."""
-import concurrent.futures as cf
 import fcntl,json,os,re,shutil,sys,time
 from pathlib import Path
 os.umask(0o077)
@@ -14,14 +13,15 @@ if MAC:
 else:
     import local_job
 
-def capacity():
+def capacity(policy=r.FAST):
     if MAC:return desktop.capacity(r)
     if os.geteuid()==0 or os.access('/var/run/docker.sock',os.W_OK) or not os.access('/usr/bin/podman',os.X_OK):return 'engine',0
     info=json.loads(r.dc('info','--format','json',timeout=10))['host']
     if not info['security']['rootless'] or info['cgroupVersion']!='v2':return 'engine',0
     if shutil.disk_usage(ROOT).free<8192*1048576:return 'storage',0
     available=int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines()
-                       if s.startswith('MemAvailable:')))//1024-1536
+                       if s.startswith('MemAvailable:')))//1024
+    available-={r.FAST:896,r.BALANCED:1536,r.CAUTIOUS:2048}[policy]
     cg=Path('/sys/fs/cgroup')/Path('/proc/self/cgroup').read_text().split('::')[-1].strip().lstrip('/')
     for folder in (cg,*cg.parents):
         if folder==Path('/sys/fs/cgroup'):break
@@ -29,9 +29,7 @@ def capacity():
         used=int((folder/'memory.current').read_text())
         for key in ('memory.max','memory.high'):
             bound=(folder/key).read_text().strip()
-            if bound.isdigit():available=min(available,(int(bound)-used)//1048576-512)
-    load=os.getloadavg()[0]
-    if load>len(os.sched_getaffinity(0))*0.85:return 'busy',0
+            if bound.isdigit():available=min(available,(int(bound)-used)//1048576-policy.floor)
     free=available
     return ('ready' if free>=1024 else 'memory'),max(0,free)
 
@@ -52,16 +50,49 @@ def execute(job):
     try:return job.execute()
     finally:clean(job.folder)
 
+def cpu_capacity(samples=None):
+    # A constrained parent can saturate even when the host is mostly idle.
+    if MAC:return 1,None
+    cores=min(os.cpu_count() or 1,len(os.sched_getaffinity(0)))
+    pressure=None
+    now=time.monotonic()
+    # A process may see more logical CPUs than its parent cgroup can use.
+    root=Path('/sys/fs/cgroup')
+    try:
+        relative=Path('/proc/self/cgroup').read_text().split('::')[-1].strip().lstrip('/')
+        group=root/relative if '..' not in Path(relative).parts else root
+        while True:
+            quota=group/'cpu.max'
+            if quota.is_file():
+                maximum,period=quota.read_text().split()
+                if maximum!='max':
+                    share=int(maximum)/int(period)
+                    cores=min(cores,max(1,int(share)))
+                    if samples is not None:
+                        stats=(group/'cpu.stat').read_text().splitlines()
+                        usage=int(next(line.split()[1] for line in stats if line.startswith('usage_usec ')))
+                        old=samples.get(group)
+                        samples[group]=(now,usage)
+                        if old and now>old[0] and usage>=old[1]:
+                            ratio=(usage-old[1])/((now-old[0])*1_000_000*share)
+                            pressure=max(pressure or 0,min(1.,ratio))
+            if group==root:break
+            group=group.parent
+    except (OSError,ValueError,ZeroDivisionError,StopIteration,IndexError):return 1,1.
+    return cores,pressure
+
+
 def slots():
-    # The standalone service may serve several development hosts. Do not
-    # change the development VPS's separate one-shot execution policy.
+    # Optional local ceiling. Host registrations still live in projects.json.
     if MAC:return 1
-    cores=len(os.sched_getaffinity(0))
-    return min(3,max(1,cores//2))
+    try:configured=json.loads((ROOT/'hosts.json').read_bytes()).get('maxJobs','auto')
+    except FileNotFoundError:configured='auto'
+    except (OSError,ValueError,AttributeError):return 1
+    return r.slot_limit(configured)
 
 
 def available(plan,active):
-    status,free=capacity()
+    status,free=capacity(plan.policy)
     # capacity() has already deducted Linux host and parent cgroup headroom.
     growth=r.growth_budget(plan.running(active,0))[1]
     free=max(0,free-growth)
@@ -70,17 +101,19 @@ def available(plan,active):
 
 
 def serve():
-    limit=slots()
-    with (r.state/'listener.lock').open('a') as lock,cf.ThreadPoolExecutor(max_workers=limit) as pool:
+    with (r.state/'listener.lock').open('a') as lock,r.job_executor() as pool:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         for marker in r.state.glob('*/podman.pending'):
             if re.fullmatch('[0-9a-f]{16}',marker.parent.name):clean(marker.parent)
         jobs={}
         active={}
         cpu=r.CpuPlan()
+        load=r.CpuPlan()
+        quota_samples={}
+        admission=r.Admission()
         plan=r.MemoryPlan()
         index=0
-        last=last_poll=last_start=-1000
+        last=last_poll=-1000
         while True:
             try:
                 for task,job in list(jobs.items()):
@@ -89,10 +122,22 @@ def serve():
                     if task.exception():r.log(key+' worker error '+type(task.exception()).__name__)
                     plan.record(active.pop(key))
                     del jobs[task]
-                if active:plan.refresh(active.values(),force=True)
+                admission.policy=plan.policy=r.scheduling()
+                cores,pressure=cpu_capacity(quota_samples)
+                limit=slots()
+                if active:plan.refresh(active.values())
                 now=time.monotonic()
-                if now-last_poll<(12 if active or any(rows for _,rows in plan.offers.values()) else 25):
-                    time.sleep(3)
+                try:
+                    used=load.utilization(cores)
+                    if pressure is not None and used is not None:used=max(pressure,used)
+                except (OSError,ValueError):used=None
+                # Sample between polls. Shorten the next poll for known queued
+                # work, including when the previous job finished early.
+                pending=any(rows for _,rows in plan.offers.values())
+                interval=3 if pending and (limit is None or len(jobs)<limit) else 12 if jobs else 25
+                if now-last_poll<interval:
+                    admission.budget(now,used,len(jobs),limit,0,cores)
+                    time.sleep(1 if jobs or pending else 3)
                     continue
                 last_poll=now
                 if not jobs:
@@ -106,7 +151,10 @@ def serve():
                 peer.flush(r,hosts,list(active))
                 try:status,free=available(plan,active.values())
                 except Exception:status,free='engine',0
-                cpu.refresh(active.values(),free)
+                cpu.refresh(active.values(),free,engine_cores=cores)
+                waiting=sum(len(rows) for at,rows in plan.offers.values() if 0<=time.time()-at<55)
+                width,_=r.parallelism(cores,admission.mean,free,len(jobs),waiting,limit,plan.policy)
+                r.tune_jobs(jobs.values(),active,width)
                 if hosts:
                     index=(index+1)%len(hosts)
                     ordered=hosts[index:]+hosts[:index]
@@ -114,14 +162,18 @@ def serve():
                     for host in ordered:
                         try:
                             renew={j.j['id']:j.j['lease'] for j in jobs.values() if j.j['host']==host}
-                            choice=plan.choose([],[],bool(jobs),free,time.time(),hosts)
+                            budget=admission.budget(time.monotonic(),used,len(jobs),limit,free,cores)
+                            if not MAC:budget=plan.flexible(budget,admission)
+                            choice=plan.choose([],[],len(jobs),budget,time.time(),hosts)
                             plan.floor=0
                             if choice:
                                 rank,_,target,cost=choice
-                                plan.floor=rank+int(host!=target or cost>free)
-                            busy=len(jobs)>=limit or time.monotonic()-last_start<12 or plan.floor>100
+                                plan.floor=rank+int(host!=target or cost>budget)
+                            busy=bool(admission.reason and status=='ready') or plan.floor>100
+                            target_slots=admission.target(len(jobs),budget,plan,choice)
+                            advertised=max(1,target_slots,len(jobs)+int(not busy and status=='ready'))
                             j=peer.poll(r,host,'macos' if MAC else 'linux','busy' if busy else status,
-                                        len(jobs),limit,free,renew,plan=plan)
+                                        len(jobs),advertised,free if busy else plan.backfill_budget,renew,plan=plan)
                             if not j:continue
                             folder=r.state/j['id']
                             if folder.exists():
@@ -130,7 +182,10 @@ def serve():
                                 if not r.prepare_retry(j,folder):continue
                             current,remaining=available(plan,active.values())
                             cost=plan.predict(j)
-                            if busy or current!='ready' or cost>remaining:
+                            reserve=admission.reserve(len(jobs))
+                            checked=remaining-reserve
+                            if not MAC:checked=plan.flexible(checked,admission)
+                            if busy or current!='ready' or cost>min(budget,checked):
                                 r.rpc(j,'_release')
                                 continue
                             job=r.Job(j) if MAC else local_job.LocalJob(j)
@@ -138,17 +193,22 @@ def serve():
                             # does not shrink the configured heap or container limit.
                             job.cost=min(remaining,5120,r.estimate(r.projects[j['project']],j['suite']))
                             item=plan.start(j,job.name)
+                            # Include this claim even on the very first poll.
+                            width,_=r.parallelism(cores,admission.mean,remaining,len(jobs),max(1,waiting),limit,plan.policy)
+                            r.tune_jobs(jobs.values(),active,width)
+                            r.tune_jobs([job],{j['id']:item},width)
                             jobs[pool.submit(execute,job)]=job
                             active[j['id']]=item
-                            last_start=time.monotonic()
+                            admission.started(time.monotonic())
+                            plan.admitted()
                             free=max(0,remaining-cost)
                         except Exception as ex:
                             plan.offers.pop(host,None)
                             r.log(host+' contact failed '+type(ex).__name__)
             except Exception as ex:r.log('listener '+type(ex).__name__)
-            time.sleep(3 if active else 5)
+            time.sleep(1 if active or any(rows for _,rows in plan.offers.values()) else 5)
 
 if __name__=='__main__':
-    if sys.argv[1:]==['check']:print(capacity())
+    if sys.argv[1:]==['check']:print(capacity(r.scheduling()))
     elif sys.argv[1:]==['serve']:serve()
     else:raise SystemExit('Expected check or serve')

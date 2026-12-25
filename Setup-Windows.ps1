@@ -26,7 +26,7 @@ foreach($name in 'hosts.json','projects.json'){
     $null=(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
     Write-Output "Existing $name retained."
   }elseif(!$CheckOnly){
-    $data=if($name -eq 'hosts.json'){'{"hosts":[],"maxJobs":3}'}else{'{}'}
+    $data=if($name -eq 'hosts.json'){'{"hosts":[],"maxJobs":"auto"}'}else{'{}'}
     [IO.File]::WriteAllText($path,$data)
   }
 }

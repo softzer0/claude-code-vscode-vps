@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import sys
+import subprocess
 import time
 import threading
 
@@ -116,12 +117,171 @@ def container_key(command):
     return hashlib.sha256(names.pop().encode()).hexdigest()[:32]
 
 
+def docker_target(args,anonymous=False):
+    """Identify a single local CLI target before the image or command."""
+    if args[:2]==['--context','desktop-linux']:args=args[2:]
+    elif args[:1]==['--context=desktop-linux']:args=args[1:]
+    if not args or args[0] not in ('run','exec'):return None
+    op=args[0]
+    flags={'--rm','--init','--interactive','--tty','--read-only','-i','-it','-ti','-t'}
+    options={'-e','-v','-w','-u','-m','-p','--name','--memory','--cpus','--env','--label',
+             '--user','--workdir','--volume','--entrypoint','--network','--env-file','--platform',
+             '--memory-swap','--security-opt','--cap-drop','--tmpfs','--mount','--pull',
+             '--add-host','--pids-limit','--shm-size','--network-alias','--publish'}
+    target=None
+    i=1
+    while i<len(args):
+        arg=args[i]
+        i+=1
+        if arg in flags:continue
+        if not arg.startswith('-'):
+            if op=='exec':target=arg
+            elif anonymous and target is None and '--rm' in args[1:i-1] and i<len(args):
+                # Compare the post-expansion invocation without storing it.
+                return (hashlib.sha256(arg.encode()).digest(),
+                        hashlib.sha256(json.dumps(args[i:]).encode()).digest())
+            break
+        key,sep,value=arg.partition('=')
+        if key not in options:return None
+        if not sep:
+            if i>=len(args):return None
+            value=args[i]
+            i+=1
+        if key=='--name':
+            if op!='run' or target is not None:return None
+            target=value
+    else:return None
+    if not target or target.startswith('opscheck-') or not re.fullmatch(r'[a-zA-Z0-9][\w.-]*',target,re.ASCII):
+        return None
+    return hashlib.sha256(target.encode()).hexdigest()[:32]
+
+
+def live_target(client):
+    # The ticket can predate shell expansion. Read only the verified Docker
+    # child once, outside the scheduling loop. Never persist its arguments.
+    pid,started=client
+    if sys.platform!='win32' or type(pid) is not int or birth(pid)!=started:return None
+    ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    query=("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+           f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid} AND Name='docker.exe'\").CommandLine")
+    try:
+        result=subprocess.run([str(ps),'-NoProfile','-NonInteractive','-Command',query],
+                              creationflags=subprocess.CREATE_NO_WINDOW,timeout=5,
+                              stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        if result.returncode or not result.stdout or birth(pid)!=started:return None
+        command=result.stdout.decode('utf-8-sig').rstrip('\r\n')
+        argc=ctypes.c_int()
+        split=ctypes.windll.shell32.CommandLineToArgvW
+        split.restype=ctypes.POINTER(ctypes.c_wchar_p)
+        argv=split(ctypes.c_wchar_p(command),ctypes.byref(argc))
+        if not argv:return None
+        try:return docker_target(argv[1:argc.value],anonymous=True)
+        finally:api.LocalFree(argv)
+    except (subprocess.SubprocessError,OSError,ValueError):return None
+
+
+def worktree_scope(folder):
+    # Resolve a linked checkout lexically. Never follow a path supplied in .git.
+    source=Path(folder)
+    if not source.is_absolute() or str(source).startswith('\\\\'):return None
+    for directory in (source,*source.parents):
+        marker=directory/'.git'
+        try:
+            if marker.is_symlink():return None
+            if marker.is_dir():common=marker
+            elif marker.is_file() and marker.stat().st_size<=4096:
+                prefix,sep,raw=marker.read_text(encoding='utf8').strip().partition(': ')
+                if prefix!='gitdir' or not sep:return None
+                target=Path(os.path.normpath(directory/raw))
+                if target.parent.name!='worktrees' or target.parent.parent.name!='.git':return None
+                common=target.parent.parent
+            else:continue
+            return (os.path.normcase(str(common)),source.relative_to(directory).as_posix(),directory)
+        except (OSError,ValueError):return None
+    return None
+
+
+def command_shape(cwd,command):
+    # Resolve one literal cd. Complex shell scripts retain exact matching.
+    text=command.strip()
+    move=re.match(r"""^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)\s*""",text)
+    if move:
+        dest=next(x for x in move.groups() if x is not None)
+        if re.search(r'[$\x60~%*?]',dest) or dest.startswith(('//','\\\\')):return None
+        if os.name=='nt':dest=re.sub(r'^/([a-zA-Z])/',r'\1:/',dest)
+        cwd=os.path.normpath(os.path.join(cwd,dest))
+        text=text[move.end():]
+    scope=worktree_scope(cwd)
+    if not scope or EXTERNAL.search(text):return None
+    common,relative,root=scope
+    # Ignore cosmetic output differences. Keep filters, coverage, concurrency,
+    # package selection and the number and directories of test files.
+    text=re.sub(r'\s+2>&1(?=\s|$)','',text)
+    text=re.sub(r'\s*\|\s*(?:head|tail)\s+(?:-n\s*)?-?\d+\s*$','',text)
+    # A log destination and a wall-time bound are not workload identity.
+    text=re.sub(r'\s+(?:1?>|>>)\s*[\w.:/-]+\s*$','',text)
+    text=re.sub(r'^timeout\s+\d+[smh]?\s+','',text)
+    if re.search(r'[;&|\n$\x60<>]',text):return None
+    try:args=shlex.split(text.replace('\\','/'))
+    except ValueError:return None
+    if not args:return None
+    args=[a.replace(root.as_posix()+'/', './') for a in args]
+    if not re.fullmatch(r'(?:[.]/node_modules/.bin/)?(?:pnpm|npm|npx|yarn|bun|vitest|jest|node|tsc|tsgo|eslint|pytest|python3?|cargo|go|dotnet|turbo)(?:\.cmd)?',args[0]):return None
+    shape=[]
+    for arg in args:
+        if arg in ('--reporter=dot','--reporter=default','--reporter=verbose'):continue
+        if not arg.startswith('-') and re.fullmatch(r'[\w./@-]+\.(?:test|spec)\.[cm]?[jt]sx?',arg):
+            arg=Path(arg).parent.as_posix()+'/*.'+arg.rsplit('.',2)[-2]+'.'+arg.rsplit('.',1)[-1]
+        elif not arg.startswith('-') and re.fullmatch(r'[\w./-]*\btest_\w+\.py',arg):
+            arg=Path(arg).parent.as_posix()+'/test_*.py'
+        shape.append(arg)
+    return ['workload-v2',common,relative,shape]
+
+
 def fingerprint(event,command):
     # Labels and priority are routing metadata, not part of the workload.
     lines=command.splitlines()
     while lines and re.match(r'#\s*queue-(?:priority|size):',lines[0].strip()):lines=lines[1:]
     if not event.get('cwd') or (EXTERNAL.search('\n'.join(lines)) and container_key(command)=='-'):return '-'
-    key=[os.path.normcase(os.path.normpath(event['cwd'])),event['tool_name'],'\n'.join(lines).strip()]
+    body='\n'.join(lines).strip()
+    shape=command_shape(event['cwd'],body)
+    key=[event['tool_name'],shape] if shape else [os.path.normcase(os.path.normpath(event['cwd'])),event['tool_name'],body]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+
+
+def family_key(event,command):
+    """Pool similar targeted tests inside one repository, package and runner."""
+    if not event.get('cwd'):return '-'
+    body=re.sub(r'\A(?:\s*#\s*queue-(?:priority|size):[^\n]*\n)*','',command)
+    shape=command_shape(event['cwd'],body)
+    if not shape:return '-'
+    _,common,relative,args=shape
+    # Preserve filters, coverage, parallelism, number of files and package.
+    # A full suite never inherits the estimate of a targeted test.
+    normalized=[]
+    targeted=False
+    pattern=False
+    for arg in args:
+        if pattern:
+            normalized.append('<match>')
+            pattern=False
+            targeted=True
+            continue
+        if arg in ('-t','--testNamePattern','--test-name-pattern','-k'):
+            pattern=True
+        elif arg.startswith(('--testNamePattern=','--test-name-pattern=')):
+            arg=arg.partition('=')[0]+'=<match>'
+            targeted=True
+        elif ('*.' in arg or 'test_*.' in arg) and '..' not in arg.split('/'):
+            # Retain the package prefix, collapsing only subdirectories of
+            # conventional source/test roots. Never fold an unknown path.
+            match=re.fullmatch(r'((?:[^/]+/)*?(?:src|tests?|__tests__)/)(?:[^/]+/)*([^/]+)',arg)
+            if match:
+                arg=match[1]+match[2]
+                targeted=True
+        normalized.append(arg)
+    if not targeted or pattern:return '-'
+    key=['related-tests-v1',common,relative,event['tool_name'],normalized]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
 
 
@@ -144,15 +304,30 @@ def forecast(info,history):
     _,rows=history.get(info.get('profile'),(0,()))
     successes=sum(ok for _,ok in rows)
     hint=info.get("sizeHint")
-    if hint=="large":default=default*5//4
+    if hint=="large" and successes<2:default=default*5//4
     if not rows:
         if hint=="small" and PROFILE.fullmatch(info.get("profile","")):default=default*3//4
+        # The exact profile always wins. Related runs give a bounded
+        # starting point only when this workload has never been measured.
+        family=info.get('family')
+        if isinstance(family,str) and PROFILE.fullmatch(family) and PROFILE.fullmatch(info.get('profile','')):
+            _,peers=history.get(family,(0,()))
+            good=sum(ok for _,ok in peers)
+            if peers:
+                peak=max(value for value,_ in peers)
+                safe=peak+max(512,(peak+2)//3)
+                floor=default
+                if good>=2:floor=max(1024,(default+1)//2)
+                elif good==len(peers)==1:floor=max(1024,(default*3+3)//4)
+                return max(floor,((safe+127)//128)*128),0
         return default,0
     peak=max(value for value,_ in rows)
     padded=peak+max(384,(peak+3)//4)
-    # Lower only on reliable repeats. A spike immediately increases the estimate.
-    floor=max(1024,default*3//8) if successes>=2 else default
-    if hint=="large":floor=default
+    # A clean first observation can save at most a quarter. Repeated
+    # successes unlock the normal floor. Never ignore a larger peak.
+    floor=default
+    if successes>=2:floor=max(1024,default*3//8)
+    elif successes==len(rows)==1:floor=max(1024,(default*3+3)//4)
     return max(floor,((padded+127)//128)*128),successes
 
 
@@ -165,7 +340,23 @@ def _track_shell(info):
     return None
 
 
-def _group(info):
+def _group_name(key):
+    return 'Local\\ClaudeWorker-'+key if key and TICKET.fullmatch(key) else None
+
+
+def _reopen_group(info,key):
+    # Only reopen the ticket's own group. Never regroup a running shell.
+    name=_group_name(key)
+    if not name:return None
+    handle=api.OpenJobObjectW(6,False,name) or api.OpenJobObjectW(4,False,name)
+    if not handle:return None
+    group=w.HANDLE(handle)
+    if info['pid'] in (_members(group) or ()) and birth(info['pid'])==info['birth']:return group
+    api.CloseHandle(group)
+    return None
+
+
+def _group(info,key=None):
     """Account for shell descendants after a short-lived launcher exits."""
     if not info.get('waiter') or birth(info['waiter'])!=info['started']:return None
     children,_=_children()
@@ -177,9 +368,13 @@ def _group(info):
     if not process:return None
     try:
         if birth(info['pid'])!=info['birth']:return None
-        group=api.CreateJobObjectW(None,None)
+        ctypes.set_last_error(0)
+        group=api.CreateJobObjectW(None,_group_name(key))
         if not group:return None
-        # Accounting only. No quotas, termination flags, UI limits or callbacks.
+        if ctypes.get_last_error()==183:  # Never join a pre-existing object.
+            api.CloseHandle(w.HANDLE(group))
+            return None
+        # Scheduler affinity only. No process-count, memory or kill limits.
         if api.AssignProcessToJobObject(w.HANDLE(group),w.HANDLE(process)):return w.HANDLE(group)
         api.CloseHandle(w.HANDLE(group))
         return None
@@ -197,6 +392,33 @@ def _members(group):
     return None
 
 
+def cpu_mask(allowed,lane,width):
+    # Use only processors available to this worker. Rotate concurrent groups.
+    bits=[1<<i for i in range(allowed.bit_length()) if allowed & (1<<i)]
+    return sum(bits[(lane*width+i)%len(bits)] for i in range(min(width,len(bits))))
+
+
+def _limit_group(job,width):
+    group=job.get('group')
+    if not group or not width or sys.platform!='win32':return False
+    if job.get('width')==width:return True
+    allowed=ctypes.c_size_t()
+    system=ctypes.c_size_t()
+    if not api.GetProcessAffinityMask(w.HANDLE(-1),ctypes.byref(allowed),ctypes.byref(system)):return False
+    mask=cpu_mask(allowed.value,job['lane'],width)
+    if not mask:return False
+    # JobObjectBasicLimitInformation. Inherited CPU affinity also makes
+    # Node's availableParallelism reflect the job's share of the host.
+    limits=BasicLimits()
+    if not api.QueryInformationJobObject(group,2,ctypes.byref(limits),ctypes.sizeof(limits),None):return False
+    if limits.flags & ~0x10:return False
+    limits.flags=0x10
+    limits.affinity=mask
+    if not api.SetInformationJobObject(group,2,ctypes.byref(limits),ctypes.sizeof(limits)):return False
+    job['width']=width
+    return True
+
+
 def _close_job(job):
     api.CloseHandle(job['handle'])
     if job.get('group'):api.CloseHandle(job['group'])
@@ -208,11 +430,56 @@ def _finished(handle):
     return bool(api.GetExitCodeProcess(handle,ctypes.byref(code)) and code.value==0)
 
 
+def hold_groups(state,handles,pinned):
+    """Keep the job names alive until the replacement has reopened them."""
+    folder=state/'slots'
+    if not folder.is_dir() or folder.resolve()!=folder:return
+    for path in folder.glob('*.live'):
+        if not TICKET.fullmatch(path.stem) or path.stem in pinned:continue
+        try:
+            if path.resolve()!=path or path.stat().st_size>512:continue
+            group=_reopen_group(json.loads(path.read_bytes()),path.stem)
+            if group:
+                handles.callback(api.CloseHandle,group)
+                pinned.add(path.stem)
+        except (ValueError,KeyError,OSError,TypeError,OverflowError):continue
+
+
+def handover(state,previous,handles):
+    """Request a cooperative exit of this exact listener, never a forced stop."""
+    if not TICKET.fullmatch(previous):raise ValueError('Invalid previous launch')
+    def current():
+        snap=json.loads((state/'status.json').read_bytes())
+        if (snap.get('launchId')!=previous or not snap.get('canReload') or
+                snap.get('active') or snap.get('draining') or not 0<=time.time()-snap['time']<20):
+            raise RuntimeError('Reload needs a current listener with no managed jobs')
+        return snap['pid']
+    pid=current()
+    owner=api.OpenProcess(0x100000,False,pid)
+    if not owner:raise RuntimeError('Previous listener unavailable')
+    owner=w.HANDLE(owner)
+    handles.callback(api.CloseHandle,owner)
+    pinned=set()
+    hold_groups(state,handles,pinned)
+    if current()!=pid:raise RuntimeError('Listener changed')
+    # The old listener removes its marker when it exits. Keep collecting
+    # handles for any last native grant in flight when the signal arrived.
+    marker=state/('reload-'+previous)
+    marker.touch(exist_ok=False)
+    while True:
+        ready=api.WaitForSingleObject(owner,200)
+        if ready==0:return
+        if ready!=258:raise OSError('Cannot wait for previous listener')
+        hold_groups(state,handles,pinned)
+
+
 class ShellHistory:
     """One sampler per listener. Never infer success from a disappeared ticket."""
-    def __init__(self,state,read_containers=None):
+    def __init__(self,state,read_containers=None,resolve=None):
+        self.resolve=resolve
         self.state=state
         self.read_containers=read_containers
+        self.width=None
         self.probe=threading.Thread(target=self._containers,daemon=True,name='shell-containers')
         self.history=load_peaks(state)
         self.jobs={}
@@ -221,6 +488,7 @@ class ShellHistory:
         self.thread=threading.Thread(target=self._run,daemon=True,name='shell-memory')
 
     def __enter__(self):
+        self.resume()
         self.thread.start()
         if self.read_containers:self.probe.start()
         return self
@@ -230,24 +498,88 @@ class ShellHistory:
         self.thread.join()
         if self.read_containers:self.probe.join(timeout=1)
 
-    def watch(self,path):
+    def _restore(self,path,info):
+        # Only the current ticket, shell and process creation times can
+        # re-establish ownership. Do not assume a reused PID is a child.
+        checkpoint=path.with_suffix('.sample')
+        try:
+            if (checkpoint.resolve()!=checkpoint or not checkpoint.is_file()
+                    or checkpoint.stat().st_size>65536):return 0
+            data=json.loads(checkpoint.read_bytes())
+            if data['root']!=[info['pid'],info['birth'],info['started']]:return 0
+            if type(data['peak']) is not int or not 0<=data['peak']<=1048576:return 0
+            members={pid:start for pid,start in data['members']
+                     if type(pid) is int and 0<pid<2**32 and type(start) is int and
+                     start>=info['started'] and birth(pid)==start}
+            info['restored']=members
+            info['members']=list(members)
+            return data['peak']
+        except (OSError,ValueError,TypeError,KeyError,RuntimeError):return 0
+
+    def _save(self,key,job,final=False):
+        if not TICKET.fullmatch(key):return
+        now=time.monotonic()
+        if not final and now-job.get('saved',-10)<5:return
+        info=job['info']
+        path=self.state/'slots'/(key+'.sample')
+        tmp=path.with_suffix('.'+secrets.token_hex(8)+'.tmp')
+        try:
+            if not path.with_suffix('.live').is_file():return
+            members=list(info.get('identities',{}).items())[:1024]
+            data=dict(root=[info['pid'],info['birth'],info['started']],peak=job['peak'],members=members)
+            if data!=job.get('checkpoint'):
+                with tmp.open('x') as stream:json.dump(data,stream,separators=(',',':'))
+                os.replace(tmp,path)
+                job['checkpoint']=data
+            job['saved']=now
+        except (OSError,TypeError,KeyError,ValueError):pass
+        finally:
+            try:tmp.unlink(missing_ok=True)
+            except OSError:pass
+
+    def resume(self):
+        folder=self.state/'slots'
+        if not folder.is_dir() or folder.resolve()!=folder:return
+        for path in folder.glob('*.live'):
+            try:
+                if TICKET.fullmatch(path.stem) and path.resolve()==path and path.stat().st_size<=512:
+                    self.watch(path,inherited=True)
+            except (OSError,RuntimeError):continue
+
+    def watch(self,path,inherited=False):
         try:
             info=json.loads(path.read_bytes())
+            for field in ('members','identities','restored','external','unmeasured','vmMiB','vmAt','vmLimitMiB','clients','groupVerified'):
+                info.pop(field,None)
+            if inherited and (info['size'] not in COSTS or type(info['started']) is not int
+                              or type(info['waiter']) is not int):return
             handle=_track_shell(info)
             if handle:
-                try:group=_group(info)
+                peak=self._restore(path,info) if inherited else 0
+                try:group=_reopen_group(info,path.stem) if inherited else _group(info,path.stem)
                 except (OSError,AttributeError,KeyError):group=None
                 with self.lock:
-                    self.jobs[path.stem]=dict(info=info,handle=handle,group=group,peak=0,count=0)
+                    occupied={j.get('lane') for j in self.jobs.values()}
+                    lane=next(n for n in range(len(occupied)+1) if n not in occupied)
+                    job=dict(info=info,handle=handle,group=group,peak=peak,count=0,inherited=inherited,lane=lane,declared=info.get('container'))
+                    self.jobs[path.stem]=job
+                    _limit_group(job,self.width)
         except (OSError,ValueError,TypeError,KeyError):pass
 
-    def learn(self,key,peak,ok):
+    def tune(self,width):
+        with self.lock:
+            self.width=width
+            return sum(_limit_group(job,width) for job in self.jobs.values())
+
+    def learn(self,key,peak,ok,family=None):
         if not peak:return
         now=int(time.time())
         history={k:v for k,v in self.history.items() if 0<=now-v[0]<30*86400}
-        rows=history.get(key,[0,[]])[1]
-        history.pop(key,None)
-        history[key]=[now,(rows+[[peak,ok]])[-6:]]
+        keys=[key]
+        if isinstance(family,str) and PROFILE.fullmatch(family) and family!=key:keys.append(family)
+        for name in keys:
+            rows=history.pop(name,[0,[]])[1]
+            history[name]=[now,(rows+[[peak,ok]])[-6:]]
         self.history=dict(list(history.items())[-512:])
         tmp=self.state/('shell-ram-'+secrets.token_hex(8)+'.tmp')
         try:
@@ -255,16 +587,59 @@ class ShellHistory:
             os.replace(tmp,self.state/'shell-ram.json')
         finally:tmp.unlink(missing_ok=True)
 
+    def _discover(self):
+        # Only unique, in-group clients can fill in a missing ticket name.
+        with self.lock:jobs=list(self.jobs.values())
+        for job in jobs:
+            info=job['info']
+            clients=info.get('clients',{})
+            owner=next(iter(clients)) if len(clients)==1 and all(clients.values()) else None
+            if job.get('lookup')==owner:continue
+            key=live_target(owner) if owner and not job.get('declared') else None
+            cid=None
+            if isinstance(key,tuple):
+                started=owner[1]/10_000_000-11644473600
+                if time.time()-started<2:continue
+                try:match=self.resolve(started,*key) if self.resolve else None
+                except (OSError,ValueError,subprocess.SubprocessError):match=None
+                key,cid=match or (None,None)
+                if birth(owner[0])!=owner[1]:continue
+            with self.lock:
+                if clients!=info.get('clients'):continue
+                job['lookup']=owner
+                job['containerId']=cid
+                job.pop('vm_at',None)
+                if job.get('declared'):continue
+                info.pop('container',None)
+                if key:
+                    info['container']=key
+                    job['discovered']=True
+
     def _update_containers(self,rows,now):
         with self.lock:
             keys=[j['info'].get('container') for j in self.jobs.values()]
             for job in self.jobs.values():
                 key=job['info'].get('container')
-                if key not in rows:continue
+                if not key:continue
+                if key not in rows:
+                    job.pop('vm_at',None)
+                    continue
                 if keys.count(key)!=1:
                     job['ambiguous']=True
                     continue
-                used=rows[key]
+                clients=job['info'].get('clients',{})
+                if ((job.get('discovered') and job.get('lookup') not in clients)
+                        or (clients and (len(clients)!=1 or not all(clients.values())))):
+                    job['missed']=True
+                    job.pop('vm_at',None)
+                    continue
+                job['vm_owner']=clients
+                used,limit,*ids=rows[key]
+                if job.get('containerId') and ids!=[job['containerId']]:
+                    job.pop('vm_at',None)
+                    job['missed']=True
+                    continue
+                job['limit']=limit
                 job['vm']=used
                 job['vm_at']=now
                 job['vm_samples']=job.get('vm_samples',0)+int(used>=64)
@@ -272,6 +647,8 @@ class ShellHistory:
 
     def _containers(self):
         while not self.stop.wait(1):
+            try:self._discover()
+            except (OSError,ValueError,AttributeError):continue
             with self.lock:
                 needed=any(j['info'].get('container') for j in self.jobs.values())
             if not needed:continue
@@ -281,6 +658,7 @@ class ShellHistory:
 
     @staticmethod
     def _vm(job):
+        if job.get('vm_owner',{})!=job['info'].get('clients',{}):return 0
         if job.get('ambiguous') or time.monotonic()-job.get('vm_at',-10)>8:return 0
         return job.get('vm',0)
 
@@ -288,27 +666,40 @@ class ShellHistory:
         with self.lock:jobs=list(self.jobs.items())
         if not jobs:return
         for _,job in jobs:
-            if job.get('group'):
-                members=_members(job['group'])
-                if members is None:job['info']['unmeasured']=True
-                job['info']['members']=members or []
+            info=job['info']
+            members=_members(job['group']) if job.get('group') else []
+            # Keep children observed below a short-lived parent, even on
+            # hosts without grouping. Check birth times on every reading.
+            info['groupVerified']=info['pid'] in (members or ())
+            if info.pop('unmeasured',False):job['missed']=True
+            info.pop('external',None)
+            pinned=info.get('identities',info.get('restored',{}))
+            info['restored']=pinned
+            info['members']=set(members or ()).union(pinned)
         samples=reservations([job['info'] for _,job in jobs],observe=True)
         for (key,job),(_,used) in zip(jobs,samples):
             info=job['info']
+            if info.get('external') and not info.get('container'):job['missed']=True
             used+=self._vm(job)
             job['peak']=max(job['peak'],used)
             job['count']+=int(used>=32)
             ok=_finished(job['handle'])
-            if ok is None:continue
+            if ok is None:
+                self._save(key,job)
+                continue
             with self.lock:
                 if self.jobs.pop(key,None) is None:continue
             _close_job(job)
+            try:(self.state/'slots'/(key+'.sample')).unlink(missing_ok=True)
+            except OSError:pass
+            # A listener handover may miss an interim peak or container.
+            if job.get('inherited') or job.get('missed') or info.get('unmeasured') or job.get('discovered'):continue
             if not PROFILE.fullmatch(info.get('profile','')):continue
             if info.get('container'):
                 if not job.get('ambiguous') and job.get('vm_samples',0)>=2:
                     self.learn(info['profile'],job['peak'],ok)
             elif not info.get('external'):
-                self.learn(info['profile'],job['peak'],ok and job['count']>=3 and not info.get('unmeasured'))
+                self.learn(info['profile'],job['peak'],ok and job['count']>=3 and not info.get('unmeasured'),info.get('family'))
 
     def _run(self):
         try:
@@ -316,19 +707,37 @@ class ShellHistory:
                 try:self._sample_jobs()
                 except (AttributeError,ValueError,OSError,OverflowError):pass
         finally:
-            for job in self.jobs.values():_close_job(job)
+            for key,job in self.jobs.items():
+                self._save(key,job,final=True)
+                _close_job(job)
 
     def estimate(self,path,info):
-        cost,_=forecast(info,self.history)
+        cost,hits=forecast(info,self.history)
         with self.lock:
             job=self.jobs.get(path.stem)
+            if not job and path.suffix=='.live' and (hits<2 or info.get('container')):
+                # A listener restart loses the old process group and peak.
+                # Only a qualified native history can justify a lower reservation.
+                return max(cost,COSTS[info['size']])
             if job:
-                info['members']=job['info'].get('members',())
+                # Use the last complete sample, never an in-progress traversal.
+                info['restored']=job['info'].get('identities',job['info'].get('restored',{}))
+                info['members']=tuple(info['restored'])
+                info['inherited']=job.get('inherited',False)
+                info['groupVerified']=job['info'].get('groupVerified',False)
+                if job['info'].get('unmeasured'):info['unmeasured']=True
+                info['seenPeak']=job['peak']
+                if info['inherited'] and hits<2:cost=max(cost,COSTS[info['size']])
                 if job['info'].get('container'):
+                    info['container']=job['info']['container']
                     info['vmMiB']=self._vm(job)
+                    info['vmLimitMiB']=job.get('limit',0) if info['vmMiB'] else 0
+                    info['vmAt']=job.get('vm_at',-100)
                     if not info['vmMiB']:cost=max(cost,COSTS[info['size']])
                 elif job['info'].get('external') or job['info'].get('unmeasured'):cost=max(cost,COSTS[info['size']])
                 cost=max(cost,job['peak'])
+                info['sampled']=not (job['info'].get('unmeasured') or job['info'].get('external')
+                                     or job['info'].get('container'))
         return cost
 
 
@@ -359,17 +768,29 @@ def hook(event):
     if not size:return
     # The permission system still sees the original command. No allow rule,
     # shell payload, working directory or environment crosses the worker boundary.
-    args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait',size]
+    args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait-width',size]
     try:options=ticket_options(event,command)
     except ValueError as exc:
         return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(exc)}}
     args+=options+[container_key(command)]
+    family=family_key(event,command)
+    if family!='-':args.append(family)
+    # Only the validated digit crosses back to the shell. Capture the parent
+    # before command substitution so the ticket belongs to the actual shell.
+    keys=('TURBO_CONCURRENCY','npm_config_workspace_concurrency','GOMAXPROCS',
+          'RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL')
     if tool=='Bash':
-        # Git Bash forks a short-lived launcher for the helper. The shell's
-        # Windows PID survives that launcher and owns the actual check.
-        prefix=shlex.join(args)+' "$(< /proc/$BASHPID/winpid)" || exit $?\n'
+        prefix='__cw_pid=$(< /proc/$BASHPID/winpid); __cw_tasks=$('+shlex.join(args)+' "$__cw_pid") || exit $?\n'
+        prefix+='case "$__cw_tasks" in 1|2) ;; *) exit 1 ;; esac\n'
+        for key in keys:
+            prefix+='[ "$'+'{'+key+'-}" = 1 ] || export '+key+'="$__cw_tasks"\n'
+        prefix+='unset __cw_pid __cw_tasks\n'
     else:
-        prefix='& '+' '.join("'"+s.replace("'","''")+"'" for s in args)+" $PID\nif ($LASTEXITCODE -ne 0) {throw 'Local worker slot unavailable'}\n"
+        prefix='$__cw_tasks = & '+' '.join("'"+s.replace("'","''")+"'" for s in args)+' $PID\n'
+        prefix+="if ($LASTEXITCODE -ne 0 -or $__cw_tasks -notin '1','2') {throw 'Local worker slot unavailable'}\n"
+        for key in keys:
+            prefix+="if ($env:"+key+" -ne '1') { $env:"+key+" = $__cw_tasks }\n"
+        prefix+='Remove-Variable __cw_tasks\n'
     if BUILD_ENV:
         if tool=='Bash':
             prefix+='export '+' '.join(k+'='+shlex.quote(v) for k,v in BUILD_ENV.items())+'\n'
@@ -385,7 +806,13 @@ if sys.platform=='win32':
     api=ctypes.WinDLL('kernel32',use_last_error=True)
     api.OpenProcess.restype=w.HANDLE
     api.CreateJobObjectW.restype=w.HANDLE
+    api.OpenJobObjectW.restype=w.HANDLE
     api.CreateToolhelp32Snapshot.restype=w.HANDLE
+
+    class BasicLimits(ctypes.Structure):
+        _fields_=[('process_time',ctypes.c_int64),('job_time',ctypes.c_int64),('flags',w.DWORD),
+                  ('minimum',ctypes.c_size_t),('maximum',ctypes.c_size_t),('processes',w.DWORD),
+                  ('affinity',ctypes.c_size_t),('priority',w.DWORD),('scheduling',w.DWORD)]
 
     class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
         _fields_=[('size',w.DWORD),('usage',w.DWORD),('pid',w.DWORD),
@@ -437,7 +864,7 @@ def _children(external=None):
         more=api.Process32FirstW(w.HANDLE(snapshot),ctypes.byref(entry))
         while more:
             children.setdefault(entry.parent,[]).append(entry.pid)
-            if external is not None and EXTERNAL.search(entry.exe):external.add(entry.pid)
+            if external is not None and EXTERNAL.search(entry.exe):external[entry.pid]=entry.exe.lower()=='docker.exe'
             more=api.Process32NextW(w.HANDLE(snapshot),ctypes.byref(entry))
         return children,cutoff.value
     finally:api.CloseHandle(w.HANDLE(snapshot))
@@ -448,27 +875,35 @@ def reservations(active,observe=False):
     if not active:return []
     fallback=[(t.get('estimateMiB',COSTS[t['size']]),0) for t in active]
     try:
-        external=set()
+        external={}
         children,cutoff=_children(external) if observe else _children()
         roots={t['pid'] for t in active}
         seen=set()
         result=[]
         for ticket,(cost,_) in zip(active,fallback):
             root=ticket['pid']
+            if observe:
+                identities={}
+                clients={}
+                ticket['rootSeen']=False
             used=0
             stack=[(p,ticket['started']) for p in ticket.get('members',()) if p not in roots]
             stack.append((root,ticket['birth']))
             while stack:
                 pid,earliest=stack.pop()
                 if pid in seen:continue
-                seen.add(pid)
                 opened,resident=_sample(pid)
                 if not opened or not earliest<=opened<=cutoff:continue
+                if pid in ticket.get('restored',{}) and ticket['restored'][pid]!=opened:continue
+                if pid==root and opened!=ticket['birth']:continue
+                seen.add(pid)
                 if observe:
-                    if pid in external:ticket['external']=True
+                    if pid in external:
+                        ticket['external']=True
+                        clients[(pid,opened)]=external[pid]
                     if resident is None:ticket['unmeasured']=True
                 if pid==root:
-                    if opened!=ticket['birth']:continue
+                    if observe:ticket['rootSeen']=resident is not None
                     # Exclude pre-existing shell memory and its older children.
                     baseline=ticket.get('baseline')
                     if resident and type(baseline) is int and baseline>=0:
@@ -476,9 +911,13 @@ def reservations(active,observe=False):
                     opened=max(opened,ticket['started'])
                 else:
                     if pid==ticket['waiter'] and opened==ticket['started']:continue
+                    if observe:identities[pid]=opened
                     used+=resident or 0
                 # An inner ticket owns its subtree. Never credit a PID twice.
                 stack.extend((child,opened) for child in children.get(pid,()) if child not in roots)
+            if observe:
+                ticket['identities']=identities
+                ticket['clients']=clients
             result.append((cost,used//1048576+ticket.get('vmMiB',0)))
         return result
     except (AttributeError,OSError,OverflowError):
@@ -496,13 +935,14 @@ def tickets(state,now,history=None):
         try:
             if path.resolve()!=path or path.stat().st_size>512:continue
             info=json.loads(path.read_bytes())
-            for field in ('members','estimateMiB','vmMiB'):info.pop(field,None)
+            for field in ('members','estimateMiB','vmMiB','vmAt','vmLimitMiB','sampled','inherited','restored','identities','seenPeak','rootSeen','groupVerified','clients','external','unmeasured'):info.pop(field,None)
             if info['size'] not in COSTS or not (0<info['pid']<2**32 and info['birth']>0):continue
             created=path.stat().st_mtime
             if (birth(info['pid'])!=info['birth'] or
                 (path.suffix=='.wait' and birth(info['waiter'])!=info['started'])):
                 path.unlink(missing_ok=True)
                 path.with_suffix('.priority').unlink(missing_ok=True)
+                path.with_suffix('.sample').unlink(missing_ok=True)
                 continue
             cost=history.estimate(path,info) if history else COSTS[info['size']]
             if path.suffix=='.live':
@@ -532,7 +972,7 @@ def grant(pending,free,history=None):
     return False
 
 
-def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-'):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-'):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -552,13 +992,19 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
           'pid':pid,'birth':opened,'baseline':baseline,
           'waiter':os.getpid(),'started':birth(os.getpid())}
     if PROFILE.fullmatch(container):data['container']=container
+    elif PROFILE.fullmatch(family) and PROFILE.fullmatch(profile):data['family']=family
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
     tmp=path.with_suffix('.new')
-    tmp.write_text(json.dumps(data))
+    tmp.write_text(json.dumps(data,separators=(',',':')))
     tmp.rename(path)
     try:
         await_grant(path,STATE/'status.json')
+        try:
+            snapshot=json.loads((STATE/'status.json').read_bytes())
+            if 0<=time.time()-snapshot['time']<=10 and snapshot.get('taskParallelism')==2:return 2
+        except (OSError,ValueError,KeyError,TypeError):pass
+        return 1
     finally:
         path.unlink(missing_ok=True)
         path.with_suffix('.priority').unlink(missing_ok=True)
@@ -667,9 +1113,10 @@ def configure(home,enable):
 
 if __name__=='__main__':
     mode=sys.argv[1]
-    if mode=='wait':
-        if len(sys.argv) in (7,9,10):wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
-        else:wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
+    if mode in ('wait','wait-width'):
+        if len(sys.argv) in (7,9,10,11):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
+        else:width=wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
+        if mode=='wait-width':print(width)
     elif mode=='hook':
         result=hook(json.load(sys.stdin.buffer))
         if result:print(json.dumps(result))

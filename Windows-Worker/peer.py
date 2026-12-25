@@ -55,10 +55,13 @@ def projects_for(r,host,kind,plan=None):
     return roster
 
 def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
+    # Older coordinators validate at most six slots and renewals. Negotiate
+    # larger reports per host, without constraining the local scheduler.
+    wire=plan.peerLimits.get(host,6) if plan is not None else 6
     data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,'testIndex':True,
-          'busy':min(6,busy),'slots':slots,'free':min(16777216,max(0,int(free))),'renew':renew}
+          'busy':min(wire,busy),'slots':min(wire,slots),'free':min(16777216,max(0,int(free))),'renew':renew}
     if plan is not None:
-        data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True)
+        data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True,wantSlotLimit=True)
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if data.get('wantOffers') and isinstance(value,dict) and 'offers' in value:
         rows=value['offers']
@@ -66,6 +69,8 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
                 or any(type(n)!=int for n in row) or not 0<=row[0]<=100
                 or not 128<=row[1]<=65536 or not 0<=row[2]<=31536000 for row in rows)):
             raise ValueError('Invalid queue offers')
+        maximum=value.get('slotLimit',6)
+        if type(maximum) is int and 6<=maximum<=256:plan.peerLimits[host]=maximum
         plan.offers[host]=(time.time(),rows)
         value=value['ticket']
     if value is None:return None

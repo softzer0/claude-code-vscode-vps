@@ -34,12 +34,29 @@ sys.path.insert(0,sys.argv[1])
 import worker as w
 r=w.r
 plan=r.MemoryPlan()
-with patch.object(w.os,'sched_getaffinity',return_value=set(range(8))):assert w.slots()==3
-with patch.object(w.os,'sched_getaffinity',return_value={0,1}):assert w.slots()==1
+assert w.slots() is None
+settings=w.ROOT/'hosts.json'
+settings.write_text('{"maxJobs":2}')
+assert w.slots()==2
+settings.write_text('{"maxJobs":"auto"}')
+assert w.slots() is None
+with patch.object(w.os,'sched_getaffinity',return_value=set(range(16))),patch.object(w.os,'cpu_count',return_value=16),patch.object(w.Path,'is_file',return_value=True),patch.object(w.Path,'read_text',side_effect=['0::/a/b','max 100000','400000 100000','1200000 100000']):
+    assert w.cpu_capacity()==(4,None)
+with patch.object(w.os,'sched_getaffinity',return_value=set(range(12))),patch.object(w.os,'cpu_count',return_value=12),patch.object(w.Path,'is_file',return_value=True),patch.object(w.Path,'read_text',side_effect=['0::/a','200000 100000','usage_usec 100','max 100000','0::/a','200000 100000','usage_usec 1960100','max 100000']),patch.object(w.time,'monotonic',side_effect=[20,21]):
+    readings={}
+    assert w.cpu_capacity(readings)==(2,None)
+    assert w.cpu_capacity(readings)==(2,.98)
 job=dict(project='sample',suite='test',id='a'*16)
 row=plan.start(job,'opscheck-'+'a'*14)
 assert row['estimate']==4096
+from types import SimpleNamespace
+managed=SimpleNamespace(j=job,cost=4096)
+for waiting,expected in [(0,2),(8,1)]:
+    width,_=r.parallelism(8,.2,5000,1,waiting,3,plan.policy)
+    r.tune_jobs([managed],{row['id']:row},width)
+    assert managed.parallelism==row['parallelism']==expected
 with patch.object(r,'dc',return_value=row['name']+'-js 1.0GiB / 4GiB'):
+    plan.refresh([row],force=True)
     plan.refresh([row],force=True)
 with patch.object(w,'capacity',return_value=('ready',5000)):
     assert w.available(plan,[row])==('ready',1928)
@@ -50,11 +67,100 @@ for i in range(2):
     folder.mkdir()
     (folder/'result.json').write_text('{"status":"passed"}')
     plan.record(row)
+    if i==0:assert plan.predict(job)==3072
 new=r.MemoryPlan()
 assert new.predict(job)==2048
 assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['test']==2048
 assert new.predict(dict(job,sizeHint='small'))==2048
-assert new.predict(dict(job,sizeHint='large'))==2560
+assert new.predict(dict(job,sizeHint='large'))==2048
+assert r.scheduling()==r.FAST
+for policy in r.MODES.values():
+    r.set_mode([policy.name])
+    assert r.scheduling()==policy
+    with patch.object(w,'capacity',return_value=('ready',5000)) as cap:
+        w.available(r.MemoryPlan(policy),[])
+        cap.assert_called_once_with(policy)
+r.set_mode(['throughput'])
+bounded=dict(row,estimate=5120)
+with patch.object(r,'dc',return_value=row['name']+'-js 1GiB / 2GiB'):
+    new.refresh([bounded],force=True)
+with patch.object(w,'capacity',return_value=('ready',5000)):
+    assert w.available(new,[bounded])==('ready',3976)
+# A third lightweight check can reuse an open slot while the two
+# long-running jobs still hold the same identities.
+active=[dict(row,id=str(i)*16) for i in range(2)]
+new.offers={'example':(10,[[70,4096,750],[50,1536,20]])}
+gate=r.Admission()
+gate.budget(8,.3,2,3,3000)
+for now in (10,15):
+    with patch.object(w,'capacity',return_value=('ready',9144)):
+        status,free=w.available(new,active)
+    assert status=='ready' and free==3000
+    budget=gate.budget(now,.25,len(active),3,free)
+    assert new.choose([],[],len(active),budget,now,['example'])[3]==1536
+    assert new.backfill
+    new.admitted()
+    gate.started(now)
+assert gate.budget(16,.1,3,3,5000)==0
+assert new.choose([],[],2,5000,20,['example'])[3]==4096
+gate=r.Admission()
+new.offers={'example':(10,[[50,1536,25],[50,1536,10]])}
+gate.budget(8,.2,3,w.slots(),4000,12)
+budget=gate.budget(11,.2,3,w.slots(),4000,12)
+choice=new.choose([],[],3,budget,11,['example'])
+assert gate.target(3,budget,new,choice)==5
+budget=gate.budget(14,.2,7,w.slots(),4000,4)
+choice=new.choose([],[],7,budget,14,['example'])
+assert gate.target(7,budget,new,choice)==9
+assert gate.budget(16,.98,7,w.slots(),4000,4)==0
+# Podman readings can release a short-lived startup peak on the same job.
+with patch.object(r.time,'monotonic') as clock,patch.object(w,'capacity',return_value=('ready',5000)):
+    for t in range(0,37,6):
+        clock.return_value=t
+        mib=2800 if t==18 else 512
+        with patch.object(r,'dc',return_value=row['name']+'-js '+str(mib)+'MiB / 4GiB'):
+            new.refresh([row],force=True)
+        status,available=w.available(new,[row])
+        if t==30:assert available<2500
+    assert available>3500 and row['peak']==2800
+    for t in range(42,85,6):
+        clock.return_value=t
+        with patch.object(r,'dc',return_value=row['name']+'-js 512MiB / 4GiB'):
+            new.refresh([row],force=True)
+    assert row['projected']==1024 and w.available(new,[row])==('ready',4488)
+    for t in range(90,121,6):
+        clock.return_value=t
+        with patch.object(r,'dc',return_value=row['name']+'-js 512MiB / 4GiB'):
+            new.refresh([row],force=True)
+    assert row['projected']==768
+    # Verify both the first Linux offer and the post-claim capacity check.
+    gate=r.Admission()
+    gate.budget(0,.2,1,None,2688)
+    gate.budget(3,.2,1,None,2688)
+    stable=dict(row,projected=1280)
+    with patch.object(w,'capacity',return_value=('ready',3456)):
+        _,free=w.available(new,[stable])
+    assert free==2688 and new.flexible(free,gate)==3072
+    with patch.object(w,'capacity',return_value=('ready',3400)):
+        _,free=w.available(new,[stable])
+    assert new.flexible(free,gate)<3072
+    stale=dict(stable,observedAt=1)
+    with patch.object(w,'capacity',return_value=('ready',3456+4096)):
+        _,free=w.available(new,[stale,stable])
+    assert free==2688 and new.flexible(free,gate)==3072
+    with patch.object(w,'capacity',return_value=('ready',2688+4096)):
+        _,free=w.available(new,[stale])
+    assert free==2688 and new.flexible(free,gate)==2688
+    # A different test selector shares only this project's matching runtime.
+    w.r.projects['sample']['runtimes']={'py':{'argv':['pytest','{file}']}}
+    first=dict(job,suite='run-py_'+'b'*24)
+    second=dict(job,suite='run-py_'+'c'*24)
+    new.history(first).write_text('[[550,true]]')
+    assert new.predict(second)==3072 and new.predict(job)==4096
+    assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['run-py_file']==3072
+    with patch.object(r,'dc',side_effect=OSError):
+        new.refresh([row],force=True)
+    assert row['missed'] and row['projected']==row['estimate']==4096
 """
             subprocess.run([sys.executable,'-I','-B','-c',program,str(dest)],check=True,timeout=20)
 

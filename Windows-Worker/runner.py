@@ -1,6 +1,8 @@
 """Windows pull worker. Never execute repository code or remote shell input on the PC."""
 import concurrent.futures as cf, ctypes, datetime, json, os, pathlib, re, shutil, subprocess as sp, sys, tempfile, time, threading, tarfile, hashlib, secrets
 import failure_report, peer
+from typing import NamedTuple
+from math import ceil
 P=pathlib.Path
 base=P(__file__).resolve().parent
 if os.name=='nt':
@@ -68,8 +70,227 @@ def dockmem():
  x=dc('run','--rm','--network','none','--cap-drop','ALL','--memory=32m','--user','node','node:24-bookworm','awk','/^MemAvailable:/ {print $2}', '/proc/meminfo',timeout=20)
  return int(x)//1024
 RAM_TARGET=1024
-RAM_MARGIN=500
 AGE_SECONDS=600
+BACKFILL_COOLDOWN=90
+
+LIGHT_MIB=2304
+
+class Policy(NamedTuple):
+ name:str
+ target:int
+ floor:int
+ extra:int
+ cpu:float
+ light:float
+ spike:float
+ window:int
+ fraction:int
+ burst:int
+ quiet:int
+
+
+# All values are admission thresholds. Never change runtime quotas or kill jobs.
+FAST=Policy('throughput',896,524,0,.90,.82,.95,15,45,320,768)
+BALANCED=Policy('balanced',1024,524,256,.82,.70,.90,20,60,512,1024)
+CAUTIOUS=Policy('conservative',1536,1024,512,.75,.65,.85,30,80,768,1536)
+MODES={p.name:p for p in (FAST,BALANCED,CAUTIOUS)}
+
+
+def scheduling():
+ try:
+  mode=(state/'scheduling-mode').read_text(encoding='ascii').strip()
+ except FileNotFoundError:return FAST
+ except (OSError,ValueError):return CAUTIOUS
+ return MODES.get(mode,CAUTIOUS)
+
+
+def set_mode(args):
+ if args:
+  if len(args)!=1 or args[0] not in MODES:raise SystemExit('Expected throughput, balanced or conservative')
+  path=state/'scheduling-mode'
+  tmp=path.with_suffix('.'+secrets.token_hex(8)+'.tmp')
+  try:
+   with tmp.open('x',encoding='ascii') as stream:stream.write(args[0]+'\n')
+   os.replace(tmp,path)
+  finally:tmp.unlink(missing_ok=True)
+ print(scheduling().name)
+
+
+def slot_limit(configured='auto'):
+ # Only an operator can set a fixed concurrency cap.
+ if configured=='auto':return None
+ return configured if type(configured) is int and configured>0 else 1
+
+
+def job_executor():
+ # Threads are created lazily, only for jobs already admitted. A second,
+ # CPU-sized thread pool would strand claimed jobs behind idle I/O.
+ return cf.ThreadPoolExecutor(max_workers=sys.maxsize)
+
+
+def host_cpus():
+ count=getattr(os,'process_cpu_count',os.cpu_count)() or os.cpu_count() or 1
+ return min(count,os.cpu_count() or count)
+
+
+class Admission:
+ """Limit new starts only. Never revoke a running job or exceed the configured ceiling."""
+ def __init__(self,policy=FAST):
+  self.policy=policy
+  self.samples=[]
+  self.last_start=None
+  self.mean=None
+  self.low_pressure=False
+  self.delay=0
+  self.ceiling=1
+  self.reason=None
+
+ def started(self,now):
+  self.last_start=now
+
+ def reserve(self,busy):return self.policy.extra*max(0,busy-1)
+
+ def budget(self,now,cpu,busy,limit,free,processors=None):
+  # Keep a short history rather than reacting to a single compiler burst.
+  self.samples=[(t,x) for t,x in self.samples if 0<=now-t<=14]
+  if cpu is not None and 0<=cpu<=1 and (not self.samples or now-self.samples[-1][0]>=.75):
+   self.samples.append((now,cpu))
+  self.mean=sum(x for _,x in self.samples)/len(self.samples) if self.samples else None
+  sustained=len(self.samples)>=2 and self.samples[-1][0]-self.samples[0][0]>=2
+  load=self.mean if sustained else .7
+  self.low_pressure=bool(sustained and load<.65 and cpu is not None and 0<=cpu<.75)
+  # CPU usage already includes active jobs. Charge only the incremental
+  # demand of additional ones. The last fraction can fit a light check.
+  # Estimate incremental slots from spare CPU. Jobs already in flight
+  # may be I/O-bound, so the current occupancy can exceed the CPU count.
+  extra=max(1,ceil((self.policy.cpu-load)*(processors or host_cpus())))
+  self.ceiling=1 if load>=self.policy.spike else 2 if load>=self.policy.cpu else busy+extra
+  if limit is not None:self.ceiling=min(limit,self.ceiling)
+  self.delay=0 if not busy else (12 if load>=self.policy.cpu else 6 if load>=self.policy.light-.05 or free<LIGHT_MIB else 2)
+  self.reason=None
+  if limit is not None and busy>=limit:self.reason='all slots occupied'
+  elif not busy:return free
+  elif busy>=self.ceiling:self.reason='sustained CPU load'
+  elif self.last_start is not None and now-self.last_start<self.delay:self.reason='start spacing'
+  elif busy>=2 and (not sustained or cpu is None):self.reason='waiting for CPU samples'
+  elif busy>=2 and cpu>=self.policy.spike:self.reason='CPU spike'
+  elif free<=0:self.reason='waiting for memory'
+  if self.reason:return 0
+  # Additional slots need slack for peaks between samples. Moderate CPU
+  # pressure can still accommodate a small job.
+  free=max(0,free-self.reserve(busy))
+  return min(free,LIGHT_MIB) if load>=self.policy.light else free
+
+ def target(self,busy,budget,plan,choice):
+  # Forecast queued starts in dispatch order, without granting a batch.
+  # Recheck CPU, available memory and priority before every single start.
+  if not choice or self.reason or choice[3]>budget or busy>=self.ceiling:return busy
+  count=busy+1
+  left=budget-choice[3]
+  if plan.backfill:return count
+  for row in plan.options:
+   if row is choice:continue
+   if count>=self.ceiling:break
+   cost=row[3]
+   if cost+self.reserve(count)-self.reserve(busy)>left:break
+   left-=cost
+   count+=1
+  return count
+
+
+def recent_memory(samples,now,policy):
+ # Include a sample at or before the cutoff and at least three distinct
+ # readings. A single high free-RAM reading must not erase a recent dip.
+ seconds={FAST:6,BALANCED:10,CAUTIOUS:15}[policy]
+ first=len(samples)-3
+ while first>0 and now-samples[first][0]<seconds:first-=1
+ return [v for _,v in samples[max(0,first):]]
+
+
+def projected(row,estimate,used,now,reliable=True,policy=FAST):
+ # Only discount the unobserved portion of a forecast after a stable
+ # plateau. A missed measurement or a rising working set cancels it.
+ if not reliable:
+  # An untracked shell has no trustworthy history. Keep its full reservation
+  # and account for current RAM without inferring a new long-lived peak.
+  row.pop('plateau',None)
+  row.pop('steadySince',None)
+  return estimate
+ row['highWater']=max(row.get('highWater',0),used)
+ peak=row['highWater']
+ full=max(estimate,peak)
+ # A measured process may oscillate across the quiet-shell threshold.
+ # Preserve its observations across that transition in throughput mode.
+ if not used or (used<128 and policy!=FAST):
+  row.pop('plateau',None)
+  row.pop('steadySince',None)
+  return full
+ samples=row.setdefault('plateau',[])
+ if samples and (now-samples[-1][0]>15 or now<samples[-1][0]):
+  samples.clear()
+  row.pop('steadySince',None)
+ if not samples or now-samples[-1][0]>=1:
+  samples.append((now,used))
+  while len(samples)>4 and now-samples[1][0]>=policy.window:samples.pop(0)
+ if len(samples)<4 or samples[-1][0]-samples[0][0]<policy.window:return full
+ values=[v for _,v in samples]+[used]
+ fraction=policy.fraction
+ if policy==FAST:
+  # Disregard an old startup peak only for this live projection. New growth
+  # outside the recent envelope restores the full estimate immediately.
+  peak=max(used,max(recent_memory(samples,now,policy)))
+  if used-min(values)>max(256,min(values)//3):
+   # Compare with the previous part of the window, excluding the
+   # current six-second burst. Repeated test waves can revisit a peak.
+   earlier=sorted((v for t,v in samples if now-t>=6),reverse=True)
+   # A single transient spike is not a recurring pattern.
+   prior=earlier[1] if len(earlier)>1 else 0
+   if not prior or used>prior+max(128,prior//8):
+    row.pop('steadySince',None)
+    return full
+   peak=max(peak,prior)
+  margin=max(policy.burst,peak//4)
+  # A long, measured plateau can release the speculative part of a cold
+  # forecast. Keep at least a 512 MiB burst and the recent observed peak.
+  stable=now-row.setdefault('steadySince',now)
+  if stable>=75:
+   # At least 90 seconds of observations. Bound speculation while still
+   # carrying the recent peak and a separate allowance for sudden growth.
+   return min(full,max((full+7)//8,peak+max(256,(peak+4)//5)))
+  if stable>=30:
+   fraction=25
+   margin=max(512,peak//3)
+ else:
+  row.pop('steadySince',None)
+  if max(values)-min(values)>max(96,min(values)//5):return full
+  margin=max(policy.burst,peak//2)
+ return min(full,max((full*fraction+99)//100,peak+margin))
+
+
+def quiet_growth(row,cost,used,now,host,policy=FAST):
+ # A visible shell with no measurable work may be waiting on a detached
+ # child. Windows already charges those bytes to physical availability.
+ # Do not invent RSS, learn from a partial run or discount an observed peak.
+ if not host or used>=128:
+  row.pop('headroom',None)
+  return cost,0
+ samples=row.setdefault('headroom',[])
+ if samples and (now-samples[-1][0]>10 or now<samples[-1][0]):samples.clear()
+ if not samples or now-samples[-1][0]>=1:samples.append((now,host))
+ while samples and now-samples[0][0]>45:samples.pop(0)
+ if len(samples)<6 or now-samples[0][0]<30:return cost,0
+ # Eligibility still requires 30 seconds of evidence about the shell.
+ # Apply a much shorter horizon to host RAM, including the newest reading.
+ recent=recent_memory(samples,now,policy)
+ low=min(host,min(recent))
+ if low<3072:return cost,0
+ if policy==FAST:
+  if max((x for t,x in samples if now-t<=5),default=host)-host>1536:return cost,0
+ elif max(recent)-host>512:return cost,0
+ growth=max(policy.quiet,(cost+3)//4 if policy==FAST else (cost*3+7)//8)
+ # Keep the recent low-water mark as a ceiling on the next admission.
+ return min(cost,used+growth),host-low
+
 
 def stage_busy():
  # During bounded staging startup the controller accounts for active tests.
@@ -93,6 +314,11 @@ def sample_outcome(result):
   return 'tests-failed'
  return False
 
+def measurements(history):
+ return [(p,ok) for row in history if isinstance(row,(list,tuple)) and len(row)==2
+         for p,ok in [row] if type(p)==int and 0<p<=16384 and (type(ok)==bool or ok=='tests-failed')][-6:]
+
+
 def estimate(profile,suite,history=()):
  # Keep a conservative starting point until a complete run has been sampled.
  kind=profile.get('profile','npm')
@@ -107,14 +333,18 @@ def estimate(profile,suite,history=()):
   initial=4096 if cfg.get('fixtures') else min(5120,int(profile.get('jobMiB',3072)))
   if suite.startswith('run-node-test_') and 'node-test' not in profile.get('runtimes',{}):initial=1024
  if suite=='php' or kind=='fullstack' and suite in ('check','test'):initial=max(initial,2560)
- samples=[(p,ok) for row in history if isinstance(row,(list,tuple)) and len(row)==2
-          for p,ok in [row] if type(p)==int and 0<p<=16384 and (type(ok)==bool or ok=='tests-failed')][-6:]
+ samples=measurements(history)
  if not samples:return initial
  peak=max(p for p,_ in samples)
  safe=peak+max(256,(peak+4)//5)
  passed=sum(ok is True for _,ok in samples)
  completed=passed+sum(ok=='tests-failed' for _,ok in samples)
  floor=max(384,initial//2) if completed>=2 else initial
+ # The coordinator collapses per-file arguments to one key per runtime.
+ # Let the first clean targeted measurement inform the next related file.
+ targeted=suite.startswith('run-') and '_' in suite and not cfg.get('fixtures')
+ if passed==len(samples)==1 and (suite in ('test','check','typecheck','build') or targeted) and kind!='fullstack':
+  floor=max(384,(initial*3+3)//4)
  # Fixture runs can miss short-lived containers. Never discount on idle samples.
  if suite.startswith('docker-') or (suite.startswith('run-') and cfg.get('fixtures')):
   floor=max(floor,3072 if sum(p>=128 and bool(ok) for p,ok in samples)>=2 else initial)
@@ -130,12 +360,12 @@ def growth_budget(running):
  normal=sum(max(0,(need*5+5)//6-used) for need,used in running)
  return normal,high
 
-def admissible(free,running):
+def admissible(free,running,policy=FAST):
  # Largest padded estimate that fits both tests, including integer rounding.
  normal,high=growth_budget(running)
- return max(0,min((free-normal-RAM_TARGET)*6//5,free-high-RAM_TARGET+RAM_MARGIN))
+ return max(0,min((free-normal-policy.target)*6//5,free-high-policy.floor))
 
-def fit(host,vm,cost,running):
+def fit(host,vm,cost,running,policy=FAST):
  # Both readings already include current usage. Charge only projected growth.
  expected,growth=growth_budget(running)
  free=min(host,vm)
@@ -143,33 +373,80 @@ def fit(host,vm,cost,running):
  # Estimates include a 20% (or larger) high-side margin. Avoid counting
  # this as normal consumption while keeping the worst-case floor explicit.
  normal=free-(cost*5+5)//6-expected
- return normal>=RAM_TARGET and remaining>=RAM_TARGET-RAM_MARGIN,remaining,growth
+ return normal>=policy.target and remaining>=policy.floor,remaining,growth
 
-def memory_mib(value):
- hit=re.match(r'^\s*(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|kB|KB|B)\s*/',value)
- if not hit:return 0
+def memory_reading(value):
+ # Docker uses binary units and Podman may use decimal. Round usage down
+ # and ceilings up so display rounding cannot manufacture extra headroom.
+ import math
  scale={'GiB':1024,'MiB':1,'KiB':1/1024,'B':1/1048576,
-        'GB':10**9/1048576,'MB':10**6/1048576,'kB':1000/1048576,'KB':1000/1048576}[hit[2]]
- return int(float(hit[1])*scale)
+        'GB':10**9/1048576,'MB':10**6/1048576,'kB':1000/1048576,'KB':1000/1048576}
+ def parse(part):
+  hit=re.fullmatch(r'\s*(\d{1,12}(?:\.\d+)?)\s*([a-zA-Z]+)\s*',part)
+  return float(hit[1])*scale.get(hit[2],0) if hit else 0
+ left,sep,right=value.partition('/')
+ used=parse(left) if sep else 0
+ limit=parse(right)
+ return int(used),math.ceil(limit) if 0<used<=limit else 0
 
 
-def memory_samples(raw):
+def memory_samples(raw,limits=None):
  values={}
  for row in raw.splitlines():
-  hit=re.match(r'^(opscheck-[0-9a-f]{14})-(?:js|php|pg|fixture\d+)\s+(.+)',row)
-  if hit:values[hit[1]]=values.get(hit[1],0)+memory_mib(hit[2])
+  hit=re.match(r'^(opscheck-[0-9a-f]{14})-(js|php|pg|fixture\d+)\s+(.+)',row)
+  if not hit:continue
+  name=hit[1]
+  used,cap=memory_reading(hit[3])
+  values[name]=values.get(name,0)+used
+  if limits is not None:
+   # A primary limit alone cannot bound a stack with sidecars.
+   limits[name]=cap if name not in limits and hit[2]=='js' else 0
  return values
+
+
+def single_container(item):
+ suite=item.get('suite','')
+ cfg=projects.get(item.get('project'),{})
+ if suite.startswith('docker-') or suite=='php' or cfg.get('profile')=='fullstack':return False
+ if suite.startswith('run-'):
+  return not cfg.get('runtimes',{}).get(suite[4:].split('_')[0],{}).get('fixtures')
+ return True
+
+
+def resolve_anonymous(started,image_hash,command_hash):
+ # Only the local daemon supplies inspect IDs. Reject nearby identical
+ # launches instead of guessing which shell owns a container.
+ candidates=[]
+ for line in dc('ps','--no-trunc','--format','{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.CreatedAt}}',timeout=5).splitlines():
+  parts=line.split('\t')
+  if len(parts)!=4:continue
+  cid,image,name,created=parts
+  if name.startswith('opscheck-') or not re.fullmatch('[0-9a-f]{64}',cid):continue
+  if hashlib.sha256(image.encode()).digest()!=image_hash:continue
+  born=datetime.datetime.strptime(created[:25],'%Y-%m-%d %H:%M:%S %z').timestamp()
+  if -1<=born-started<=5:candidates.append((cid,name))
+ if len(candidates)!=1:return None
+ cid,name=candidates[0]
+ fmt='{{.HostConfig.AutoRemove}}\t{{.Created}}\t{{json .Config.Cmd}}'
+ fields=dc('inspect','--type','container','--format',fmt,cid,timeout=5).split('\t')
+ if len(fields)!=3 or fields[0]!='true':return None
+ created=datetime.datetime.fromisoformat(fields[1].replace('Z','+00:00')).timestamp()
+ if not -.25<=created-started<=5:return None
+ if hashlib.sha256(json.dumps(json.loads(fields[2])).encode()).digest()!=command_hash:return None
+ return hashlib.sha256(name.encode()).hexdigest()[:32],cid
 
 
 def shell_containers():
  # Read the fixed local engine only. Neither names nor CLI arguments are
  # supplied by the submitting shell. Discard the names after matching.
  usage={}
- for line in dc('stats','--no-stream','--format','{{.Name}} {{.MemUsage}}',timeout=6).splitlines():
+ for line in dc('stats','--no-stream','--no-trunc','--format','{{.Name}} {{.ID}} {{.MemUsage}}',timeout=6).splitlines():
   name,_,value=line.partition(' ')
   if not name or name.startswith('opscheck-'):continue
-  used=memory_mib(value)
-  if used:usage[hashlib.sha256(name.encode()).hexdigest()[:32]]=used
+  cid,_,rest=value.partition(' ')
+  if not re.fullmatch('[0-9a-f]{64}',cid):continue
+  used,limit=memory_reading(rest)
+  if used:usage[hashlib.sha256(name.encode()).hexdigest()[:32]]=(used,limit,cid)
  return usage
 
 
@@ -265,77 +542,214 @@ class MemoryPlan:
  # Local shell tickets and the most recent (forecast, resident) samples.
  native=()
  native_samples=()
- def __init__(self):
+ def __init__(self,policy=FAST):
+  self.policy=policy
   self.sampled=-100;self.samples={};self.wait=None
   self.offers={};self.floor=0
+  self.peerLimits={}
+  self.options=[]
+  self.native_trends={}
+  self.lendable=0
+  self.backfill=False
+  self.backfill_after=0
+  self.backfill_limit=0
+  self.occupants=None
+  self.blockers=None
  def predict(self,j):
   return self.budgets(j)[j.get('sizeHint','normal')]
  def budgets(self,j):
-  recent=[]
-  # One file per project/suite, stored privately outside the portable kit.
-  path=self.history(j)
-  try:recent=json.loads(path.read_text())
-  except (ValueError,OSError):pass
-  if not isinstance(recent,list):recent=[]
+  recent=self.prior(j)
   cost=estimate(projects[j['project']],j['suite'],recent)
   small=cost
   if not recent and not j['suite'].startswith('docker-'):small=max(384,(cost*3+3)//4)
-  return dict(normal=cost,small=min(cost,small),large=max(cost,min(5120,(cost*5+3)//4)))
- def history(self,j):
-  # The VPS advertises one cost for all file targets of a given runtime.
+  learned=sum(bool(ok) for _,ok in measurements(recent))>=2
+  large=cost if learned else max(cost,min(5120,(cost*5+3)//4))
+  return dict(normal=cost,small=min(cost,small),large=large)
+ def history(self,j,legacy=False):
+  # Shared by Windows and Linux. Aliases of the same repository can
+  # reuse observations only with matching execution settings.
   suite=peer.suite_key(j['suite'])
-  key=hashlib.sha256((j['project']+'/'+suite).encode()).hexdigest()[:20]
+  cfg=projects.get(j['project'],{})
+  identity=j['project']
+  if cfg.get('slug') and not legacy:
+   identity=json.dumps([cfg.get(k) for k in ('slug','profile','jobMiB','runtimes','layout','dockerTests')],
+                       sort_keys=True,separators=(',',':'))
+  key=hashlib.sha256((identity+'/'+suite).encode()).hexdigest()[:20]
   return state/('ram-'+key+'.json')
+ def prior(self,j):
+  path=self.history(j)
+  try:
+   if not path.exists():path=self.history(j,legacy=True)
+   rows=json.loads(path.read_text())
+   return rows if isinstance(rows,list) else []
+  except (OSError,ValueError):return []
  def refresh(self,active,force=False):
   if not active:
    self.samples={};self.sampled=-100;return
   now=time.monotonic()
-  interval=10 if any(item['suite']=='lint' for item in active) else 30
+  interval=6
   if not force and now-self.sampled<interval:return
   try:
-   values=memory_samples(dc('stats','--no-stream','--format','{{.Name}} {{.MemUsage}}',timeout=10))
-  except Exception:values={}
+   limits={}
+   values=memory_samples(dc('stats','--no-stream','--format','{{.Name}} {{.MemUsage}}',timeout=10),limits)
+  except Exception:
+   values={}
+   for item in active:
+    if item.get('readings'):item['missed']=True
   self.sampled=now;self.samples=values
   for item in active:
    current=values.get(item['name'],0)
    item['used']=current
    if current>=32:item['readings']=item.get('readings',0)+1
    item['peak']=max(current,item['peak'])
+   cap=limits.get(item['name'],0) if current and single_container(item) else 0
+   if cap!=item.get('limitMiB',0):
+    item.pop('plateau',None)
+    item.pop('steadySince',None)
+   item['limitMiB']=cap
+   full=max(item['estimate'],item['peak'])
+   need=projected(item,full,current,now,reliable=bool(cap),policy=self.policy)
+   item['projected']=min(need,cap) if cap else full
+   item['mode']=self.policy.name
+   item['observedAt']=now
  def record(self,item):
   if not item['peak']:return
   try:
    path=self.history(item)
    result=json.loads((state/item['id']/'result.json').read_text())
-   recent=json.loads(path.read_text()) if path.exists() else []
+   recent=self.prior(item)
    # Incomplete checks may raise estimates but cannot lower them.
    if not isinstance(recent,list):recent=[]
-   outcome=sample_outcome(result) if item.get('readings',1)>0 else False
+   outcome=sample_outcome(result) if item.get('readings',0)>=2 and not item.get('missed') else False
    recent.append([item['peak'],outcome])
    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(recent[-6:]));os.replace(tmp,path)
   except (OSError,ValueError,KeyError):pass
  def start(self,j,name):
   return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,
-              estimate=self.predict(j),used=0,peak=0,readings=0)
- def running(self,active,unknown):
+              estimate=self.predict(j),used=0,peak=0,readings=0,sizeHint=j.get('sizeHint','normal'))
+ def running(self,active,unknown,host=None):
+  now=time.monotonic()
+  self.native_samples=[]
+  self.native_readings=[]
+  self.lendable=0
+  self.low_water=0
+  self.partial=0
+  self.resumed=0
+  self.quiet=0
+  live={}
   if self.native:
    import local_slots
-   self.native_samples=local_slots.reservations(self.native)
-  else:self.native_samples=[]
-  return [(max(x['estimate'],x['peak']),x['used']) for x in active]+[(4096,0)]*unknown+self.native_samples
+   for info,(cost,used) in zip(self.native,local_slots.reservations(self.native,observe=True)):
+    key=(info['pid'],info['birth'],info.get('started'))
+    trend=self.native_trends.get(key,{'sizeHint':info.get('sizeHint')})
+    live[key]=trend
+    reliable=(info.get('sampled',False) and not info.get('unmeasured') and
+              not info.get('external') and not info.get('container'))
+    vm=info.get('vmMiB',0)
+    cap=info.get('vmLimitMiB',0)
+    observed=info.get('vmAt',-100)
+    if vm and not 0<=now-observed<=8:
+     used=max(0,used-vm)
+     vm=0
+    matched=bool(cap and 0<vm<=used and vm<=cap and info.get('rootSeen') and not info.get('unmeasured'))
+    if matched:
+     # Bound only the container. The client and its local descendants
+     # can still grow independently of Docker's cgroup.
+     if trend.get('cap')!=cap:trend.clear()
+     trend['cap']=cap
+     native=used-vm
+     trend['client']=max(trend.get('client',0),native)
+     need=min(cap,projected(trend,cost,vm,observed,policy=self.policy))
+     need+=max(native+128,trend['client'])
+    else:
+     if trend.pop('cap',None):trend.clear()
+     need=projected(trend,cost,used,now,reliable,self.policy)
+    if info.get('inherited'):self.resumed+=1
+    # Historical completeness is separate from current visibility.
+    # Reopened job groups may have missed a peak but show live RAM again.
+    if not used or info.get('unmeasured') or not info.get('rootSeen'):source='unavailable'
+    elif info.get('inherited') and not info.get('groupVerified'):source='unverified-group'
+    elif matched:source='processes+container'
+    elif info.get('external') or info.get('container'):source='external'
+    elif reliable:source='processes'
+    else:source='incomplete'
+    verified=source in ('processes','processes+container')
+    if not verified:
+     self.partial+=1
+     trend['lastPartial']=now
+    if info.get('rootSeen') and not info.get('unmeasured') and not info.get('container') and used<128:
+     reduced,miss=quiet_growth(trend,cost,used,now,host,self.policy)
+     # Never relax below an observed peak plus a burst allowance.
+     need=min(need,max(reduced,info.get('seenPeak',0)+512,trend.get('highWater',0)+512))
+     if need<cost:
+      self.quiet+=1
+      self.low_water=max(self.low_water,miss)
+    else:trend.pop('headroom',None)
+    # Charge every ticket as usual. Require 30 seconds of stable,
+    # verified readings from this ticket before sharing its headroom.
+    since=max(trend.get('steadySince',now),trend.get('lastPartial',-1))
+    share=max(0,need-used-256) if verified and now-since>=30 else 0
+    self.lendable+=share
+    self.native_samples.append((need,used))
+    self.native_readings.append(dict(pid=info['pid'],source=source,usedMiB=used,estimateMiB=need,
+                                     containerMiB=vm if matched else 0,growthMiB=max(0,need-used),lendableMiB=share))
+  self.native_trends=live
+  managed=[]
+  occupants={('shell',*key) for key in live}
+  for item in active:
+   if item.get('id'):occupants.add(('container',item['id']))
+   full=max(item['estimate'],item['peak'])
+   fresh=0<=now-item.get('observedAt',now)<=15 and item.get('mode',self.policy.name)==self.policy.name
+   need,used=(item.get('projected',full),item['used']) if fresh else (full,0)
+   managed.append((need,used))
+   if fresh and 'observedAt' in item and used and item.get('limitMiB') and now-item.get('steadySince',now)>=30:
+    self.lendable+=max(0,need-used-256)
+  # A draining job without any ticket or estimate still has only a
+  # placeholder reservation. Keep the existing guard for that case.
+  if unknown:self.lendable=0
+  self.occupants=frozenset(occupants) if not unknown and len(occupants)==len(managed)+len(self.native) else None
+  return managed+[(4096,0)]*unknown+self.native_samples
  def capacity(self,host,active,unknown=0):
   free=host
-  if self.wait and time.time()-self.wait['at']<40:
-   free=min(host,self.wait['dockerMiB'])
-  return admissible(free,self.running(active,unknown))
- def choose(self,pending,queue,busy,free,now,hosts=(),light_slot=False,engine_ready=True,extra_slot=False):
+  # A failed Docker admission is only a short-lived hint. Always check
+  # the VM again just before starting a managed job.
+  if self.wait and time.time()-self.wait['at']>=6:self.wait=None
+  if self.wait:free=min(host,self.wait['dockerMiB'])
+  running=self.running(active,unknown,host)
+  return admissible(min(free,host-self.low_water),running,self.policy)
+ def flexible(self,budget,gate):
+  # Lend only part of measured, stable jobs' projected growth. Preserve
+  # at least 256 MiB per donor and the host/VM/cgroup free-memory floors.
+  # 1/7 of the base budget is at most 1/8 of the incoming estimate.
+  if (self.policy!=FAST or not 0<budget<3072 or self.wait or gate.reason
+      or not gate.low_pressure):return budget
+  return budget+min(384,3072-budget,budget//7,self.lendable)
+ def admitted(self):
+  # Consume a bypass only after the selected job actually started. Allow
+  # another after the slot drains and a long-running blocker is still present.
+  self.backfill_after=self._choice_time+BACKFILL_COOLDOWN if self.backfill else 0
+  self.backfill_limit=self._choice_busy if self.backfill else 0
+  self.blockers=self.occupants if self.backfill else None
+ def choose(self,pending,queue,busy,free,now,hosts=(),engine_ready=True):
   # One order across shell tickets, local archives and current SSH offers.
-  # The highest ranked aged request retains the old capacity protection.
+  self.backfill=False
+  self.backfill_blocked=False
+  self._choice_time=now
+  self._choice_busy=busy
+  self.backfill_budget=free
+  # Refill only a vacated bypass slot. If an original blocker finishes
+  # first, drain the bypass instead of perpetually replacing that blocker.
+  if not busy or (self.blockers and self.occupants==self.blockers and len(self.blockers)==busy):
+   self.backfill_after=0
+   self.blockers=None
+  # Allow another small job after one observation window if the original
+  # blockers are all still present. Never replace a departing blocker here.
+  expand=(self.policy==FAST and self.occupants and self.blockers and
+          len(self.blockers)+1==busy and self.blockers<self.occupants and
+          now>=self.backfill_after-BACKFILL_COOLDOWN+self.policy.window)
   options=[]
   if not engine_ready:queue,hosts=(),()
   for stamp,path,cost in pending:
-   if len(self.native)>=2:
-    headroom=(light_slot and cost<=1536 and free>=cost+512) or (extra_slot and free>=cost+768)
-    if len(self.native)>2 or not headroom:continue
    try:_,rank=ticket_info(path)
    except (OSError,ValueError,TypeError,AttributeError):continue
    options.append((rank,stamp,path,cost))
@@ -350,10 +764,25 @@ class MemoryPlan:
    if 0<=now-at<55:
     for rank,cost,age in offers:
      options.append((rank,at-age,host,cost))
-  for rank,stamp,target,cost in sorted(options,key=lambda row:(-row[0],row[1],str(row[2]))):
-   if cost<=free or (busy and now-stamp>=AGE_SECONDS):
-    return rank,stamp,target,cost
-  return None
+  protected=None
+  self.options=sorted(options,key=lambda row:(-row[0],row[1],str(row[2])))
+  for row in self.options:
+   rank,stamp,target,cost=row
+   if cost<=free:
+    if not protected:return row
+    # Cap the bypass relative to the protected job. Limit SSH claims
+    # too, since the coordinator may see a newer list of eligible jobs.
+    bound=min(3072,protected[3]*3//4)
+    refill=now>=self.backfill_after and (not self.backfill_after or busy<=self.backfill_limit)
+    if cost<=bound and (refill or expand):
+     self.backfill=True
+     self.backfill_blocked=False
+     self.backfill_budget=min(free,bound)
+     return row
+    self.backfill_blocked=True
+   elif not protected and busy and now-stamp>=AGE_SECONDS:
+    protected=row
+  return protected
  def local_candidate(self,queue,free):
   # Recheck the selected request against a fresh memory sample.
   for path in queue:
@@ -361,14 +790,20 @@ class MemoryPlan:
    if not valid(job) or job.get('host')!='local':raise ValueError('Invalid local request')
    if self.predict(job)<=free:return path,job
   return None,None
- def can_start(self,j,active,unknown=0):
+ def can_start(self,j,active,unknown=0,gate=None):
   self.refresh(active,force=True)
   cost=self.predict(j)
   vm=dockmem()
   # Re-sample after slow Docker probes, including if a child has exited.
-  running=self.running(active,unknown)
   host=mem()
-  ok,remaining,growth=fit(host,vm,cost,running)
+  running=self.running(active,unknown,host)
+  host=min(mem(),host-self.low_water)
+  ok,remaining,growth=fit(host,vm,cost,running,self.policy)
+  if not ok and gate and cost<=3072:
+   baseline=admissible(min(host,vm),running,self.policy)
+   if cost<=self.flexible(baseline,gate):
+    # Only the shortfall comes from the established growth allowance.
+    ok,remaining,growth=fit(host,vm,baseline,running,self.policy)
   self.wait=None if ok else {'job':j['id'],'estimateMiB':cost,'growthMiB':growth,
        'projectedMiB':remaining,'hostMiB':host,'dockerMiB':vm,'at':int(time.time())}
   return ok
@@ -513,12 +948,49 @@ def describe_error(err):
 def marker_for(folder,name):
  return 'dev.claude-checks.job='+folder.name+'-'+name
 
+def parallelism(cores,load,free,running,waiting,limit,policy):
+ # Share the machine across active and immediately competing jobs. Keep
+ # one layer of parallelism: packages may overlap, their test pools may not.
+ demand=max(1,running+waiting)
+ if limit is not None:demand=max(running,min(limit,demand))
+ reserve=2 if cores>=6 else 1
+ share=max(1,(cores-reserve)//demand)
+ if load is None or load>=policy.cpu or free<policy.target:
+  return 1,min(share,2)
+ if load>=.70 or free<2048 or policy==CAUTIOUS:
+  return 1,min(share,3)
+ tasks=2 if demand==1 and share>=4 and free>=3072 and load<.60 else 1
+ return tasks,min(share,6 if tasks==2 else 4)
+
+
+def tune_jobs(jobs,active,width):
+ for job in jobs:
+  item=active.get(job.j['id'])
+  if item is None:continue
+  # Short-lived fixtures, small heaps and browser suites keep one lane.
+  cap=item.get('limitMiB') or getattr(job,'cost',5120)
+  job.parallelism=width if cap>=3072 and single_container(item) and item['suite']!='layout' else 1
+  item['parallelism']=job.parallelism
+
+
 class CpuPlan:
  """Adjust only the primary test container. Admission and test fan-out stay independent."""
  def __init__(self):
   self.next=0;self.sample=None;self.applied={}
  def utilization(self,cores):
-  if os.name!='nt':return os.getloadavg()[0]/cores
+  if os.name!='nt':
+   if not sys.platform.startswith('linux'):return min(1.,os.getloadavg()[0]/cores)
+   allowed=os.sched_getaffinity(0)
+   idle=total=0
+   for line in P('/proc/stat').read_text().splitlines():
+    parts=line.split()
+    if not parts or not re.fullmatch('cpu[0-9]+',parts[0]) or int(parts[0][3:]) not in allowed:continue
+    ticks=list(map(int,parts[1:9]))
+    idle+=sum(ticks[3:5]);total+=sum(ticks)
+   old=self.sample
+   self.sample=(idle,total)
+   if not old or total<=old[1]:return None
+   return max(0.,min(1.,1-(idle-old[0])/(total-old[1])))
   idle,kernel,user=(ctypes.c_ulonglong() for _ in range(3))
   if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle),ctypes.byref(kernel),ctypes.byref(user)):
    raise OSError('CPU counters unavailable')
@@ -692,6 +1164,7 @@ def blocked_tasks(name):
 
 class Job:
  def __init__(self,j):
+  self.parallelism=1
   self.j=j;self.name='opscheck-'+secrets.token_hex(7);self.net=self.name+'-db';self.network=False
   self.containers=[];self.stage='source';self.status='passed';self.killed=False
   self.folder=state/j['id'];self.folder.mkdir(exist_ok=True)
@@ -753,7 +1226,12 @@ class Job:
    f.write(('\n--- '+phase+' ---\n').encode());f.flush()
    guard=Watch(time.monotonic(),self.out.stat().st_size,limit,ceiling)
    reader=failure_report.FirstFailure(guard.size) if phase in failure_report.TEST_PHASES else None
-   proc=sp.Popen(docker+['exec','-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
+   # A stage reads the latest worker decision. Never rewrite user commands.
+   width=str(1 if '--workspace-concurrency=' in line or '--concurrency=' in line else self.parallelism)
+   env=[arg for key in ('TURBO_CONCURRENCY','npm_config_workspace_concurrency',
+        'GOMAXPROCS','RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL')
+        for arg in ('-e',key+'='+width)]
+   proc=sp.Popen(docker+['exec',*env,'-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
    try:
     while True:
      try:
@@ -816,6 +1294,8 @@ class Job:
  def node(self,a,ready=None,requested=None):
   n=ready[0] if ready else self.container(a,False)
   c=lambda p,s:self.cmd(n,p,s)
+  def recursive(task):
+   return 'pnpm -r --workspace-concurrency='+str(self.parallelism)+' --if-present run '+task
   config=projects[self.j['project']];project=config.get('profile','npm');suite=requested or self.j['suite']
   if project=='auto':
    if ready:project=ready[1]
@@ -883,18 +1363,18 @@ class Job:
    return
   if suite=='check' and project!='static-site':c('lint',lint_command(pn))
   if suite in ['check','typecheck'] and project!='static-site':
-   c('typecheck','pnpm typecheck' if project=='templates' else 'pnpm -r --workspace-concurrency=1 --if-present run typecheck')
+   c('typecheck','pnpm typecheck' if project=='templates' else recursive('typecheck'))
   if suite in ['check','test']:
-   tests='pnpm test' if project=='templates' else 'pnpm -r --workspace-concurrency=1 --if-present run test'
+   tests='pnpm test' if project=='templates' else recursive('test')
    c('unit',unit_command(config,tests+' --maxWorkers=1 --no-file-parallelism'))
    if project in ['scripts']:c('scripts','node --test --test-concurrency=1 scripts/*.test.mjs')
    if project=='templates':c('validate','pnpm validate')
   if suite=='build' or (suite=='check' and project=='static-site'):
    if project=='templates':c('validate','pnpm validate')
-   elif project in ['modular','monorepo']:c('build','pnpm exec turbo run build --concurrency=1')
+   elif project in ['modular','monorepo']:c('build','pnpm exec turbo run build --concurrency='+str(self.parallelism))
    elif dc('exec',n,'sh','-c','cd /tmp/project; grep -l \'"build":\' packages/*/package.json sites/*/package.json 2>/dev/null || true'):
-    c('build','pnpm -r --workspace-concurrency=1 --if-present run build')
-   else:c('typecheck','pnpm -r --workspace-concurrency=1 --if-present run typecheck')
+    c('build',recursive('build'))
+   else:c('typecheck',recursive('typecheck'))
  def php(self,a):
   n=self.container(a,True)
   self.cmd(n,'composer','composer install --no-interaction --no-scripts --no-plugins --prefer-dist --no-progress')
@@ -1141,7 +1621,7 @@ def publish_status(snapshot,stem='status'):
    if attempt==5:raise
    time.sleep(.02*(attempt+1))
 
-def serve(launch_id=None):
+def serve(launch_id=None,held=None):
  import msvcrt,local_slots
  f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
@@ -1181,12 +1661,18 @@ def serve(launch_id=None):
  log('worker started pid='+str(os.getpid()))
  # Keep slow Docker removal retries off the dispatcher.
  sweep=None
- with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor, local_slots.ShellHistory(state,shell_containers) as history:
-  load=CpuPlan();low_cpu=spare_cpu=0
-  jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
+ with job_executor() as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor, local_slots.ShellHistory(state,shell_containers,resolve_anonymous) as history:
+  if held is not None:held.close()  # ShellHistory has reopened the active tickets.
+  reload_marker=state/('reload-'+launch_id) if launch_id else None
+  load=CpuPlan();admission=Admission()
+  jobs={};index=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
+   if reload_marker and reload_marker.exists():
+    reload_marker.unlink()
+    break
    try:
     monitor.phase('configuration')
+    plan.policy=admission.policy=scheduling()
     jobs={k:v for k,v in jobs.items() if not k.done()}
     config=json.loads((base/'hosts.json').read_text())
     current=json.loads((base/'projects.json').read_text(encoding='utf8'))
@@ -1194,7 +1680,9 @@ def serve(launch_id=None):
     if not jobs:
      for key in set(projects)-set(current):del projects[key]
     hosts=['local']+list(dict.fromkeys(config['hosts']))
-    limit=min(6,max(1,int(config.get('maxJobs',3))))
+    processors=host_cpus()
+    configured=config.get('maxJobs','auto')
+    limit=slot_limit(configured)
     if len(hosts)>1 or active:engine.refresh()
     monitor.phase('job accounting')
     ram=mem()
@@ -1224,36 +1712,51 @@ def serve(launch_id=None):
     cpu.refresh(active.values(),ram,busy-len(active),engine.cores() or 1)
     monitor.phase('capacity calculation')
     free=plan.capacity(ram,active.values(),len(live)-len(active))
-    snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
-              'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
+    snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,
+              'schedulingMode':plan.policy.name,'ramTargetMiB':plan.policy.target,'marginMiB':plan.policy.target-plan.policy.floor,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
     queue=list(state.glob('*.request'))
     now=time.time()
     try:used=load.utilization(os.cpu_count() or 1)
     except OSError:used=None
-    low_cpu=low_cpu+1 if used is not None and 0<=used<.65 else 0
-    spare_cpu=spare_cpu+1 if used is not None and 0<=used<.50 and len(plan.native)==2 else 0
+    base_budget=admission.budget(time.monotonic(),used,busy,limit,free,processors)
+    budget=plan.flexible(base_budget,admission)
     if queue and len(hosts)==1 and not active:engine.refresh()
-    choice=plan.choose(pending,queue,busy,free,now,hosts[1:],low_cpu>=2,engine.ready(),extra_slot=spare_cpu>=4)
+    choice=plan.choose(pending,queue,busy,budget,now,hosts[1:],engine.ready())
+    target_slots=admission.target(busy,budget,plan,choice)
+    # Keep room for one competing job even while spacing starts.
+    waiting=max(target_slots-busy,int(bool(plan.options)))
+    width,cores=parallelism(processors,admission.mean,free,busy,waiting,limit,plan.policy)
+    tune_jobs(jobs.values(),active,width)
+    snapshot.update(taskParallelism=width,nativeCpuLimit=cores,nativeCpuApplied=history.tune(cores),
+                    slotTarget=target_slots,maxJobs=admission.ceiling,configuredMaxJobs=configured,logicalProcessors=processors)
     rank,stamp,target,cost=choice or (0,now,None,0)
     protected=bool(choice and now-stamp>=AGE_SECONDS)
     hold=None
-    if pending or queue or choice:
-     if busy>=limit:hold='all slots occupied'
-     elif now-laststart<12:hold='start spacing'
-     elif stage_busy():hold='preview startup'
-     elif not choice and pending and len(plan.native)>=2:hold='local slot, CPU or memory headroom'
+    if pending or queue or choice or any(rows for _,rows in plan.offers.values()):
+     if stage_busy():hold='preview startup'
      elif not choice and queue and not pending and not engine.ready():hold='Docker unavailable'
-     elif not choice or cost>free:hold='waiting for memory'
+     elif admission.reason:hold=admission.reason
+     elif plan.backfill_blocked:hold='older job priority'
+     elif not choice or cost>budget:hold='CPU or memory headroom' if budget<free else 'waiting for memory'
      elif isinstance(target,str):hold='next SSH poll'
+    if hold and hold!='next SSH poll':snapshot['slotTarget']=busy
     snapshot.update(queueHold=hold,nextEstimateMiB=cost if choice else None,
+                    dispatchBudgetMiB=budget,growthAllowanceMiB=budget-base_budget,lendableMiB=plan.lendable,
+                    smallestWaitingMiB=min((row[3] for row in plan.options),default=None),concurrencyLimit=admission.ceiling,startSpacingSeconds=admission.delay,
+                    recentCpuPercent=round(admission.mean*100) if admission.mean is not None else None,
+                    backfill=plan.backfill,backfillCooldown=max(0,int(plan.backfill_after-now)),
                     observedCpuPercent=round(used*100) if used is not None and 0<=used<=1 else None,
                     localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
                     oldestNativeSeconds=max(0,int(now-pending[0][0])) if pending else 0,
                     priorityMiB=cost if protected else None,nextPriority=rank if choice else None,
                     shellProfiles=len(history.history),nativeEstimatesMiB=[n for n,_ in plan.native_samples],
-                    nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
+                    nativeContainerLimitsMiB=[i.get('vmLimitMiB') or None for i in plan.native],
+                    nativeResumed=plan.resumed,nativePartial=plan.partial,nativeQuiet=plan.quiet,
+                    nativeReadings=plan.native_readings,
+                    nativeLowWaterMiB=ram-plan.low_water,
+                    nativeMeasuredMiB=sum(used for _,used in plan.native_samples) or (None if plan.partial else 0),
                     nativeGrowthMiB=growth_budget(plan.native_samples)[1])
-    if launch_id:snapshot['launchId']=launch_id
+    if launch_id:snapshot.update(launchId=launch_id,canReload=not jobs and not draining)
     snapshot['listenerId']=monitor.token
     snapshot['dockerReady']=engine.ready()
     monitor.phase('status publication')
@@ -1264,16 +1767,16 @@ def serve(launch_id=None):
      monitor.phase('result delivery')
      peer.flush(sys.modules[__name__],hosts,live)
     monitor.phase('local dispatch')
-    ready=busy<limit and time.time()-laststart>=12 and not stage_busy()
+    ready=budget>0 and not stage_busy()
     index=(index+1)%len(hosts);h=hosts[index];j=None
     if h=='local':
-     if not ready or not isinstance(target,P) or cost>free:time.sleep(1);continue
-     free=plan.capacity(mem(),active.values(),len(live)-len(active))
+     if not ready or not isinstance(target,P) or cost>budget:time.sleep(1);continue
+     fresh=plan.capacity(mem(),active.values(),len(live)-len(active))
+     free=min(budget,plan.flexible(max(0,fresh-admission.reserve(busy)),admission))
      if target.suffix=='.wait':
-      if len(plan.native)==2 and free<cost+(512 if cost<=1536 else 768):continue
       if local_slots.grant([(stamp,target,cost)],free,history):
-       laststart=time.time()
-       log('Granted a local Claude check slot priority='+str(rank)+' waited='+str(int(now-stamp))+'s')
+       admission.started(time.monotonic());plan.admitted()
+       log('Granted a local Claude check slot occupied='+str(busy+1)+' cpuTarget='+str(admission.ceiling)+' priority='+str(rank)+' waited='+str(int(now-stamp))+'s')
       continue
      selected,j=plan.local_candidate([target],free)
     elif time.time()>nextpoll.get(h,0):
@@ -1281,20 +1784,23 @@ def serve(launch_id=None):
      try:
       # A poll renews leases even when capacity is reserved. The coordinator
       # can claim newly arrived work only if it outranks our current choice.
-      plan.floor=rank+(1 if target is not None and (target!=h or cost>free) else 0)
+      plan.floor=rank+(1 if target is not None and (target!=h or cost>budget) else 0)
       claim=ready and plan.floor<=100
       status='ready' if claim else ('preview' if stage_busy() else 'busy')
       if claim and free<128:status='memory'
       if status=='ready' and not engine.ready():status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
       monitor.phase('SSH poll')
-      j=peer.poll(sys.modules[__name__],h,'windows',status,busy,limit,free,renew,plan=plan)
-      if plan.offers.get(h,(0,()))[1]:nextpoll[h]=time.time()+12
+      # Leave one discovery slot for new work that has not been offered yet.
+      slots=max(1,target_slots,busy+int(status=='ready'))
+      j=peer.poll(sys.modules[__name__],h,'windows',status,busy,slots,plan.backfill_budget if claim else free,renew,plan=plan)
+      if plan.offers.get(h,(0,()))[1]:
+       nextpoll[h]=time.time()+(max(3,admission.delay) if limit is None or busy<limit else 12)
      except Exception:
       if time.time()-lastfailure.get(h,0)>300:log(h+' unavailable');lastfailure[h]=time.time()
       plan.offers.pop(h,None)
       nextpoll[h]=time.time()+60
-    if not j:time.sleep(2);continue
+    if not j:time.sleep(.5 if pending or queue else 2);continue
     monitor.phase('claim validation')
     if not valid(j) or j.get('host')!=h:raise ValueError()
     folder=state/j['id']
@@ -1304,14 +1810,14 @@ def serve(launch_id=None):
      if sweep is not None and folder in candidates and not sweep.done():
       rpc(j,'_release')
       continue
-    if ram<=RAM_TARGET or stage_busy():
+    if ram<=plan.policy.target or stage_busy():
      if h!='local':rpc(j,'_release')
      time.sleep(10);continue
     try:
      monitor.phase('Docker admission')
      healthy=engine.ready(admission=True)
      if healthy:monitor.phase('container memory check')
-     if not healthy or not plan.can_start(j,list(active.values()),len(live)-len(active)):
+     if not healthy or not plan.can_start(j,list(active.values()),len(live)-len(active),admission):
       if h!='local':rpc(j,'_release')
       time.sleep(10);continue
     except Exception:
@@ -1324,7 +1830,8 @@ def serve(launch_id=None):
      try:selected.with_suffix('.priority').unlink(missing_ok=True)
      except OSError:pass
     job=Job(j);active[j['id']]=plan.start(j,job.name)
-    jobs[pool.submit(job.execute)]=job;laststart=time.time()
+    tune_jobs([job],active,width)
+    jobs[pool.submit(job.execute)]=job;admission.started(time.monotonic());plan.admitted()
    except Exception as e:log('poll failure: '+type(e).__name__);time.sleep(8)
  for item in active.values():
   if item['id'] not in draining:plan.record(item)
@@ -1336,11 +1843,15 @@ if __name__=='__main__':
  op=sys.argv[1] if len(sys.argv)>1 else 'status'
  if op=='serve':
   if len(sys.argv)==2:serve()
-  elif len(sys.argv)==3 and re.fullmatch('[0-9a-f]{32}',sys.argv[2]):
+  elif len(sys.argv) in (3,4) and re.fullmatch('[0-9a-f]{32}',sys.argv[2]):
    launch_id=sys.argv[2]
    sys.stderr=(state/f'startup-{launch_id}.txt').open('x',encoding='utf8')
-   serve(launch_id)
+   from contextlib import ExitStack
+   with ExitStack() as held:
+    if len(sys.argv)==4:local_slots.handover(state,sys.argv[3],held)
+    serve(launch_id,held)
   else:sys.exit('Invalid worker launch ID')
+ elif op=='mode':set_mode(sys.argv[2:])
  elif op=='stop':
   (state/'stop').touch()
   for v in range(3,DISPATCH_VERSION+1):(state/f'stop-v{v}').touch()
@@ -1377,4 +1888,4 @@ if __name__=='__main__':
     if p.is_file():print(key,p.read_text())
   if (state/'worker.log').exists():print('\n'.join((state/'worker.log').read_text().splitlines()[-10:]))
  elif op=='list':print('\n'.join(projects))
- else:sys.exit('Use serve, submit PROJECT SUITE [--priority NUMBER], queue, priority JOBID NUMBER, status, list or stop.')
+ else:sys.exit('Use serve, mode [throughput|balanced|conservative], submit PROJECT SUITE [--priority NUMBER], queue, priority JOBID NUMBER, status, list or stop.')

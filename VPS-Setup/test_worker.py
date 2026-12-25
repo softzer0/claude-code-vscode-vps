@@ -298,6 +298,48 @@ class Worker(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
+    def test_inner_limits_follow_demand_and_do_not_multiply(self):
+        import local_slots as slots
+        limits=runner.parallelism
+        self.assertEqual(limits(12,.3,6000,1,0,3,runner.FAST),(2,6))
+        self.assertEqual(limits(12,.3,6000,1,12,3,runner.FAST),(1,3))
+        self.assertEqual(limits(12,.95,6000,1,0,3,runner.FAST),(1,2))
+        self.assertEqual(limits(2,None,0,2,0,3,runner.FAST),(1,1))
+        self.assertEqual(limits(12,.2,8000,1,0,3,runner.CAUTIOUS)[0],1)
+        self.assertEqual(slots.cpu_mask(0b110011,0,2),3)
+        self.assertEqual(slots.cpu_mask(0b110011,1,2),48)
+        self.assertEqual(slots.cpu_mask(1,3,5),1)
+        job=runner.Job(self.job)
+        item=dict(self.job,limitMiB=4096)
+        active={item['id']:item}
+        commands=[]
+        def run(name,phase,line):
+            commands.append((phase,line))
+            if phase=='typecheck':runner.tune_jobs([job],active,1)
+        with patch.dict(runner.projects,demo=dict(profile='monorepo')),patch.object(job,'cmd',side_effect=run):
+            runner.tune_jobs([job],active,2)
+            job.node(None,ready=('primary','pnpm'))
+            self.assertIn('--workspace-concurrency=2',dict(commands)['typecheck'])
+            self.assertIn('--workspace-concurrency=1',dict(commands)['unit'])
+            self.assertIn('--maxWorkers=1',dict(commands)['unit'])
+            item['limitMiB']=2048
+            runner.tune_jobs([job],active,2)
+            self.assertEqual(job.parallelism,1)
+            item.update(limitMiB=4096,suite='layout')
+            runner.tune_jobs([job],active,2)
+            self.assertEqual(job.parallelism,1)
+
+    def test_stage_environment_counts_only_one_layer(self):
+        job=runner.Job(self.job)
+        job.parallelism=2
+        with patch.object(runner.sp,'Popen') as call:
+            call.return_value.wait.return_value=0
+            for line,width in [('pnpm test',2),('pnpm exec turbo run build --concurrency=2',1)]:
+                job.cmd('primary','build',line)
+                argv=call.call_args.args[0]
+                self.assertIn('TURBO_CONCURRENCY='+str(width),argv)
+                self.assertEqual(argv[-1],line)
+
     def test_cpu_headroom_and_pressure(self):
         quota=runner.CpuPlan.quota
         self.assertEqual(quota(12,.23,2200,3,1),2)
@@ -780,7 +822,7 @@ class Worker(unittest.TestCase):
 
     def test_completed_failure_teaches_memory_without_becoming_a_pass(self):
         plan=runner.MemoryPlan()
-        job=dict(self.job,suite='php')
+        job=dict(self.job,suite='php',readings=3)
         folder=self.root/job['id']
         folder.mkdir()
         failed=dict(status='failed',summary='stage=php, seconds=2400, reason=exit_1, passed=600, failed=2')
@@ -804,6 +846,459 @@ class Worker(unittest.TestCase):
         self.assertIs(runner.sample_outcome(dict(failed,status='error')),False)
         self.assertEqual(runner.sample_outcome(dict(status='failed',summary='stage=unit, reason=exit_2, failed=1')),'tests-failed')
 
+    def test_adaptive_spacing_and_capacity(self):
+        ctl=runner.Admission(runner.BALANCED)
+        ctl.started(0)
+        self.assertEqual(ctl.budget(1,.15,0,3,8192),8192)
+        self.assertEqual(ctl.budget(1,.15,1,3,8192),0)
+        self.assertEqual(ctl.reason,'start spacing')
+        self.assertEqual(ctl.budget(3,.21,1,3,4096),4096)
+        self.assertEqual(ctl.delay,2)
+        self.assertEqual(ctl.budget(4,.22,2,3,4608),4352)
+        self.assertEqual(ctl.budget(5,.95,2,3,4096),0)
+        self.assertEqual(ctl.budget(6,.12,3,3,8192),0)
+        self.assertEqual(ctl.budget(7,.12,2,3,240),0)
+        self.assertEqual(ctl.budget(8,.12,1,1,12000),0)
+        self.assertEqual(ctl.budget(9,.12,0,3,0),0)
+        ctl.budget(30,.76,1,3,8192)
+        self.assertEqual(ctl.budget(33,.76,2,3,8192),runner.LIGHT_MIB)
+        self.assertEqual(ctl.delay,6)
+        ctl.budget(60,.93,1,3,8192)
+        self.assertEqual(ctl.budget(63,.95,1,3,8192),0)
+        self.assertEqual(ctl.ceiling,1)
+        self.assertEqual(ctl.delay,12)
+        ctl.budget(90,.2,1,3,8192)
+        self.assertEqual(ctl.budget(93,.2,1,3,8192),8192)
+        self.assertEqual(ctl.ceiling,3)
+
+    def test_auto_slot_ceiling_and_shrinking_demand(self):
+        self.assertIsNone(runner.slot_limit())
+        self.assertIsNone(runner.slot_limit('auto'))
+        self.assertEqual(runner.slot_limit(4),4)
+        self.assertEqual(runner.slot_limit(99),99)
+        for invalid in [0,-1,True,'eight',None]:
+            self.assertEqual(runner.slot_limit(invalid),1)
+        gate=runner.Admission()
+        plan=runner.MemoryPlan()
+        plan.offers={'dev':(10,[[50,2304,5],[50,3072,4],[50,4096,2]])}
+        gate.budget(10,.25,3,6,12000)
+        def target(now,busy,free,limit=6,cpu=.25):
+            budget=gate.budget(now,cpu,busy,limit,free,12)
+            choice=plan.choose([],[],busy,budget,now,['dev'])
+            return gate.target(busy,budget,plan,choice)
+        self.assertEqual(target(13,3,2303),3)
+        self.assertEqual(target(14,3,2304),4)
+        self.assertEqual(target(15,3,5376),5)
+        self.assertEqual(target(16,3,12000),6)
+        self.assertEqual(target(17,3,12000,4),4)
+        gate.started(17)
+        self.assertEqual(target(18,3,12000),3)
+        self.assertEqual(target(21,4,7000),6)
+        self.assertEqual(target(24,5,7000,3),5)
+        self.assertEqual(gate.reason,'all slots occupied')
+        self.assertEqual(target(25,4,10000,cpu=.99),4)
+        self.assertEqual(gate.reason,'CPU spike')
+        self.assertEqual(target(41,4,10000),4)
+        self.assertEqual(gate.reason,'waiting for CPU samples')
+
+    def test_no_fixed_cpu_cap_or_hidden_executor_queue(self):
+        import threading
+        gate=runner.Admission()
+        plan=runner.MemoryPlan()
+        plan.offers={'dev':(10,[[50,800,20]]*10)}
+        for busy in (6,12,17):
+            gate.budget(10,.25,busy,None,6400,12)
+            free=gate.budget(13,.25,busy,None,6400,12)
+            choice=plan.choose([],[],busy,free,13,['dev'])
+            self.assertEqual(gate.target(busy,free,plan,choice),busy+8)
+        self.assertEqual(gate.budget(15,.3,8,8,8000,12),0)
+        self.assertEqual(gate.budget(18,.98,8,None,8000,12),0)
+        self.assertEqual(gate.budget(20,.3,8,None,0,12),0)
+        self.assertEqual(runner.parallelism(12,.2,4000,14,1,None,runner.FAST),(1,1))
+        barrier=threading.Barrier(8,timeout=4)
+        with runner.job_executor() as pool:
+            tasks=[pool.submit(barrier.wait) for i in range(8)]
+            self.assertEqual(sorted(task.result() for task in tasks),list(range(8)))
+
+    def test_backfill_expands_above_three_without_replacing_blockers(self):
+        plan=runner.MemoryPlan()
+        plan.offers={'dev':(100,[[60,5120,1200],[50,2304,40]])}
+        def choose(ids,now,free=3000):
+            plan.running([dict(id=i,estimate=3072,peak=100,used=100) for i in ids],0)
+            return plan.choose([],[],len(ids),free,now,['dev'])[3]
+        self.assertEqual(choose('abc',100),2304)
+        plan.admitted()
+        self.assertEqual(choose('abcd',105),5120)
+        self.assertEqual(choose('abde',116),5120)
+        self.assertEqual(choose('abcd',117),2304)
+        plan.admitted()
+        self.assertEqual(choose('abcde',135,5200),5120)
+
+    def test_live_admission_modes_bound_third_slot(self):
+        with patch.object(runner,'state',self.root),patch('builtins.print'):
+            self.assertEqual(runner.scheduling(),runner.FAST)
+            for policy in runner.MODES.values():
+                runner.set_mode([policy.name])
+                self.assertEqual(runner.scheduling(),policy)
+                gate=runner.Admission(policy)
+                gate.budget(0,.78,2,3,4000)
+                budget=gate.budget(4,.78,2,3,4000)
+                self.assertEqual(budget,{'throughput':4000,'balanced':2304,'conservative':0}[policy.name])
+                self.assertEqual(gate.budget(5,.3,3,3,8000),0)
+                running=[(3000,1800)]
+                free=runner.admissible(6000,running,policy)
+                self.assertTrue(runner.fit(6000,6000,free,running,policy)[0])
+                self.assertFalse(runner.fit(6000,6000,free+1,running,policy)[0])
+            self.assertRaises(SystemExit,runner.set_mode,['off'])
+            (self.root/'scheduling-mode').write_text('broken')
+            self.assertEqual(runner.scheduling(),runner.CAUTIOUS)
+
+    def test_cap_requires_current_single_container(self):
+        name='opscheck-'+'c'*14
+        plan=runner.MemoryPlan()
+        item=dict(estimate=5120,peak=0,name=name,suite='test')
+        self.assertEqual(runner.memory_reading('1GiB / 1.5GB'),(1024,1431))
+        self.assertEqual(runner.memory_reading('1GiB / 500MiB'),(1024,0))
+        self.assertEqual(runner.memory_reading('1GiB / unknown'),(1024,0))
+        with patch.object(runner,'dc',return_value=name+'-js 1GiB / 2GiB') as stats:
+            plan.refresh([item],True)
+            self.assertEqual(plan.running([item],0),[(2048,1024)])
+            item['observedAt']-=16
+            self.assertEqual(plan.running([item],0),[(5120,0)])
+            item['suite']='docker-example'
+            plan.refresh([item],True)
+            self.assertEqual(plan.running([item],0),[(5120,1024)])
+            item['suite']='test'
+            stats.return_value+='\n'+name+'-pg 256MiB / 1GiB'
+            plan.refresh([item],True)
+            self.assertEqual(plan.running([item],0),[(5120,1280)])
+            stats.return_value=''
+            plan.refresh([item],True)
+            self.assertEqual(plan.running([item],0),[(5120,0)])
+
+    def test_named_vm_and_quiet_shell_release_third_slot(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        vm=dict(pid=1,birth=10,started=20,container='test',sizeHint='large',
+                vmMiB=1600,vmLimitMiB=4096,rootSeen=True)
+        shell=dict(pid=2,birth=11,started=22,inherited=True,rootSeen=True)
+        plan.native=[vm,shell]
+        with patch.object(slots,'reservations',return_value=[(5120,1640),(4096,0)]), \
+                patch.object(runner.time,'monotonic') as clock:
+            for t in range(0,31,5):
+                clock.return_value=vm['vmAt']=t
+                free=plan.capacity(5650,[])
+                if t==0:self.assertEqual(plan.native_samples[0],(4264,1640))
+            self.assertGreaterEqual(free,3072)
+            self.assertEqual(plan.quiet,1)
+            clock.return_value=40
+            self.assertEqual(plan.running([],0)[0],(5120,40))
+            row={'sizeHint':'large'}
+            for t in range(0,21,5):need=runner.projected(row,5120,1200,t)
+            self.assertLess(need,4096)
+            self.assertEqual(runner.projected(row,5120,2200,21),5120)
+
+    def test_child_pinned_across_launcher_exit_and_pid_reuse(self):
+        import local_slots as slots
+        h=slots.ShellHistory(self.root)
+        info=dict(pid=11,birth=10,started=20,waiter=12,size='regular')
+        h.jobs['one']=dict(info=info,peak=0,handle=None,count=0)
+        tree={11:[15],15:[18]}
+        procs={11:(10,0),15:(21,0),18:(28,512*1048576)}
+        with patch.object(slots,'_children',return_value=(tree,100)), \
+                patch.object(slots,'_sample',side_effect=procs.get),patch.object(slots,'_finished',return_value=None):
+            h._sample_jobs()
+            tree.clear()
+            procs[15]=(None,None)
+            h._sample_jobs()
+            self.assertEqual(info['identities'],{18:28})
+            ticket=dict(info)
+            h.estimate(self.root/'one.live',ticket)
+            self.assertEqual(slots.reservations([ticket]),[(3072,512)])
+            procs[18]=(35,900*1048576)
+            h._sample_jobs()
+            self.assertEqual(info['identities'],{})
+            self.assertEqual(h.jobs['one']['peak'],512)
+
+    def test_plateau_keeps_growth_and_resets_on_pressure(self):
+        row={}
+        for t in [0,6,12]:
+            self.assertEqual(runner.projected(row,4096,500,t),4096)
+        self.assertEqual(runner.projected(row,4096,520,24),1844)
+        self.assertEqual(runner.projected(row,4096,1300,25),4096)
+        self.assertEqual(runner.projected(row,4096,5100,26),5100)
+        for info,used,valid in [({},0,True),({},420,False),({'sizeHint':'large'},900,False)]:
+            for t in range(0,60,5):
+                self.assertEqual(runner.projected(info,4096,used,t,valid),4096)
+        row={}
+        for t in range(0,30,5):runner.projected(row,4096,600,t)
+        self.assertEqual(runner.projected(row,4096,600,42),4096)
+
+    def test_small_measured_work_does_not_reset_at_quiet_shell_boundary(self):
+        row={}
+        for t in range(18):
+            cost=runner.projected(row,4096,85 if t%2 else 164,t)
+        self.assertEqual(cost,1844)
+        self.assertEqual(runner.projected(row,4096,0,18),4096)
+        self.assertEqual(runner.projected(row,4096,100,19),4096)
+        for t in range(20,50):
+            self.assertEqual(runner.projected(row,4096,85,t,False),4096)
+
+    def test_memory_recovers_after_sustained_samples_only(self):
+        for mode,seconds in [(runner.FAST,6),(runner.BALANCED,10),(runner.CAUTIOUS,15)]:
+            row={}
+            def measure(t,free):
+                return runner.quiet_growth(row,4096,0,t,free,mode)
+            for t in range(31):measure(t,8500)
+            self.assertEqual(measure(31,2500),(4096,0))
+            for t in range(32,32+seconds):
+                self.assertEqual(measure(t,8500),(4096,0))
+            cost,missing=measure(32+seconds,8500)
+            self.assertLess(cost,4096)
+            self.assertEqual(missing,0)
+            self.assertEqual(measure(32+seconds,2500),(4096,0))
+            self.assertEqual(measure(60+seconds,8500),(4096,0))
+        # No recovery on two isolated high readings after a long low.
+        row={}
+        for t in (0,6,12,18,24,30,36,42):
+            cost,_=runner.quiet_growth(row,4096,0,t,2400 if t==30 else 8000)
+        self.assertEqual(cost,4096)
+        self.assertLess(runner.quiet_growth(row,4096,0,48,8000)[0],4096)
+
+    def test_running_job_releases_transient_peak_without_losing_history(self):
+        row={}
+        for t in range(19):runner.projected(row,4096,512,t)
+        self.assertEqual(runner.projected(row,4096,2700,19),4096)
+        for t in range(20,26):
+            self.assertGreaterEqual(runner.projected(row,4096,512,t),2700)
+        self.assertEqual(runner.projected(row,4096,512,26),1844)
+        self.assertEqual(row['highWater'],2700)
+        self.assertEqual(runner.projected(row,4096,1800,27),4096)
+
+    def test_quiet_inherited_shell_counts_growth_without_claiming_memory(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan(runner.BALANCED)
+        plan.native=[dict(pid=i,birth=10,started=30,rootSeen=True,inherited=True,sampled=True)
+                     for i in (1,2)]
+        with patch.object(slots,'reservations',return_value=[(3072,0),(4096,0)]), \
+                patch.object(runner.time,'monotonic') as clock:
+            for clock.return_value in range(0,30,5):
+                self.assertEqual(plan.capacity(6380,[]),0)
+            clock.return_value=30
+            available=plan.capacity(6540,[])
+            self.assertEqual(available,runner.admissible(6380,[(1152,0),(1536,0)]))
+            self.assertGreaterEqual(available,runner.LIGHT_MIB+256)
+            self.assertEqual((plan.resumed,plan.partial,plan.quiet),(2,2,2))
+            clock.return_value=32
+            self.assertEqual(plan.capacity(5400,[]),0)
+            self.assertEqual(plan.quiet,0)
+            clock.return_value=35
+            plan.native[0]['rootSeen']=False
+            plan.native[1]['seenPeak']=3900
+            self.assertEqual(plan.capacity(6580,[]),0)
+            self.assertEqual(plan.quiet,0)
+        for row in ({'sizeHint':'large'},{}):
+            for t in range(40):
+                cost,_=runner.quiet_growth(row,4096,256,t,6500)
+                self.assertEqual(cost,4096)
+
+    def test_restart_snapshot_uses_ticket_identity_and_rejects_reused_pids(self):
+        import local_slots as slots
+        directory=self.root/'slots'
+        directory.mkdir()
+        key='f'*32
+        path=directory/(key+'.live')
+        info=dict(pid=9,birth=10,started=20,waiter=11,identities={15:40,16:50})
+        path.touch()
+        old=slots.ShellHistory(self.root)
+        old._save(key,dict(info=info,peak=870),final=True)
+        fresh=slots.ShellHistory(self.root)
+        updated=dict(info)
+        with patch.object(slots,'birth',side_effect=lambda p:40 if p==15 else 80):
+            self.assertEqual(fresh._restore(path,updated),870)
+            self.assertEqual(updated['members'],[15])
+            self.assertEqual(fresh._restore(path,dict(info,birth=12)),0)
+        with patch.object(slots,'_children',return_value=({9:[]},100)), \
+                patch.object(slots,'_sample',side_effect={9:(10,50),15:(70,1024*1024*300)}.get):
+            self.assertEqual(slots.reservations([dict(updated,size='regular')]),[(3072,0)])
+
+    @unittest.skipUnless(sys.platform=='win32','Windows listener handover')
+    def test_listener_handover_resumes_live_process_without_learning_partial_run(self):
+        import local_slots as slots
+        directory=self.root/'slots'
+        directory.mkdir()
+        key='a'*32
+        path=directory/(key+'.live')
+        cmd='import sys; data=bytearray(72*1048576); print("ready",flush=True); sys.stdin.read(1)'
+        with subprocess.Popen([sys.executable,'-I','-S','-c',cmd],stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(),b'ready')
+                created=slots.birth(child.pid)
+                info=dict(size='regular',pid=child.pid,birth=created,baseline=0,profile=key,started=created,waiter=0)
+                path.write_text(json.dumps(info))
+                with slots.ShellHistory(self.root) as h:
+                    h._sample_jobs()
+                    self.assertGreaterEqual(h.jobs[key]['peak'],60)
+                self.assertIsNone(child.poll())
+                self.assertTrue(path.with_suffix('.sample').exists())
+                h=slots.ShellHistory(self.root)
+                h.resume()
+                self.assertTrue(h.jobs[key]['inherited'])
+                self.assertGreaterEqual(h.jobs[key]['peak'],60)
+                child.stdin.write(b'x')
+                child.stdin.flush()
+                child.wait(timeout=10)
+                h._sample_jobs()
+                self.assertFalse(h.jobs)
+                self.assertFalse(h.history)
+                self.assertFalse(path.with_suffix('.sample').exists())
+            finally:
+                if child.poll() is None:child.stdin.close()
+
+    @unittest.skipUnless(sys.platform=='win32','Windows process groups')
+    def test_planned_reload_keeps_groups_and_rejects_busy_listener(self):
+        import local_slots as slots
+        import time
+        old='c'*32
+        ticket='d'*32
+        status=self.root/'status.json'
+        marker=self.root/('reload-'+old)
+        folder=self.root/'slots'
+        folder.mkdir()
+        cmd='import time,sys,pathlib; p=pathlib.Path(sys.argv[1]); print("ready",flush=True)\nfor _ in range(200):\n if p.exists(): break\n time.sleep(.05)'
+        with contextlib.ExitStack() as stack:
+            def start(path):
+                child=stack.enter_context(subprocess.Popen([sys.executable,'-I','-S','-c',cmd,str(path)],
+                    stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW))
+                stack.callback(child.terminate)
+                self.assertEqual(child.stdout.readline().strip(),b'ready')
+                return child.pid
+            owner=start(marker)
+            process=start(self.root/'done')
+            row=dict(pid=owner,time=time.time(),active=['busy'],launchId=old,canReload=True)
+            status.write_text(json.dumps(row))
+            with self.assertRaises(RuntimeError):slots.handover(self.root,old,stack)
+            self.assertFalse(marker.exists())
+            status.write_text(json.dumps(dict(row,active=[])))
+            with self.assertRaises(RuntimeError):slots.handover(self.root,'a'*32,stack)
+            self.assertFalse(marker.exists())
+            info=dict(pid=process,birth=slots.birth(process))
+            (folder/(ticket+'.live')).write_text(json.dumps(info))
+            group=slots.w.HANDLE(slots.api.CreateJobObjectW(None,slots._group_name(ticket)))
+            self.assertTrue(group)
+            with contextlib.ExitStack() as held:
+                try:
+                    handle=slots.w.HANDLE(slots.api.OpenProcess(0x1101,False,process))
+                    try:self.assertTrue(slots.api.AssignProcessToJobObject(group,handle))
+                    finally:slots.api.CloseHandle(handle)
+                    slots.handover(self.root,old,held)
+                finally:slots.api.CloseHandle(group)
+                reopened=slots._reopen_group(info,ticket)
+                self.assertTrue(reopened)
+                stack.callback(slots.api.CloseHandle,reopened)
+            self.assertIn(process,slots._members(reopened))
+
+    def test_native_forecast_recovers_at_phase_change_and_exit(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        info=dict(pid=11,birth=12,started=20,sampled=True)
+        plan.native=[info]
+        with patch.object(slots,'reservations',return_value=[(4096,512)]) as readings, \
+                patch.object(runner.time,'monotonic',side_effect=[0,6,12,18,24,26,29,30]):
+            for _ in range(5):result=plan.running([],0)
+            self.assertEqual(result,[(1844,512)])
+            readings.return_value=[(4096,1200)]
+            self.assertEqual(plan.running([],0),[(4096,1200)])
+            plan.native=[]
+            self.assertFalse(plan.running([],0))
+            plan.native=[dict(info,birth=99)]
+            self.assertEqual(plan.running([],0),[(4096,1200)])
+
+    def test_throughput_third_slot_waits_for_observations_and_preserves_priority(self):
+        for mode in runner.MODES.values():
+            plan=runner.MemoryPlan(mode)
+            plan.offers={'dev':(100,[[50,4096,900],[50,3072,700]])}
+            def choose(ids,now,free=3873):
+                plan.running([dict(id=i,estimate=4096,used=100,peak=100) for i in ids],0)
+                return plan.choose([],[],len(ids),free,now,['dev'])[3]
+            self.assertEqual(choose(['original'],100),3072)
+            plan.admitted()
+            self.assertEqual(choose(['original','second'],110),4096)
+            self.assertTrue(plan.backfill_blocked)
+            self.assertEqual(choose(['original','second'],115,4096),4096)
+            self.assertFalse(plan.backfill)
+            self.assertEqual(choose(['second','other'],117),4096)
+            self.assertEqual(choose(['original','second'],118),3072 if mode==runner.FAST else 4096)
+            if mode==runner.FAST:
+                self.assertTrue(plan.backfill)
+                self.assertFalse(plan.backfill_blocked)
+                plan.admitted()
+                self.assertEqual(choose(['second','third'],120),4096)
+
+    def test_refill_only_when_the_same_blockers_remain(self):
+        plan=runner.MemoryPlan()
+        plan.offers={'dev':(100,[[50,5120,900],[50,2304,25]])}
+        def choose(ids,now,free=3000):
+            plan.running([dict(id=i,estimate=4096,used=100,peak=100) for i in ids],0)
+            return plan.choose([],[],len(ids),free,now,['dev'])[3]
+        self.assertEqual(choose(['slow'],100),2304)
+        plan.admitted()
+        self.assertEqual(choose(['slow','extra'],105),5120)
+        self.assertEqual(choose(['slow'],110),2304)
+        plan.admitted()
+        self.assertEqual(choose(['extra'],115),5120)
+        self.assertEqual(choose(['extra'],120,5400),5120)
+        self.assertFalse(plan.backfill)
+
+    def test_cross_host_backfill_keeps_oldest_priority(self):
+        plan=runner.MemoryPlan()
+        hosts=['one','two']
+        plan.offers={'one':(100,[[50,5120,900]]),'two':(100,[[50,3072,30]])}
+        self.assertEqual(plan.choose([],[],1,4007,100,hosts)[2],'two')
+        self.assertEqual(plan.backfill_budget,3072)
+        plan.admitted()
+        self.assertEqual(plan.choose([],[],1,4007,115,hosts)[2],'one')
+        self.assertEqual(plan.choose([],[],1,5200,120,hosts)[2],'one')
+        self.assertFalse(plan.backfill)
+        plan.admitted()
+        self.assertEqual(plan.backfill_after,0)
+
+    def test_aliases_and_legacy_ram_history(self):
+        plan=runner.MemoryPlan()
+        cfg=dict(profile='monorepo',slug='example/code',jobMiB=4096)
+        with patch.dict(runner.projects,{'demo':cfg,'linked':cfg,'other':dict(cfg,slug='example/other'),
+                                         'special':dict(cfg,jobMiB=2048)}):
+            j=dict(self.job,project='demo',suite='test')
+            plan.history(j,legacy=True).write_text('[[515,true],[529,true]]')
+            self.assertEqual(plan.predict(j),2048)
+            plan.history(j).write_text('[[1100,true],[1200,true]]')
+            alias=dict(j,project='linked')
+            self.assertEqual(plan.history(j),plan.history(alias))
+            self.assertEqual(plan.predict(alias),2048)
+            for alt in (dict(j,project='other'),dict(j,project='special'),dict(j,suite='check')):
+                self.assertNotEqual(plan.history(j),plan.history(alt))
+
+    def test_linked_worktree_workload_fingerprints(self):
+        import local_slots as slots
+        main=self.root/'main'
+        linked=self.root/'linked checkout'
+        (main/'.git/worktrees/linked').mkdir(parents=True)
+        linked.mkdir()
+        (linked/'.git').write_text('gitdir: '+str(main/'.git/worktrees/linked')+'\n')
+        event=dict(cwd=str(main),tool_name='Bash')
+        command='pnpm --filter app exec vitest run src/a.test.ts --maxWorkers=2'
+        key=slots.fingerprint(event,command)
+        similar=command.replace('a.test.ts','b.test.ts')+' --reporter=dot 2>&1 | tail -n 20'
+        self.assertEqual(slots.fingerprint(dict(event,cwd=str(linked)),similar),key)
+        self.assertEqual(slots.fingerprint(event,'cd "'+str(linked)+'" && '+similar),key)
+        self.assertEqual(slots.fingerprint(event,'timeout 300 '+command+' > /tmp/build-log 2>&1'),key)
+        for other in (command+' --coverage',command.replace('app','library'),command.replace('=2','=4'),
+                      command.replace('src/','integration/'),command+' src/b.test.ts',command+' && pnpm build'):
+            self.assertNotEqual(slots.fingerprint(event,other),key)
+        (linked/'.git').write_text('gitdir: /not/a/worktree\n')
+        self.assertNotEqual(slots.fingerprint(dict(event,cwd=str(linked)),similar),key)
+
     def test_priority_aging_and_fit_across_queues(self):
         from local_slots import grant
         plan=runner.MemoryPlan()
@@ -814,7 +1309,15 @@ class Worker(unittest.TestCase):
         pending=[(100,large,4096),(110,small,1536)]
         now=100+runner.AGE_SECONDS
         self.assertEqual(plan.choose(pending,[],1,1600,now-1)[2],small)
+        self.assertEqual(plan.choose(pending,[],1,1600,now)[2],small)
+        self.assertTrue(plan.backfill)
+        # A failed admission cannot consume the only bypass.
+        self.assertEqual(plan.choose(pending,[],1,1600,now)[2],small)
+        plan.admitted()
         self.assertEqual(plan.choose(pending,[],1,1600,now)[2],large)
+        self.assertEqual(plan.choose(pending,[],2,1600,now+100)[2],large)
+        self.assertEqual(plan.choose(pending,[],1,1600,now+100)[2],small)
+        self.assertEqual(plan.choose(pending,[],1,4096,now+101)[2],large)
         self.assertFalse(grant(pending[:1],4095))
         self.assertEqual(plan.choose(pending,[],0,1600,now)[2],small)
         self.assertEqual(plan.choose(pending,[],0,4096,now)[2],large)
@@ -829,14 +1332,268 @@ class Worker(unittest.TestCase):
             self.assertEqual(plan.choose(pending,[arc],1,5120,now,['dev'])[2],'dev')
             self.assertEqual(plan.choose(pending,[arc],1,5120,now,['dev'],engine_ready=False)[2],small)
             self.assertEqual(plan.choose(pending,[arc],1,5120,now+60,['dev'])[2],arc)
-        plan.native=[{},{}]
-        self.assertIsNone(plan.choose(pending,[],2,5120,now))
-        self.assertIsNone(plan.choose(pending[:1],[],2,4800,now,extra_slot=True))
-        self.assertEqual(plan.choose(pending[:1],[],2,5120,now,extra_slot=True)[2],large)
-        self.assertIsNone(plan.choose(pending,[],2,1600,now,light_slot=True))
-        self.assertEqual(plan.choose(pending,[],2,5120,now,light_slot=True)[2],small)
+        gate=runner.Admission()
+        gate.budget(0,.3,2,3,5120)
+        self.assertEqual(plan.choose(pending[:1],[],2,gate.budget(3,.4,2,3,5120),now)[2],large)
+        self.assertEqual(plan.choose(pending,[],2,gate.budget(4,.4,2,3,2048),now)[2],small)
         self.assertTrue(grant(pending[:1],4096))
         self.assertTrue(small.exists())
+
+    def test_lookup_only_for_verified_local_docker_children(self):
+        import local_slots as slots
+        key=slots.container_key('docker run --name sandbox node npm test')
+        for argv in (['run','--rm','--memory','4g','--name=sandbox','node','npm','test'],
+                     ['--context','desktop-linux','exec','-w','/tmp','sandbox','npm','test']):
+            self.assertEqual(slots.docker_target(argv),key)
+        for argv in (['run','node','--name','sandbox'],['--context','remote','exec','sandbox','test'],
+                     ['run','--name','one','--name','two','img'],['run','--name','opscheck-owned','node'],
+                     ['run','--name','sandbox'],['exec','--unknown','sandbox','test']):
+            self.assertIsNone(slots.docker_target(argv))
+        h=slots.ShellHistory(self.root)
+        info=dict(size='large',clients={(9,22):True})
+        job=dict(info=info,peak=0)
+        h.jobs['one']=job
+        with patch.object(slots,'live_target',return_value=key) as read:
+            h._discover()
+            h._discover()
+            read.assert_called_once_with((9,22))
+            h._update_containers({key:(440,2048)},slots.time.monotonic())
+            meta=dict(size='large')
+            h.estimate(self.root/'one.live',meta)
+            self.assertEqual((meta['container'],meta['vmMiB']),(key,440))
+            info['clients']={(9,33):True}
+            self.assertEqual(h._vm(job),0)
+            h._discover()
+            read.assert_called_with((9,33))
+            info['clients']={(9,33):True,(10,41):True}
+            h._discover()
+            self.assertNotIn('container',info)
+            self.assertEqual(read.call_count,2)
+
+    def test_live_coverage_is_separate_from_historical_completeness(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        first=dict(pid=1,birth=10,started=20,inherited=True,groupVerified=True,rootSeen=True,sampled=True)
+        vm=dict(pid=2,birth=11,started=21,rootSeen=True,external=True,container='key',
+                vmAt=20,vmMiB=640,vmLimitMiB=1536)
+        plan.native=[first,vm]
+        with patch.object(slots,'reservations',return_value=[(3072,720),(4096,660)]), \
+                patch.object(runner.time,'monotonic',return_value=21):
+            self.assertEqual(plan.running([],0),[(3072,720),(1684,660)])
+            self.assertEqual((plan.resumed,plan.partial),(1,0))
+            self.assertEqual([row['source'] for row in plan.native_readings],['processes','processes+container'])
+            self.assertEqual(plan.native_readings[1]['growthMiB'],1024)
+            first['groupVerified']=False
+            vm['vmAt']=12
+            self.assertEqual(plan.running([],0)[1],(4096,20))
+            self.assertEqual(plan.partial,2)
+            self.assertEqual(plan.native_readings[1]['containerMiB'],0)
+
+    def test_related_targets_keep_exact_history_private_and_preferred(self):
+        import local_slots as slots
+        main=self.root/'code'
+        (main/'.git').mkdir(parents=True)
+        event=dict(tool_name='Bash',cwd=str(main))
+        a='pnpm --filter app exec vitest run src/one/a.test.ts --maxWorkers=2'
+        b=a.replace('one/a','two/b')
+        family=slots.family_key(event,a)
+        self.assertRegex(family,'^[a-f0-9]{32}$')
+        self.assertEqual(slots.family_key(event,'# queue-size: small\n'+b),family)
+        self.assertNotEqual(slots.fingerprint(event,a),slots.fingerprint(event,b))
+        self.assertIn(family,slots.hook(dict(event,tool_input=dict(command=b)))['hookSpecificOutput']['updatedInput']['command'])
+        for other in [a+' --coverage',a.replace('app','lib'),a+' src/more.test.ts',
+                      a.replace('=2','=4'),a.replace('src/','other/src/'),a+' && pnpm build']:
+            self.assertNotEqual(slots.family_key(event,other),family)
+        self.assertEqual(slots.family_key(event,'pnpm test'),'-')
+        alt=self.root/'other'
+        (alt/'.git').mkdir(parents=True)
+        self.assertNotEqual(slots.family_key(dict(event,cwd=str(alt)),a),family)
+        h=slots.ShellHistory(self.root)
+        ticket=dict(size='large',profile=slots.fingerprint(event,b),family=family)
+        h.learn(slots.fingerprint(event,a),600,True,family)
+        self.assertEqual(slots.forecast(ticket,h.history),(3072,0))
+        h.learn(slots.fingerprint(event,a),620,True,family)
+        self.assertEqual(slots.forecast(ticket,slots.load_peaks(self.root)),(2048,0))
+        # A bad exit may raise an estimate, never qualify for a discount.
+        h.learn(ticket['profile'],4100,False,family)
+        self.assertGreaterEqual(slots.forecast(ticket,h.history)[0],5125)
+        self.assertNotIn('vitest',(self.root/'shell-ram.json').read_text())
+        self.assertEqual(slots.forecast(ticket,{family:[0,[[150,False]]]}),(4096,0))
+
+    def test_throughput_reduces_only_long_stable_growth(self):
+        row={}
+        for t in range(90):
+            result=runner.projected(row,5120,320,t)
+        self.assertEqual(result,1280)
+        self.assertEqual(runner.projected(row,5120,320,90),640)
+        self.assertEqual(runner.projected(row,5120,2000,91),5120)
+        self.assertEqual(runner.projected(row,5120,2000,92,False),5120)
+        for mode in (runner.BALANCED,runner.CAUTIOUS):
+            row={}
+            for t in range(150):
+                result=runner.projected(row,4096,320,t,policy=mode)
+            self.assertGreaterEqual(result,4096*mode.fraction/100)
+
+    def test_growth_allowance_rechecks_visibility_and_pressure(self):
+        gate=runner.Admission()
+        plan=runner.MemoryPlan()
+        gate.budget(0,.2,2,None,2688)
+        self.assertEqual(plan.flexible(2688,gate),2688)
+        gate.budget(3,.3,2,None,2688)
+        row=dict(estimate=4096,peak=600,projected=1368,used=600,steadySince=10,
+                 observedAt=58,limitMiB=4096)
+        with patch.object(runner.time,'monotonic',return_value=60):
+            plan.running([row],0)
+            self.assertEqual(plan.flexible(2688,gate),3072)
+            self.assertEqual(plan.flexible(2687,gate),3070)
+            self.assertEqual(plan.flexible(3999,gate),3999)
+            self.assertEqual(plan.flexible(1400,gate),1600)
+            self.assertEqual(plan.flexible(0,gate),0)
+            for changes in (dict(observedAt=10),dict(used=0),dict(steadySince=59),dict(limitMiB=0)):
+                plan.running([dict(row,**changes)],0)
+                self.assertEqual(plan.flexible(2688,gate),2688)
+            plan.running([row],1)
+            self.assertEqual(plan.flexible(2688,gate),2688)
+            plan.running([row],0)
+            gate.budget(6,.89,2,None,2688)
+            self.assertEqual(plan.flexible(2688,gate),2688)
+            gate.budget(10,.1,2,None,2688)
+            gate.started(10)
+            gate.budget(11,.2,2,None,2688)
+            self.assertEqual(plan.flexible(2688,gate),2688)
+            gate.budget(14,.2,2,None,2688)
+            plan.policy=runner.BALANCED
+            self.assertEqual(plan.flexible(2688,gate),2688)
+
+    def test_two_unverified_groups_do_not_veto_another_shell(self):
+        import local_slots as slots
+        plan=runner.MemoryPlan()
+        plan.native=[dict(pid=n,birth=n,started=1,rootSeen=True,sampled=True,
+                          inherited=True,groupVerified=n==3) for n in (1,2,3)]
+        gate=runner.Admission()
+        gate.budget(0,.2,3,None,2816)
+        gate.budget(3,.2,3,None,2816)
+        with patch.object(slots,'reservations',return_value=[(4096,600)]*3), \
+             patch.object(runner.time,'monotonic') as clock:
+            for t in range(46):
+                clock.return_value=t
+                free=plan.capacity(4876,[])
+            self.assertEqual((plan.partial,free),(2,2816))
+            self.assertEqual(plan.native_samples,[(1112,600)]*3)
+            self.assertEqual([r['lendableMiB'] for r in plan.native_readings],[0,0,256])
+            self.assertEqual(plan.flexible(free,gate),3072)
+            # Losing the last verified group removes only its contribution.
+            plan.native[-1]['groupVerified']=False
+            clock.return_value=46
+            self.assertEqual(plan.capacity(4876,[]),free)
+            self.assertEqual(plan.flexible(free,gate),free)
+            plan.native[0]['groupVerified']=True
+            for t in range(47,76):
+                clock.return_value=t
+                plan.running([],0)
+                self.assertEqual(plan.lendable,0)
+            clock.return_value=76
+            plan.running([],0)
+            self.assertEqual(plan.lendable,256)
+            plan.native=[]
+            plan.running([],0)
+            self.assertEqual(plan.lendable,0)
+
+    def test_only_qualified_managed_jobs_supply_growth_allowance(self):
+        gate=runner.Admission()
+        gate.budget(0,.2,3,None,2688)
+        gate.budget(3,.2,3,None,2688)
+        plan=runner.MemoryPlan()
+        stable=dict(estimate=4096,peak=600,projected=1368,used=600,
+                    observedAt=58,steadySince=10,limitMiB=4096)
+        stale=dict(stable,observedAt=8)
+        starting=dict(stable,steadySince=59)
+        with patch.object(runner.time,'monotonic',return_value=60):
+            for rows in ([stable,stale,starting],[stale,starting,stable]):
+                samples=plan.running(rows,0)
+                self.assertIn((4096,0),samples)
+                self.assertEqual(plan.lendable,512)
+                self.assertEqual(plan.flexible(2688,gate),3072)
+            plan.running([starting,stale],0)
+            self.assertEqual(plan.flexible(2688,gate),2688)
+
+    def test_near_fit_checked_again_after_docker_probe(self):
+        gate=runner.Admission()
+        gate.budget(0,.2,1,None,2688)
+        gate.budget(3,.2,1,None,2688)
+        row=dict(estimate=4096,peak=600,projected=1368,used=600,steadySince=10,
+                 observedAt=58,limitMiB=4096)
+        plan=runner.MemoryPlan()
+        with patch.object(runner.time,'monotonic',return_value=60),patch.object(plan,'refresh'), \
+             patch.object(runner,'mem',return_value=3980),patch.object(plan,'predict',return_value=3072):
+            with patch.object(runner,'dockmem',return_value=3980):
+                self.assertFalse(plan.can_start(self.job,[row]))
+                plan.wait=None
+                self.assertTrue(plan.can_start(self.job,[row],gate=gate))
+            with patch.object(runner,'dockmem',return_value=3979):
+                self.assertFalse(plan.can_start(self.job,[row],gate=gate))
+
+    def test_recurring_test_wave_and_new_peak_are_distinct(self):
+        row={}
+        for t in range(60):
+            current=850 if t%10<5 else 220
+            result=runner.projected(row,5120,current,t)
+        self.assertEqual(result,1362)
+        # Back to an established high. Include burst headroom even in a dip.
+        self.assertEqual(runner.projected(row,5120,860,60),1372)
+        self.assertEqual(runner.projected(row,5120,1580,61),5120)
+        self.assertEqual(runner.projected(row,5120,1670,62),5120)
+
+    def test_stable_live_estimate_recovers_but_resets_on_growth(self):
+        row={}
+        for t in range(46):
+            cost=runner.projected(row,4096,360,t)
+        self.assertEqual(cost,1024)
+        self.assertEqual(runner.projected(row,4096,1400,46),4096)
+        self.assertEqual(runner.projected(row,4096,350,47,False),4096)
+        self.assertEqual(runner.projected(row,4096,350,48),4096)
+        self.assertEqual(row['highWater'],1400)
+
+    def test_early_estimate_requires_a_clean_completed_run(self):
+        import local_slots as slots
+        ticket=dict(profile='a'*32,size='large')
+        self.assertEqual(slots.forecast(ticket,{'a'*32:(10,[[750,True]])}),(3072,1))
+        self.assertEqual(slots.forecast(ticket,{'a'*32:(10,[[750,False]])}),(4096,0))
+        self.assertEqual(runner.estimate(dict(profile='monorepo'),'test',[[750,True]]),3072)
+        self.assertEqual(runner.estimate(dict(profile='monorepo'),'test',[[3500,True]]),4224)
+        plan=runner.MemoryPlan()
+        folder=self.root/self.job['id']
+        folder.mkdir()
+        (folder/'result.json').write_text('{"status":"passed"}')
+        plan.record(dict(self.job,peak=550,readings=1))
+        plan.record(dict(self.job,peak=650,readings=8,missed=True))
+        self.assertEqual(plan.prior(self.job),[[550,False],[650,False]])
+
+    def test_anonymous_cli_requires_matching_identity_time_and_command(self):
+        import local_slots as slots
+        args=['run','--rm','-v','src:/src','-w','/src','demo','npm','test']
+        lookup=slots.docker_target(args,anonymous=True)
+        cid='a'*64
+        row=cid+'\tdemo\tbright_name\t2026-01-01 12:00:00 +0000 UTC'
+        details='true\t2026-01-01T12:00:00.123456789Z\t["npm","test"]'
+        start=runner.datetime.datetime.fromisoformat('2026-01-01T12:00:00+00:00').timestamp()
+        with patch.object(runner,'dc',side_effect=[row,details]):
+            key,matched=runner.resolve_anonymous(start,*lookup)
+        self.assertEqual(matched,cid)
+        self.assertEqual(key,slots.container_key('docker exec bright_name npm test'))
+        with patch.object(runner,'dc',side_effect=[row+'\n'+row]):
+            self.assertIsNone(runner.resolve_anonymous(start,*lookup))
+        with patch.object(runner,'dc',side_effect=[row]):
+            self.assertIsNone(runner.resolve_anonymous(start-60,*lookup))
+        with patch.object(runner,'dc',side_effect=[row,details.replace('test','start')]):
+            self.assertIsNone(runner.resolve_anonymous(start,*lookup))
+        h=slots.ShellHistory(self.root)
+        job=dict(info=dict(container=key),containerId=cid,peak=0)
+        h.jobs['one']=job
+        h._update_containers({key:(500,4096,cid)},slots.time.monotonic())
+        self.assertEqual(h._vm(job),500)
+        h._update_containers({key:(600,4096,'b'*64)},slots.time.monotonic())
+        self.assertEqual(h._vm(job),0)
 
     def test_named_shell_container_is_exclusive_and_expires(self):
         import local_slots as slots
@@ -849,9 +1606,9 @@ class Worker(unittest.TestCase):
                     'docker run --name opscheck-example node pnpm test',
                     'docker --context other exec my-suite pnpm test']:
             self.assertEqual(slots.container_key(cmd),'-')
-        with patch.object(runner,'dc',return_value=name+' 1.5GiB / 4GiB\nopscheck-test 1GiB / 3GiB'):
+        with patch.object(runner,'dc',return_value=name+' '+'b'*64+' 1.5GiB / 4GiB\nopscheck-test '+'a'*64+' 1GiB / 3GiB'):
             samples=runner.shell_containers()
-        self.assertEqual(samples,{key:1536})
+        self.assertEqual(samples,{key:(1536,4096,'b'*64)})
         history=slots.ShellHistory(self.root)
         path=self.root/'one.live'
         info=dict(size='large',container=key)
@@ -860,9 +1617,11 @@ class Worker(unittest.TestCase):
         history._update_containers(samples,slots.time.monotonic())
         self.assertEqual(history.estimate(path,info),4096)
         self.assertEqual(info['vmMiB'],1536)
+        self.assertEqual(info['vmLimitMiB'],4096)
         job['vm_at']-=9
         history.estimate(path,info)
         self.assertEqual(info['vmMiB'],0)
+        self.assertEqual(info['vmLimitMiB'],0)
         history.jobs['two']=dict(info=info.copy(),peak=0)
         history._update_containers(samples,slots.time.monotonic())
         self.assertTrue(job['ambiguous'])
@@ -894,6 +1653,7 @@ class Worker(unittest.TestCase):
         self.assertEqual(predict(sizeHint='small'),4096)
         h.learn(key,900,True)
         self.assertEqual(predict(),1536)
+        self.assertEqual(predict(sizeHint="large"),1536)
         self.assertEqual(predict(sizeHint='small'),1536)
         h.learn(key,4100,False)
         self.assertGreaterEqual(predict(),5125)
@@ -946,8 +1706,17 @@ wait('done')"""
                 waiter=int(until('waiter').read_text())
                 info=dict(size='large',pid=child.pid,birth=slots.birth(child.pid),waiter=waiter,
                           baseline=slots._sample(child.pid)[1],started=slots.birth(waiter))
-                group=slots._group(info)
+                key=slots.secrets.token_hex(16)
+                group=slots._group(info,key)
                 self.assertIsNotNone(group)
+                reopened=slots._reopen_group(info,key)
+                self.assertIsNotNone(reopened)
+                slots.api.CloseHandle(group)
+                group=reopened
+                owned=dict(group=group,lane=0)
+                self.assertTrue(slots._limit_group(owned,2))
+                self.assertTrue(slots._limit_group(owned,1))
+                self.assertEqual(owned['width'],1)
                 (self.root/'go').touch()
                 until('ready')
                 until('launcher-gone')
@@ -1098,7 +1867,7 @@ wait('done')"""
         self.assertEqual(plan.capacity(6000,[],unknown=1),runner.admissible(6000,[(4096,0)]))
         plan.wait=dict(at=runner.time.time(),dockerMiB=2000)
         self.assertLess(plan.capacity(6000,[]),1536)
-        plan.wait['at']-=45
+        plan.wait['at']-=7
         self.assertGreater(plan.capacity(6000,[]),4096)
 
     def test_local_requests_pick_oldest_fit_and_leave_queue_intact(self):
@@ -1268,6 +2037,8 @@ wait('done')"""
                 output=slots.hook({'tool_name':shell,'tool_input':data})['hookSpecificOutput']
                 self.assertNotIn('permissionDecision',output)
                 self.assertTrue(output['updatedInput']['command'].endswith('\n'+command))
+                self.assertIn('TURBO_CONCURRENCY',output['updatedInput']['command'])
+                self.assertIn('wait-width',output['updatedInput']['command'])
                 self.assertIn('/proc/$BASHPID/winpid' if shell=='Bash' else ' $PID',
                               output['updatedInput']['command'].splitlines()[0])
                 self.assertTrue(output['updatedInput']['run_in_background'])
@@ -1656,6 +2427,20 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(self.poll(free=cost,projects=data,sizeHints=True)['sizeHint'],'small')
             plan.history(self.job).write_text('[[4100,false]]')
             self.assertGreater(plan.predict(self.job),4900)
+
+    def test_large_worker_negotiates_each_coordinator_separately(self):
+        import peer
+        plan=runner.MemoryPlan()
+        self.assertEqual(self.poll(state='busy',wantOffers=True,wantSlotLimit=True)['slotLimit'],256)
+        self.assertNotIn('slotLimit',self.poll(state='busy',wantOffers=True))
+        self.assertIsNone(self.poll(state='busy',slots=12,busy=10,renew={str(n):'0'*32 for n in range(10)}))
+        self.assertRaises(ValueError,self.poll,slots=257)
+        with patch.object(runner,'state',self.base),patch.object(runner,'get',return_value='{"offers":[],"ticket":null,"slotLimit":256}') as get:
+            for host,expected in [('dev',6),('dev',10),('other',6)]:
+                peer.poll(runner,host,'linux','busy',8,10,3072,{},plan=plan)
+                ad=json.loads(get.call_args.kwargs['input'])
+                self.assertEqual(ad['slots'],expected)
+                self.assertEqual(ad['busy'],min(8,expected))
 
     def test_remote_hints_update_windows_plan(self):
         import peer
