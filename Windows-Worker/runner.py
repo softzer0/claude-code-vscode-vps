@@ -151,12 +151,93 @@ def memory_samples(raw):
    values[hit[1]]=values.get(hit[1],0)+int(float(hit[2])*scale)
  return values
 
+def parse_priority(value):
+ if not isinstance(value,str) or not re.fullmatch(r'100|[1-9]?[0-9]',value):
+  raise SystemExit('Use an integer priority between 0 and 100.')
+ return int(value)
+
+
+def ticket_info(path):
+ # Immutable source ticket and a tiny optional sidecar. Reprioritizing
+ # cannot recreate a consumed request, change the enqueue time or move a lease.
+ if path.resolve()!=path or path.stat().st_size>4096:raise ValueError('Invalid ticket')
+ job=json.loads(path.read_bytes())
+ rank=job.get('priority',50)
+ override=path.with_suffix('.priority')
+ try:
+  if override.resolve()==override and override.stat().st_size<=3:
+   value=override.read_text()
+   if re.fullmatch(r'100|[1-9]?[0-9]',value):rank=int(value)
+ except FileNotFoundError:pass
+ if type(rank)!=int or not 0<=rank<=100:raise ValueError('Invalid priority')
+ return job,rank
+
+
+def reprioritize(key,value):
+ rank=parse_priority(value)
+ if re.fullmatch('[a-f0-9]{32}',key):path=state/'slots'/(key+'.wait')
+ elif re.fullmatch('[a-f0-9]{16}',key):path=state/(key+'.request')
+ else:raise SystemExit('Expected the full queued job ID.')
+ if not path.is_file() or path.resolve()!=path:raise SystemExit('Only queued jobs can change priority.')
+ marker=path.with_suffix('.priority')
+ tmp=path.with_suffix('.'+secrets.token_hex(8)+'.tmp')
+ try:
+  with tmp.open('x') as f:f.write(str(rank))
+  os.replace(tmp,marker)
+  if not path.is_file():
+   marker.unlink(missing_ok=True)
+   raise SystemExit('Job has already left the queue.')
+ finally:tmp.unlink(missing_ok=True)
+ print(key,'priority='+str(rank))
+
+
+def queue_rows():
+ rows=[]
+ for folder,pattern in [(state,'*.request'),(state/'slots','*.wait')]:
+  if folder.resolve()!=folder:continue
+  for path in folder.glob(pattern):
+   if not re.fullmatch('[a-f0-9]{16}|[a-f0-9]{32}',path.stem):continue
+   try:
+    info,rank=ticket_info(path)
+    label=info.get('label','shell') if path.suffix=='.wait' else info['project']
+    details=[label,info.get('suite',info.get('size','-')),info.get('commit','-')[:10],
+             'session='+info.get('sourceSession','-')]
+    safe=' '.join(re.sub(r'[^a-zA-Z0-9_.=-]','_',s)[:72] for s in details)
+    rows.append((-rank,path.stat().st_mtime,path.stem,safe))
+   except (OSError,ValueError,TypeError,KeyError):continue
+ return sorted(rows)
+
+
+def manage_queue(action,args):
+ if '--host' in args:
+  i=args.index('--host')
+  if i+2!=len(args):raise SystemExit('Expected one registered SSH alias.')
+  host=args[i+1];args=args[:i]
+  if host=='local' or host not in json.loads((base/'hosts.json').read_bytes())['hosts']:
+   raise SystemExit('Unknown worker host.')
+  if action=='priority':
+   if len(args)!=2 or not re.fullmatch('[a-f0-9]{16}',args[0]):raise SystemExit('Expected a remote job ID and priority.')
+   parse_priority(args[1])
+  elif args:raise SystemExit('Unexpected queue arguments.')
+  print(get(ssh(host,action,*args),timeout=15))
+ elif action=='priority':
+  if len(args)!=2:raise SystemExit('Use priority JOBID NUMBER.')
+  reprioritize(*args)
+ else:
+  if args:raise SystemExit('Unexpected queue arguments.')
+  rows=queue_rows()
+  for neg,stamp,key,details in rows:
+   print(key,'priority='+str(-neg),details,'wait='+str(max(0,int(time.time()-stamp)))+'s')
+  if not rows:print('Queue empty.')
+
+
 class MemoryPlan:
  # Local shell tickets and the most recent (forecast, resident) samples.
  native=()
  native_samples=()
  def __init__(self):
   self.sampled=-100;self.samples={};self.wait=None
+  self.offers={};self.floor=0
  def predict(self,j):
   recent=[]
   # One file per project/suite, stored privately outside the portable kit.
@@ -207,20 +288,33 @@ class MemoryPlan:
   if self.wait and time.time()-self.wait['at']<40:
    free=min(host,self.wait['dockerMiB'])
   return admissible(free,self.running(active,unknown))
- def priority(self,pending,queue,busy,free,now):
-  # Give an old request the next safe start, allowing current jobs to drain.
-  # If an idle machine cannot fit it, let smaller work use that capacity.
-  first=pending[0] if pending else None
-  if queue:
-   stamp=queue[0].stat().st_mtime
-   if stamp<=now-AGE_SECONDS and (not first or stamp<first[0]):
-    path,job=self.local_candidate(queue[:1],float('inf'))
-    first=(stamp,path,self.predict(job))
-  if not first or now-first[0]<AGE_SECONDS:return None
-  if not busy and first[2]>free:return None
-  return first
+ def choose(self,pending,queue,busy,free,now,hosts=(),light_slot=False,engine_ready=True):
+  # One order across shell tickets, local archives and current SSH offers.
+  # The highest ranked aged request retains the old capacity protection.
+  options=[]
+  if not engine_ready:queue,hosts=(),()
+  for stamp,path,cost in pending:
+   if len(self.native)>=2 and not (len(self.native)==2 and light_slot and cost<=1536 and free>=cost+512):continue
+   try:_,rank=ticket_info(path)
+   except (OSError,ValueError,TypeError,AttributeError):continue
+   options.append((rank,stamp,path,cost))
+  for path in queue:
+   try:
+    job,rank=ticket_info(path)
+    if not valid(job) or job.get('host')!='local':continue
+    options.append((rank,path.stat().st_mtime,path,self.predict(job)))
+   except (OSError,ValueError,TypeError,AttributeError):continue
+  for host in hosts:
+   at,offers=self.offers.get(host,(0,()))
+   if 0<=now-at<55:
+    for rank,cost,age in offers:
+     options.append((rank,at-age,host,cost))
+  for rank,stamp,target,cost in sorted(options,key=lambda row:(-row[0],row[1],str(row[2]))):
+   if cost<=free or (busy and now-stamp>=AGE_SECONDS):
+    return rank,stamp,target,cost
+  return None
  def local_candidate(self,queue,free):
-  # Follow the same oldest-fitting policy as the SSH coordinator.
+  # Recheck the selected request against a fresh memory sample.
   for path in queue:
    job=json.loads(path.read_text())
    if not valid(job) or job.get('host')!='local':raise ValueError('Invalid local request')
@@ -992,7 +1086,7 @@ class ListenerMonitor:
   (state/'listener.json').unlink(missing_ok=True)
 
 
-DISPATCH_VERSION=17
+DISPATCH_VERSION=18
 STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 def publish_status(snapshot,stem='status'):
@@ -1047,7 +1141,8 @@ def serve(launch_id=None):
  # Keep slow Docker removal retries off the dispatcher.
  sweep=None
  with cf.ThreadPoolExecutor(max_workers=6) as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor:
-  jobs={};index=0;laststart=0;offer_remote=False;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
+  load=CpuPlan();low_cpu=0
+  jobs={};index=0;laststart=0;nextpoll={};lastfailure={};lastcleanup=-3600;nextflush=0
   while not (state/STOP_MARKER).exists():
    try:
     monitor.phase('configuration')
@@ -1090,12 +1185,29 @@ def serve(launch_id=None):
     free=plan.capacity(ram,active.values(),len(live)-len(active))
     snapshot={'admissibleMiB':free,'pid':os.getpid(),'time':int(time.time()),'availableMiB':ram,'active':draining+[j.j['id'] for j in jobs.values()],'draining':draining,'hosts':hosts,'maxJobs':limit,
               'ramTargetMiB':RAM_TARGET,'marginMiB':RAM_MARGIN,'jobs':list(active.values()),'waitingForMemory':plan.wait if plan.wait and time.time()-plan.wait['at']<40 else None}
-    queue=sorted(state.glob('*.request'),key=lambda p:p.stat().st_mtime)
+    queue=list(state.glob('*.request'))
     now=time.time()
-    first=plan.priority(pending,queue,busy,free,now)
-    snapshot.update(localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
+    try:used=load.utilization(os.cpu_count() or 1)
+    except OSError:used=None
+    low_cpu=low_cpu+1 if used is not None and 0<=used<.65 else 0
+    if queue and len(hosts)==1 and not active:engine.refresh()
+    choice=plan.choose(pending,queue,busy,free,now,hosts[1:],low_cpu>=2,engine.ready())
+    rank,stamp,target,cost=choice or (0,now,None,0)
+    protected=bool(choice and now-stamp>=AGE_SECONDS)
+    hold=None
+    if pending or queue or choice:
+     if busy>=limit:hold='all slots occupied'
+     elif now-laststart<12:hold='start spacing'
+     elif stage_busy():hold='preview startup'
+     elif not choice and pending and len(plan.native)>=2:hold='local slot limit or insufficient light-check headroom'
+     elif not choice and queue and not pending and not engine.ready():hold='Docker unavailable'
+     elif not choice or cost>free:hold='waiting for memory'
+     elif isinstance(target,str):hold='next SSH poll'
+    snapshot.update(queueHold=hold,nextEstimateMiB=cost if choice else None,
+                    observedCpuPercent=round(used*100) if used is not None and 0<=used<=1 else None,
+                    localQueue=True,nativeActive=len(plan.native),nativeWaiting=len(pending),
                     oldestNativeSeconds=max(0,int(now-pending[0][0])) if pending else 0,
-                    priorityMiB=first[2] if first else None,
+                    priorityMiB=cost if protected else None,nextPriority=rank if choice else None,
                     nativeMeasuredMiB=sum(used for _,used in plan.native_samples),
                     nativeGrowthMiB=growth_budget(plan.native_samples)[1])
     if launch_id:snapshot['launchId']=launch_id
@@ -1112,38 +1224,31 @@ def serve(launch_id=None):
     ready=busy<limit and time.time()-laststart>=12 and not stage_busy()
     index=(index+1)%len(hosts);h=hosts[index];j=None
     if h=='local':
-     if not ready:time.sleep(2);continue
-     # One grant at a time. Keep polling SSH while local shells wait.
-     if offer_remote and len(hosts)>1:
-      time.sleep(1)
-      continue
-     if len(plan.native)<2 and pending and (not first or first[1]==pending[0][1]):
-      # Flushing results can take seconds. Check live RAM again before granting.
-      free=plan.capacity(mem(),active.values(),len(live)-len(active))
-      if local_slots.grant(pending[:1] if first else pending,free):
-       offer_remote=True
+     if not ready or not isinstance(target,P) or cost>free:time.sleep(1);continue
+     free=plan.capacity(mem(),active.values(),len(live)-len(active))
+     if target.suffix=='.wait':
+      if local_slots.grant([(stamp,target,cost)],free):
        laststart=time.time()
-       log('Granted a local Claude check slot'+(' aged='+str(int(now-first[0]))+'s' if first else ''))
-       continue
-     if first and (not queue or first[1]!=queue[0]):
-      time.sleep(1)
+       log('Granted a local Claude check slot priority='+str(rank)+' waited='+str(int(now-stamp))+'s')
       continue
-     selected,j=plan.local_candidate(queue[:1] if first else queue,free)
+     selected,j=plan.local_candidate([target],free)
     elif time.time()>nextpoll.get(h,0):
      nextpoll[h]=time.time()+25
      try:
-      # Keep lease renewals flowing. Allow one SSH turn after a local start,
-      # then do not refill capacity needed by the oldest protected ticket.
-      claim=ready and (not first or offer_remote)
-      if ready:offer_remote=False
+      # A poll renews leases even when capacity is reserved. The coordinator
+      # can claim newly arrived work only if it outranks our current choice.
+      plan.floor=rank+(1 if target is not None and (target!=h or cost>free) else 0)
+      claim=ready and plan.floor<=100
       status='ready' if claim else ('preview' if stage_busy() else 'busy')
       if claim and free<128:status='memory'
       if status=='ready' and not engine.ready():status='engine'
       renew={obj.j['id']:obj.j['lease'] for obj in jobs.values() if obj.j['host']==h}
       monitor.phase('SSH poll')
       j=peer.poll(sys.modules[__name__],h,'windows',status,busy,limit,free,renew,plan=plan)
+      if plan.offers.get(h,(0,()))[1]:nextpoll[h]=time.time()+12
      except Exception:
       if time.time()-lastfailure.get(h,0)>300:log(h+' unavailable');lastfailure[h]=time.time()
+      plan.offers.pop(h,None)
       nextpoll[h]=time.time()+60
     if not j:time.sleep(2);continue
     monitor.phase('claim validation')
@@ -1170,7 +1275,10 @@ def serve(launch_id=None):
      log('Docker Desktop unavailable');time.sleep(20);continue
     monitor.phase('job preparation')
     if folder.exists() and not prepare_retry(j,folder):continue
-    if h=='local':selected.unlink();offer_remote=True
+    if h=='local':
+     selected.unlink()
+     try:selected.with_suffix('.priority').unlink(missing_ok=True)
+     except OSError:pass
     job=Job(j);active[j['id']]=plan.start(j,job.name)
     jobs[pool.submit(job.execute)]=job;laststart=time.time()
    except Exception as e:log('poll failure: '+type(e).__name__);time.sleep(8)
@@ -1192,15 +1300,20 @@ if __name__=='__main__':
  elif op=='stop':
   (state/'stop').touch()
   for v in range(3,DISPATCH_VERSION+1):(state/f'stop-v{v}').touch()
+ elif op in ('queue','priority'):manage_queue(op,sys.argv[2:])
  elif op=='submit':
   args=sys.argv[2:]
+  rank=50
+  if len(args)>=2 and args[-2]=='--priority':
+   rank=parse_priority(args[-1]);args=args[:-2]
   fast=args[-1:]==['--fail-fast']
   if fast:args=args[:-1]
   j=local_job(*args)
+  j['priority']=rank
   if fast:
    if j['suite'] not in ('test','check'):sys.exit('Use --fail-fast with test or check')
    j['failFast']=True
-  t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'])
+  t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'],'priority='+str(rank))
  elif op=='status':
   if (state/'status.json').exists():
    status=json.loads((state/'status.json').read_text())
@@ -1216,4 +1329,4 @@ if __name__=='__main__':
     if p.is_file():print(key,p.read_text())
   if (state/'worker.log').exists():print('\n'.join((state/'worker.log').read_text().splitlines()[-10:]))
  elif op=='list':print('\n'.join(projects))
- else:sys.exit('Use serve, submit PROJECT SUITE, status, list or stop.')
+ else:sys.exit('Use serve, submit PROJECT SUITE [--priority NUMBER], queue, priority JOBID NUMBER, status, list or stop.')

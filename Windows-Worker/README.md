@@ -62,6 +62,37 @@ Omit either optional path if unused. The helper moves the pnpm files and index w
 
 The helper checks the copy against the original before switching paths. It prints the location of each retained original for recovery. Verify the new storage before removing those copies. Source checkouts, installed `node_modules`, Docker Desktop's disk and unrelated temporary folders stay where they are.
 
+## Direct test order across sessions
+
+Use one priority per job. Higher numbers go first, from 0 through 100. The default is 50. Give an orchestrator the job ID so it can adjust the order without resubmitting. Any session sharing the queue's OS account can change waiting jobs, including jobs from other projects. A change leaves running work and result subscriptions alone.
+
+On a VPS, for example, start a high-priority check and then lower its priority if another job becomes more urgent. Replace JOBID with the ID from the queue.
+
+```sh
+local-check check --priority 90 --wake
+local-check queue
+local-check priority JOBID 30
+```
+
+In a local Claude Bash or PowerShell call, put the priority comment on the first line of the **same call** as the check. The optional label can contain up to 48 letters, numbers, dots, dashes or underscores. Without a label the hook uses the current folder name. Ordinary terminals do not run the Claude hook.
+
+```sh
+# queue-priority: 80 PR-123
+pnpm test
+```
+
+On Windows, use PowerShell from the installation root. Replace the example ID, project and alias. Without an alias the queue lists local shell and managed requests. Use a registered SSH alias to manage a remote queue.
+
+```powershell
+.\Windows-Worker\Worker.ps1 Queue
+.\Windows-Worker\Worker.ps1 Priority -JobId ID -Priority 90
+.\Windows-Worker\Worker.ps1 Submit -Project example -Suite check -Priority 70
+.\Windows-Worker\Worker.ps1 Queue -SshAlias dev
+.\Windows-Worker\Worker.ps1 Priority -SshAlias dev -JobId ID -Priority 20
+```
+
+Equal priorities favor earlier submissions. A smaller check can use available capacity while a larger one waits. The worker learns about remote changes on its next poll, normally within 25 seconds. To require a strict dependency, wait for the prerequisite to pass before submitting the next step. Repeating a VPS submission keeps the existing job's priority. Use `--wake` for notifications independently of priority.
+
 ## Local Claude checks
 
 On Windows, Setup-Windows.ps1 -Start also connects an existing Claude Code installation to the worker. Pass -SkipLocalQueue to leave its settings alone. To enable or remove this hook later, run one of these commands from the checkout.
@@ -73,7 +104,7 @@ python.exe -I -B -S .\Windows-Worker\local_slots.py disable
 
 The PreToolUse hook recognizes common test, build, typecheck and lint commands in Bash and PowerShell, including Docker test runs. It adds a wait before the original shell command and leaves permission decisions to Claude Code. Use a background tool call for a long wait. A missed hook, an unfamiliar wrapper, or a command run directly in a terminal can bypass this cooperative limit.
 
-Local commands still run in the original shell with its permissions and unsaved-to-Git worktree changes. Tickets contain only the size class, process IDs, creation times and the shell's starting private RAM usage. It grants up to two local Claude slots within the shared job limit and memory budget. It gives remote jobs a polling opportunity between local grants. A slot lasts for the calling shell process. Detached containers and child processes that outlive that shell are outside the limit. Avoid starting parallel suites inside one shell call.
+Local commands still run in the original shell with its permissions and unsaved-to-Git worktree changes. Tickets contain scheduling metadata, a short label, a session hash when available, process IDs, timestamps and the shell's starting private RAM usage. The worker usually admits up to two local checks. A third lightweight check (up to 1,536 MiB) can start after two CPU samples below 65% with 512 MiB of additional headroom inside the shared limits. Targeted Vitest runs with up to five explicit test files and one or two workers use a 3,072 MiB estimate. Full runs keep the 4,096 MiB estimate. Enabling the hook also installs a small managed priority guide in the user's Claude instructions. A slot lasts for the calling shell process. Detached containers and child processes that outlive that shell are outside the limit. Avoid starting parallel suites inside one shell call.
 
 Windows already counts memory in use when reporting available RAM. The queue allows for only the remaining growth of a local check. It measures the shell's increase in private resident memory and the private RAM of its new child processes. Worker.ps1 Status shows the totals in `nativeMeasuredMiB` and `nativeGrowthMiB`. For example, a 3,072 MiB estimate with 1,024 MiB measured leaves 2,048 MiB of potential growth. Unmeasurable processes and memory inside a manually launched Docker VM receive no discount.
 
@@ -186,7 +217,7 @@ The scheduler checks the VPS at submission and again just before starting. A job
 
 Windows polls trusted SSH aliases and local requests. No incoming network port is needed. The scheduler uses the smaller of available Windows and Docker VM memory and forecasts additional consumption by active checks and the next job. It aims for **1024 MiB** free under expected load. The high estimate must still leave **524 MiB**, allowing 500 MiB for error. It allocates no reserved memory and leaves active jobs running if other applications consume more. These thresholds govern starts and cannot guarantee a minimum during execution.
 
-Windows shares its learned estimates with the SSH queue. Windows normally starts the oldest local command that fits. After ten minutes the oldest local shell or local job request gets priority. While other work is running, Windows holds back newer starts to let enough memory become available. It still renews existing SSH leases and gives SSH one opportunity to claim a job after each local start. If an otherwise idle worker cannot fit the oldest request, smaller jobs can still run. The RAM and concurrency limits apply throughout. The priorityMiB field shows the size of the protected request.
+Windows shares its learned estimates with the SSH queue. Windows compares priorities and waiting times from local tickets and recent SSH polls. It can start local work after the 12-second spacing interval without waiting for an empty SSH poll. If the highest-ranked eligible request has waited ten minutes while other work is running, Windows holds capacity for it. The worker continues to renew leases. An idle worker can still pick a smaller job that fits. In `Worker.ps1 Status`, `priorityMiB` is the protected size, `nextPriority` is the next candidate's rank, and `queueHold` explains common delays.
 
 The SSH coordinator chooses among its own eligible jobs. Windows rechecks host and Docker memory before starting a job. Worker.ps1 Status shows the current jobs, the estimated capacity for another job in `admissibleMiB` and any recent failed memory check in `waitingForMemory`.
 

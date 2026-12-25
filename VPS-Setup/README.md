@@ -234,6 +234,8 @@ For the literal Bash command shown above, the Claude guard runs a small launcher
 
 When several titles matter, use one repository watcher and filter the events in the session. Retire only your own obsolete tasks. Check missed activity with one-shot commands like `gh pr view` or `gh run view` while a slot is unavailable. The hook leaves existing processes running. Direct terminal launches, arbitrary scripts and approvals delayed beyond the reservation window can escape this best-effort check. The systemd limits remain in force.
 
+For an explicit order, use `local-check check --priority 90`, `local-check queue` and `local-check priority JOBID 80`. Higher values from 0 to 100 go first, with 50 as the default. See [cross-session ordering](../Windows-Worker/README.md#direct-test-order-across-sessions).
+
 Inside a clean Git checkout run `local-check test` and later `local-check status JOBID`. See the [worker reference](../Windows-Worker/README.md) for suites, results and offline behavior. If the worker is unavailable, leave the request queued.
 
 For a development account with a memory limit below 4096 MiB, Guard selects syntax-only JavaScript and TypeScript support with a 512 MiB heap limit. The lightweight server keeps basic editing available. Project-wide suggestions, cross-file navigation and automatic imports are disabled in this mode. The queue can still run a full typecheck. Explicit settings take precedence. Larger accounts retain the editor defaults. To restore full IntelliSense after increasing the account budget, remove the remote settings for `js/ts.tsserver.useSyntaxServer`, `js/ts.tsserver.maxMemory` and their legacy `typescript.tsserver` equivalents, then reload the remote window.

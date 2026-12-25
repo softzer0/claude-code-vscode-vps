@@ -1,5 +1,6 @@
 """Cooperative Windows queue for local Claude commands. Tickets carry no shell input."""
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,20 @@ HEAVY=re.compile(r'(?i)(?:^|[\s;/|&(])(?:'
 READER=re.compile(r'(?i)^(?:git\s+(?:show|status|diff|grep|log|commit)|gh\s+(?:issue|pr)\s+(?:comment|view)|rg|grep|cat|echo|printf|ls|head|tail|select-string|get-content|write-output)\b')
 
 
+def bounded_vitest(command):
+    """Use a smaller estimate only for explicit, low-fan-out test files."""
+    match=re.search(r'(?:^|\s)(?:\S*/)?vitest(?:\.cmd)?\s+run\s+(.+)$',command)
+    if not match or re.search(r'\b(?:turbo|recursive|docker|podman|coverage)\b|(?:^|\s)-r\s',command):return False
+    args=match[1].split()
+    if args.count('--maxWorkers')==1:
+        pos=args.index('--maxWorkers')
+        if pos+1<len(args):args[pos:pos+2]=['--maxWorkers='+args[pos+1]]
+    caps=[x for x in args if x in ('--maxWorkers=1','--maxWorkers=2')]
+    if len(caps)!=1:return False
+    args.remove(caps[0])
+    return 1<=len(args)<=5 and all(re.fullmatch(r'[\w./@-]+\.(?:test|spec)\.[cm]?[jt]sx?',x) for x in args)
+
+
 def classify(command):
     # Quoted examples and simple read-only commands do not need a slot.
     if not command or ('local_slots.py' in command.splitlines()[0] and 'wait' in command.splitlines()[0]):return None
@@ -70,8 +85,23 @@ def classify(command):
         if not HEAVY.search(value):continue
         if re.search(r'\b(?:lint|eslint)\b',value,re.I):sizes.append('light')
         elif re.search(r'\b(?:phpunit|pytest|pest|artisan|typecheck|tsc|install)\b',value,re.I):sizes.append('regular')
+        elif bounded_vitest(value):sizes.append('regular')
         else:return 'large'
     return max(sizes,key=COSTS.get,default=None)
+
+
+def ticket_options(event,command):
+    # Optional first-line directive, identical in Bash and PowerShell. Never
+    # copy a command, working directory or raw session identifier to the queue.
+    first=command.splitlines()[0].strip()
+    match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',first,re.ASCII)
+    if not match and re.match(r'#\s*queue-priority:',first):
+        raise ValueError('Use # queue-priority: 0..100 and an optional short label.')
+    rank=match[1] if match else '50'
+    label=(match[2] if match else None) or re.sub('[^a-zA-Z0-9_.-]','_',Path(event.get('cwd') or '.').name)[:48] or 'shell'
+    session=event.get('session_id') or os.environ.get('CLAUDE_CODE_SESSION_ID','')
+    source=hashlib.sha256(session.encode()).hexdigest()[:10] if session else '-'
+    return [rank,label,source]
 
 
 def hook(event):
@@ -84,6 +114,10 @@ def hook(event):
     # The permission system still sees the original command. No allow rule,
     # shell payload, working directory or environment crosses the worker boundary.
     args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait',size]
+    try:options=ticket_options(event,command)
+    except ValueError as exc:
+        return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(exc)}}
+    args+=options
     if tool=='Bash':
         # Git Bash forks a short-lived launcher for the helper. The shell's
         # Windows PID survives that launcher and owns the actual check.
@@ -212,6 +246,7 @@ def tickets(state,now):
             if (birth(info['pid'])!=info['birth'] or
                 (path.suffix=='.wait' and birth(info['waiter'])!=info['started'])):
                 path.unlink(missing_ok=True)
+                path.with_suffix('.priority').unlink(missing_ok=True)
                 continue
             if path.suffix=='.live':
                 if type(info.get('started')) is not int or type(info.get('waiter')) is not int:
@@ -228,11 +263,13 @@ def grant(pending,free):
         if free<cost:continue
         try:path.rename(path.with_suffix('.live'))
         except OSError:continue
+        try:path.with_suffix('.priority').unlink(missing_ok=True)
+        except OSError:pass
         return True
     return False
 
 
-def wait(size,shell_pid=None):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-'):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -243,7 +280,10 @@ def wait(size,shell_pid=None):
         if parent not in children.get(pid,()):
             raise SystemExit('Cannot verify the calling shell.')
     opened,baseline=_sample(pid)
-    data={'size':size,'pid':pid,'birth':opened,'baseline':baseline,
+    if (not re.fullmatch(r'100|[1-9]?[0-9]',rank) or not re.fullmatch(r'[\w.-]{1,48}',label,re.ASCII)
+            or not re.fullmatch('[0-9a-f]{10}|-',source)):raise SystemExit('Invalid ticket metadata')
+    data={'size':size,'priority':int(rank),'label':label,'sourceSession':source,
+          'pid':pid,'birth':opened,'baseline':baseline,
           'waiter':os.getpid(),'started':birth(os.getpid())}
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
@@ -252,7 +292,9 @@ def wait(size,shell_pid=None):
     tmp.rename(path)
     try:
         await_grant(path,STATE/'status.json')
-    finally:path.unlink(missing_ok=True)
+    finally:
+        path.unlink(missing_ok=True)
+        path.with_suffix('.priority').unlink(missing_ok=True)
 
 
 def recovering(heartbeat,now):
@@ -301,6 +343,37 @@ def await_grant(path,heartbeat):
         time.sleep(1)
 
 
+def queue_guidance(folder,enable):
+    """Keep instructions scoped to this optional Windows hook."""
+    path=folder/'CLAUDE.md'
+    if path.is_symlink() or path.resolve()!=path:raise ValueError('Unexpected Claude instructions link')
+    before=path.read_bytes() if path.exists() else b''
+    start=b'<!-- worker-queue-priority -->'
+    end=b'<!-- /worker-queue-priority -->'
+    wrapper=(ROOT/'Worker.ps1').as_posix().replace("'","''")
+    text=("Use priority when the user or orchestrator specifies an order. Default 50, range 0 to 100, higher first. "
+          "For a queued Bash or PowerShell test put `# queue-priority: 90 PR-123` on its own first line "
+          "(optional short label). In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
+          "Replace Queue with `Priority -JobId ID -Priority 80` to reorder a waiting job across sessions. "
+          "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work.")
+    if before.count(start)!=before.count(end) or before.count(start)>1 or before.find(end)<before.find(start):
+        raise ValueError('Ambiguous queue guidance section')
+    nl=b'\r\n' if b'\r\n' in before else b'\n'
+    block=start+nl+text.encode()+nl+end+nl if enable else b''
+    if start in before:
+        tail=before.split(end,1)[1]
+        updated=before.split(start,1)[0]+block+tail.removeprefix(b'\r\n' if tail.startswith(b'\r\n') else b'\n')
+    else:
+        updated=before+(nl if enable and before and not before.endswith(b'\n') else b'')+block
+    if updated==before:return
+    tmp=folder/('instructions-'+secrets.token_hex(8)+'.tmp')
+    try:
+        tmp.write_bytes(updated)
+        if (path.read_bytes() if path.exists() else b'')!=before:raise RuntimeError('Instructions changed during update')
+        os.replace(tmp,path)
+    finally:tmp.unlink(missing_ok=True)
+
+
 def configure(home,enable):
     folder=home/'.claude'
     path=folder/'settings.json'
@@ -314,6 +387,7 @@ def configure(home,enable):
     managed={'matcher':'Bash|PowerShell','hooks':[{'type':'command','command':command,'timeout':15}]}
     hooklist[:]=[entry for entry in hooklist if entry!=managed]
     if enable:hooklist.append(managed)
+    queue_guidance(folder,enable)
     if data==json.loads(before):return
     tmp=folder/('settings-'+secrets.token_hex(8)+'.tmp')
     try:
@@ -325,7 +399,9 @@ def configure(home,enable):
 
 if __name__=='__main__':
     mode=sys.argv[1]
-    if mode=='wait':wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
+    if mode=='wait':
+        if len(sys.argv)==7:wait(sys.argv[2],sys.argv[6],*sys.argv[3:6])
+        else:wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
     elif mode=='hook':
         result=hook(json.load(sys.stdin.buffer))
         if result:print(json.dumps(result))

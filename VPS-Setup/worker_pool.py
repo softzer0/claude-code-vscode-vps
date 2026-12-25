@@ -41,6 +41,10 @@ def runtimes(base,project):
             names.update(k for k in json.loads(f.read_text())['projects'].get(project,{}) if k.startswith('run-'))
     return sorted(names)
 
+def order(job):
+    return (-job.get('priority',50),job.get('submittedNs',job.get('created',0)*10**9))
+
+
 def poll(base,data,projects,jobs,save,now=None):
     now=int(time.time() if now is None else now)
     peer=validate(data,projects)
@@ -51,20 +55,27 @@ def poll(base,data,projects,jobs,save,now=None):
     pending=[j for j in jobs() if j['status'] in ('queued','running')]
     candidate=None
     low=False
-    for j in pending:
+    offers=[]
+    floor=data.get('minPriority',0)
+    require(type(floor) is int and 0<=floor<=101)
+    for j in sorted(pending,key=order):
         if j['status']=='running':
             if j.get('worker')==worker and j.get('lease') and renew.get(j['id'])==j['lease']:
                 j.update(expires=now+LEASE)
                 save(j)
                 continue
             if j.get('expires',0)>now:continue
-        if j.get('delay',0)>now or candidate or peer['state']!='ready' or peer['busy']>=peer['slots']:continue
+        if j.get('delay',0)>now:continue
         cost=permits(peer,j)
         if not cost:continue
-        if peer['free']<cost:
+        rank=j.get('priority',50)
+        if not candidate and peer['state']=='ready' and peer['busy']<peer['slots'] and rank>=floor:
+            if peer['free']>=cost:
+                candidate=j
+                continue
             low=True
-            continue
-        candidate=j
+        # Exchange scheduling hints only, without project, session or job identifiers.
+        offers.append([rank,cost,max(0,now-j.get('created',now))])
     if low and not candidate:peer['state']='memory'
     if candidate:
         candidate.pop('progress',None)
@@ -83,11 +94,12 @@ def poll(base,data,projects,jobs,save,now=None):
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(peer))
     os.replace(tmp,path)
+    ticket=None
     if candidate:
         ticket={k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
         if data.get('testIndex') is True:ticket['testIndex']=True
-        return ticket
-    return None
+    if data.get('wantOffers') is True:return {'ticket':ticket,'offers':offers[:20]}
+    return ticket
 
 LOCK_TTL=30*86400
 LOCK_COUNT=128

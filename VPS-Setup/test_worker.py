@@ -804,26 +804,79 @@ class Worker(unittest.TestCase):
         self.assertIs(runner.sample_outcome(dict(failed,status='error')),False)
         self.assertEqual(runner.sample_outcome(dict(status='failed',summary='stage=unit, reason=exit_2, failed=1')),'tests-failed')
 
-    def test_aging_protects_the_oldest_eligible_local_request(self):
-        import local_slots as slots
+    def test_priority_aging_and_fit_across_queues(self):
+        from local_slots import grant
         plan=runner.MemoryPlan()
-        pending=[(100,self.root/'large.wait',4096),(110,self.root/'light.wait',1536)]
-        for _,p,_ in pending:p.touch()
-        due=100+runner.AGE_SECONDS
-        self.assertIsNone(plan.priority(pending,[],1,1600,due-1))
-        self.assertEqual(plan.priority(pending,[],1,1600,due),pending[0])
-        self.assertFalse(slots.grant(pending[:1],4095))
-        self.assertIsNone(plan.priority(pending,[],0,1600,due))
-        self.assertEqual(plan.priority(pending,[],0,4096,due),pending[0])
-        path=self.root/'older.request'
-        path.write_text(json.dumps(dict(self.job,host='local',lease='0'*32)))
-        epoch=runner.time.time()
-        os.utime(path,(epoch-30,epoch-30))
+        large=self.root/('a'*32+'.wait')
+        small=self.root/('b'*32+'.wait')
+        large.write_text('{}')
+        small.write_text('{}')
+        pending=[(100,large,4096),(110,small,1536)]
+        now=100+runner.AGE_SECONDS
+        self.assertEqual(plan.choose(pending,[],1,1600,now-1)[2],small)
+        self.assertEqual(plan.choose(pending,[],1,1600,now)[2],large)
+        self.assertFalse(grant(pending[:1],4095))
+        self.assertEqual(plan.choose(pending,[],0,1600,now)[2],small)
+        self.assertEqual(plan.choose(pending,[],0,4096,now)[2],large)
+        small.write_text('{"priority":80}')
+        self.assertEqual(plan.choose(pending,[],1,1600,now)[2],small)
+        arc=self.root/('e'*16+'.request')
+        arc.write_text(json.dumps(dict(self.job,priority=90,host='local',lease='0'*32)))
         with patch.dict(runner.projects,{'demo':{'profile':'monorepo'}}):
-            self.assertEqual(plan.priority([(epoch,pending[0][1],4096)],[path],1,0,
-                                           epoch+runner.AGE_SECONDS)[1],path)
-        self.assertTrue(slots.grant(pending[:1],4096))
-        self.assertTrue(pending[1][1].is_file())
+            self.assertEqual(plan.choose(pending,[arc],1,5120,now)[2],arc)
+            self.assertEqual(plan.choose(pending,[arc],1,1536,now)[2],small)
+            plan.offers['dev']=(now,[[95,2048,12]])
+            self.assertEqual(plan.choose(pending,[arc],1,5120,now,['dev'])[2],'dev')
+            self.assertEqual(plan.choose(pending,[arc],1,5120,now,['dev'],engine_ready=False)[2],small)
+            self.assertEqual(plan.choose(pending,[arc],1,5120,now+60,['dev'])[2],arc)
+        plan.native=[{},{}]
+        self.assertIsNone(plan.choose(pending,[],2,5120,now))
+        self.assertIsNone(plan.choose(pending,[],2,1600,now,light_slot=True))
+        self.assertEqual(plan.choose(pending,[],2,5120,now,light_slot=True)[2],small)
+        self.assertTrue(grant(pending[:1],4096))
+        self.assertTrue(small.exists())
+
+    def test_bounded_vitest_cost(self):
+        import local_slots as slots
+        base='pnpm exec vitest run src/a.test.ts src/b.spec.js --maxWorkers=2'
+        self.assertEqual(slots.classify(base),'regular')
+        self.assertEqual(slots.classify(base.replace('=2',' 1')),'regular')
+        for cmd in (base+' --coverage',base.replace('=2','=3'),base+' && pnpm build',
+                    'vitest run --maxWorkers=2',base+' src/other','docker run node '+base,
+                    base+' extra.test.ts'*4):
+            self.assertEqual(slots.classify(cmd),'large',cmd)
+
+    def test_native_priority_labels_and_reorder(self):
+        import local_slots as slots
+        for tool in ('Bash','PowerShell'):
+            event=dict(tool_name=tool,session_id='private-session',cwd=str(self.root),
+                       tool_input={'command':'# queue-priority: 87 PR-45\npnpm test'})
+            cmd=slots.hook(event)['hookSpecificOutput']['updatedInput']['command']
+            self.assertIn('PR-45',cmd.splitlines()[0])
+            self.assertNotIn('private-session',cmd)
+            self.assertIn('87',cmd.splitlines()[0])
+            event['tool_input']['command']='# queue-priority: 101\nnpm test'
+            self.assertEqual(slots.hook(event)['hookSpecificOutput']['permissionDecision'],'deny')
+        root=self.root/'slots'
+        root.mkdir()
+        key='a'*32
+        path=root/(key+'.wait')
+        path.write_text('{"label":"PR-45","size":"regular","priority":5}')
+        stamp=path.stat().st_mtime
+        req=self.root/('b'*16+'.request')
+        req.write_text(json.dumps(self.job))
+        self.assertEqual(runner.queue_rows()[0][2],req.stem)
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.reprioritize(key,'100')
+            runner.reprioritize(req.stem,'0')
+        self.assertEqual(runner.queue_rows()[0][:3],(-100,stamp,key))
+        for invalid in ('-1','101','99.5','abc',''):
+            self.assertRaises(SystemExit,runner.reprioritize,key,invalid)
+        self.assertRaises(SystemExit,runner.reprioritize,'../'+key,'50')
+        slots.grant([(stamp,path,3072)],4096)
+        self.assertFalse(path.with_suffix('.priority').exists())
+        self.assertRaises(SystemExit,runner.reprioritize,key,'50')
+        self.assertFalse(path.exists())
 
     def test_healthy_local_wait_outlives_two_hours_and_dead_waiters_are_removed(self):
         import local_slots as slots
@@ -1141,11 +1194,15 @@ class Worker(unittest.TestCase):
         path=root/'settings.json'
         original={'model':'preserved','hooks':{'PreToolUse':[{'matcher':'Read','hooks':[]}]}}
         path.write_text(json.dumps(original))
+        guide=root/'CLAUDE.md'
+        guide.write_bytes(b'Keep this.\r\n')
         slots.configure(self.root,True)
         slots.configure(self.root,True)
+        self.assertEqual(guide.read_bytes().count(b'# queue-priority:'),1)
         current=json.loads(path.read_text())
         self.assertEqual(len(current['hooks']['PreToolUse']),2)
         slots.configure(self.root,False)
+        self.assertEqual(guide.read_bytes(),b'Keep this.\r\n')
         self.assertEqual(json.loads(path.read_text()),original)
 
     def test_long_productive_job(self):
@@ -1391,6 +1448,34 @@ class PoolTests(unittest.TestCase):
     def test_lock_sweep_failure_does_not_block_a_claim(self):
         with patch.object(self.w,'prune_node_locks',side_effect=OSError('cache unavailable')):
             self.assertEqual(self.poll()['id'],self.job['id'])
+
+    def test_order_capacity_and_nonidentifying_worker_hints(self):
+        low=dict(self.job,priority=5,created=10)
+        normal=dict(self.job,id='b'*16,created=20)
+        high=dict(self.job,id='c'*16,priority=90,created=30)
+        other=dict(self.job,id='d'*16,priority=90,created=31)
+        jobs=lambda:[low,normal,other,high]
+        result=self.w.poll(self.base,dict(self.data,wantOffers=True,minPriority=95),self.projects,jobs,lambda j:None,100)
+        self.assertIsNone(result['ticket'])
+        self.assertEqual(result['offers'],[[90,1024,70],[90,1024,69],[50,1024,80],[5,1024,90]])
+        result=self.w.poll(self.base,dict(self.data,wantOffers=True,minPriority=90),self.projects,jobs,lambda j:None,100)
+        self.assertEqual(result['ticket']['id'],high['id'])
+        self.assertEqual(len(result['offers']),3)
+        self.assertNotIn('folder',str(result))
+        lease=high['lease']
+        self.w.poll(self.base,dict(self.data,state='busy',renew={high['id']:lease},minPriority=101),self.projects,jobs,lambda j:None,200)
+        self.assertEqual(high['expires'],200+self.w.LEASE)
+        self.assertRaises(ValueError,self.poll,minPriority=True)
+        self.assertRaises(ValueError,self.poll,minPriority=-1)
+
+    def test_remote_hints_update_windows_plan(self):
+        import peer
+        plan=runner.MemoryPlan()
+        with patch.object(runner,'state',self.base),patch.object(runner,'get',return_value='{"offers":[[80,1024,10]],"ticket":null}'):
+            self.assertIsNone(peer.poll(runner,'dev','windows','busy',1,2,1024,{},plan=plan))
+            self.assertEqual(plan.offers['dev'][1],[[80,1024,10]])
+        with patch.object(runner,'state',self.base),patch.object(runner,'get',return_value='{"offers":[[101,1024,0]],"ticket":null}'):
+            self.assertRaises(ValueError,peer.poll,runner,'dev','windows','busy',1,2,1024,{},plan=plan)
 
     def test_poll_and_start_use_matching_suite_estimates(self):
         import peer

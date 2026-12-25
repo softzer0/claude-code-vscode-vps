@@ -40,6 +40,9 @@ def jobs():return sorted((load(p) for p in base.glob('*.json')),key=lambda j:j['
 def check_id(s):
  if not re.fullmatch('[a-f0-9]{16}',s):stop('Incorrect job ID')
  return load(base/(s+'.json'))
+def priority(value):
+ if not re.fullmatch(r'(?:100|[1-9]?[0-9])',value):stop('Priority must be an integer from 0 to 100.')
+ return int(value)
 def show(j,detail=False):
  summary=j.get('summary','')
  if j['status']=='running' and 'progress' in j:
@@ -47,7 +50,7 @@ def show(j,detail=False):
   age=max(0,int(time.time())-p['time'])
   summary='stage='+p['stage']+' elapsed='+str(p['elapsed'])+'s quiet='+str(p['quiet'])+'s'
   if age>240:summary+=' last-update='+str(age)+'s ago'
- print(j['id'],j['status'],j['project'],j['suite'],j['commit'],j.get('route','windows'),summary)
+ print(j['id'],j['status'],j['project'],j['suite'],j['commit'],j.get('route','windows'),'priority='+str(j.get('priority',50)),summary)
  if j.get('failFast'):print('Fail-fast enabled')
  if j['status']=='running' and j.get('alert'):
   print('First failure reported, still running. Use local-check logs '+j['id'])
@@ -65,6 +68,30 @@ def receipt(j):
  except OSError:print('Notification unavailable. Use local-check status '+j['id'])
  show(j)
 cmd=sys.argv[1] if len(sys.argv)>1 else 'status'
+rank=None
+if '--priority' in sys.argv[2:]:
+ if cmd not in ('test','check','lint','typecheck','build','js','php','incident','layout','run','docker'):stop('Set priority when submitting a job.')
+ i=sys.argv.index('--priority',2)
+ if i+1>=len(sys.argv) or sys.argv.count('--priority')!=1:stop('Use --priority NUMBER once.')
+ rank=priority(sys.argv[i+1])
+ del sys.argv[i:i+2]
+if cmd in ('queue','priority'):
+ with locked():
+  if cmd=='priority':
+   if len(sys.argv)!=4:stop('Use local-check priority JOBID NUMBER.')
+   j=check_id(sys.argv[2])
+   if j['status']!='queued':stop('Only queued jobs can change priority.')
+   j['priority']=priority(sys.argv[3])
+   save(j)
+   show(j)
+  else:
+   if len(sys.argv)!=2:stop('Use local-check queue.')
+   waiting=[j for j in jobs() if j['status']=='queued']
+   for j in sorted(waiting,key=worker_pool.order):
+    print(j['id'],'priority='+str(j.get('priority',50)),j['project'],j['suite'],j['commit'][:10],
+          'session='+j.get('sourceSession','-'),'wait='+str(max(0,int(time.time()-j['created'])))+'s')
+   if not waiting:print('Queue empty.')
+ sys.exit(0)
 fail_fast=cmd in ('test','check') and '--fail-fast' in sys.argv[2:]
 if fail_fast:sys.argv.remove('--fail-fast')
 scan_sha=None
@@ -189,7 +216,7 @@ elif cmd=='_claim':
  with locked():
   pending=[j for j in jobs() if j['status'] in ['queued','running']]
   j=pending[0] if pending else None
-  j=next((q for q in pending if not q.get('failFast') and (q['status']=='queued' or q.get('expires',0)<time.time()) and q.get('delay',0)<time.time()),None)
+  j=next((q for q in sorted(pending,key=worker_pool.order) if not q.get('failFast') and (q['status']=='queued' or q.get('expires',0)<time.time()) and q.get('delay',0)<time.time()),None)
   if j:
    j.pop('progress',None)
    j.pop('alert',None)
@@ -286,9 +313,15 @@ else:
   for j in queue:
    if (name,sha,cmd)==(j['project'],j['commit'],j['suite']):
     if bool(j.get('failFast'))!=fail_fast:print('Existing job retained its original failure mode.',file=sys.stderr)
+    if rank is not None and rank!=j.get('priority',50):
+     print('Existing priority retained. Use local-check priority JOBID NUMBER for a queued job.',file=sys.stderr)
     receipt(j);sys.exit(0)
   if len(queue)>=20:stop('Queue full. Cancel unneeded queued jobs.')
   j=dict(id=secrets.token_hex(8),created=int(time.time()),project=name,commit=sha,suite=cmd,folder=str(path),status='queued')
+  j['priority']=50 if rank is None else rank
+  j['submittedNs']=time.time_ns()
+  session=os.environ.get('CLAUDE_CODE_SESSION_ID')
+  if session:j['sourceSession']=hashlib.sha256(session.encode()).hexdigest()[:10]
   if fail_fast:j['failFast']=True
   if target:j['targetFile']=target
   if cmd.startswith('docker-') and scan_sha is not None and selected_paths:j['dockerFile']=selected_paths[0]

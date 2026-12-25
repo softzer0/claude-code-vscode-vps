@@ -1,13 +1,15 @@
 [CmdletBinding()]
 param(
-  [ValidateSet('Start','Status','Stop','Submit','List','Register')]
+  [ValidateSet('Start','Status','Stop','Submit','List','Register','Queue','Priority')]
   [string]$Action='Status',
   [string]$Project,
   [string]$Suite='test',
   [switch]$FailFast,
   [switch]$ListenerOnly,
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
-  [string]$SshAlias
+  [string]$SshAlias,
+  [ValidatePattern('^(?:100|[1-9]?[0-9])$')][string]$Priority='50',
+  [ValidatePattern('^(?:[0-9a-f]{16}|[0-9a-f]{32})$')][string]$JobId
 )
 $ErrorActionPreference='Stop'
 $scriptPath=Join-Path $PSScriptRoot 'runner.py'
@@ -61,11 +63,19 @@ if($Action -eq 'Register'){
   Write-Output "Registered $SshAlias"
   return
 }
-if($Action -eq 'Submit'){
+if($Action -in 'Queue','Priority'){
+  $flags=@()
+  if($Action -eq 'Priority'){
+    if(!$JobId -or !$PSBoundParameters.ContainsKey('Priority')){throw 'Use Priority -JobId ID -Priority 0..100'}
+    $flags+=@($JobId,[string]$Priority)
+  }
+  if($SshAlias){$flags+=@('--host',$SshAlias)}
+  & $python -B $scriptPath $Action.ToLowerInvariant() @flags
+}elseif($Action -eq 'Submit'){
   if(!$Project){throw 'Use -Project with a name from List.'}
   $flags=@()
   if($FailFast){$flags+='--fail-fast'}
-  & $python -B $scriptPath submit $Project $Suite @flags
+  & $python -B $scriptPath submit $Project $Suite @flags --priority $Priority
 }else{
   & $python -B $scriptPath $Action.ToLowerInvariant()
 }
