@@ -28,7 +28,21 @@ Windows setup requests a one-time change to Docker Desktop's background Scout SB
 
 When indexing is on, the listener waits for you to quit Docker Desktop normally after your jobs finish. Leave the listener running for at least 15 seconds after quitting. It updates only `UseBackgroundIndexing` in the Windows user settings, then clears `state/scout-setup.pending`. Reopen Docker Desktop normally. Setup never restarts a busy engine. On an unsupported settings format use Docker Desktop → Settings → General and clear **Enable background Scout SBOM indexing**. This affects all images on this desktop, so run image analysis before publishing releases.
 
-The Windows Claude hook recognizes direct `docker run --rm` commands with literal project mounts. For a PHPStan configuration with a dedicated relative `tmpDir` such as `storage/cache/phpstan`, it mounts a persistent Docker volume over that directory. Existing files on the host remain untouched. The volume name starts with `check-phpstan-` and is scoped to the worktree path, cache directory and image. Retired worktree volumes remain until removed by their owner. An explicit cache mount takes precedence. For non-root containers supply a writable cache mount yourself. Dynamic commands, Compose, remote contexts and containers already running are outside this hook.
+The Windows Claude hook adds persistent Docker cache volumes to direct `docker run --rm` commands with a literal, writable project bind. Set the container working directory to that mount for automatic detection. The hook recognizes direct tool invocations and simple package scripts without executing project code.
+
+| Tool | Cache directory inside the project |
+| --- | --- |
+| Next.js | `.next/cache` |
+| Vite | `node_modules/.vite` |
+| Turborepo | `.turbo/cache` |
+| pytest | `.pytest_cache` |
+| Ruff | `.ruff_cache` |
+| mypy | `.mypy_cache` |
+| PHPStan | A dedicated relative `tmpDir` such as `storage/cache/phpstan`, also recognized for wrapper scripts |
+
+Explicit cache mounts take precedence. For non-root containers, custom paths, Compose, dynamic commands or remote contexts, supply a writable mount yourself. Existing host files stay in place. The worker scopes each volume to the worktree, tool, cache path, image reference and relevant manifest and lockfile contents. Pin the image digest for tools supplied only by the image. Rebuilding a floating tag alone does not change the cache key.
+
+The listener checks for expired caches every ten minutes. After 14 days without a matching submission or observed container use, it can remove up to eight volumes per sweep. It verifies the private receipt under `state/framework-caches`, the matching Docker label and the absence of running or stopped containers using the volume. Old unlabelled PHPStan volumes, unrelated images and Docker build cache stay outside this cleanup.
 
 Container checks use `/tmp` for temporary files. Managed workers also accept a list such as `"testTemp": ["APP_TEST_TMP"]` on a project registration for custom variable names. The local hook passes the configured test temp variables to disposable Node containers with project mounts. Explicit Docker environment arguments and mounts take precedence. Native commands keep their Windows environment.
 
@@ -37,6 +51,22 @@ For a self-contained Node test bundle that only needs its arguments, use the fol
 ```powershell
 python .\Windows-Worker\check_storage.py node .\bundle.mjs
 ```
+
+### Disposable resources in local Claude commands
+
+The Windows queue hook labels literal foreground `docker run --rm` calls and recognized foreground tests such as `docker run node:24 npm test`. The listener checks every ten seconds for shells that have exited, including after interruption or listener restart. It checks the process ID and creation time, then matches a private receipt against Docker labels. A second pass after a minute catches delayed creations. Failed cleanup stays pending while Docker is unavailable.
+
+For temporary services or build artifacts, put `# queue-docker: disposable` at the top of **one** queued Bash or PowerShell command. Keep all creation and testing in that command and give every job unique names. For example, with a local Alpine image, this Bash command creates and tests a temporary volume.
+
+~~~bash
+# queue-docker: disposable
+docker volume create queue-tmp-example-591 &&
+docker run --rm --network none -v queue-tmp-example-591:/data alpine:3 sh -c 'echo ok >/data/result && cat /data/result'
+~~~
+
+The directive also covers literal `docker network create`, `docker create`, detached `docker run` and local `docker build -t queue-tmp-NAME` calls. Declare temporary named volumes explicitly with `docker volume create`. A mount alone never grants ownership of a named volume. Cleanup removes matching containers with their anonymous volumes, then matching networks, local volumes and single-tag temporary images. Docker can refuse removal of resources still in use.
+
+Keep persistent services, shared data and images for release outside these jobs. Use `# queue-docker: keep` to disable the extra cleanup for debugging. Docker still honors its own `--rm` flag. Existing resources, Compose projects, dynamic scripts, remote engines and the global build cache are outside this cleanup.
 
 ## Docker memory recovery
 
@@ -138,6 +168,8 @@ When a new test command has no exact record, the Windows hook can reuse measurem
 A single successful, sufficiently sampled shell run can reduce the initial estimate by up to a quarter. Two successful runs allow a larger reduction. The worker uses the highest of six recent peaks plus at least 384 MiB or 25%, rounded up to 128 MiB. It keeps a floor of 1,024 MiB or three eighths of the starting estimate, whichever is higher. After three consecutive successes the floor can fall to 768 MiB or one quarter of the original class estimate, whichever is higher. An observed spike can raise the estimate immediately. The private `state/shell-ram.json` holds up to 512 fingerprints with timestamps and samples, without command text. Profiles expire after 30 days without a new measurement. Old tickets with no fingerprint retain their original estimates.
 
 Matching ignores simple log redirection, exit-status reporting and equivalent Vitest worker flags. Filters, coverage, distinct commands and worker counts still matter. A single literal `docker run --rm` can reuse measurements across container names. A recognized `--memory` or `-m` limit in MiB or GiB bounds the initial estimate with 256 MiB for the client and a 1 GiB minimum. The worker only learns from a disposable container with one verified client and container ID, at least three usable readings and no long sampling gaps. If several jobs share a container, live accounting can resume once it has one owner again. That incomplete run cannot lower future estimates.
+
+The hook can also identify one disposable Bash run with a quoted container script and simple host reporting. Builds and compound Docker commands get an exact command hash for size hints. The worker ignores partial readings from those commands because one client or container can account for only part of the work.
 
 Use `Worker.ps1 Queue` to see the estimate and qualified sample count for each waiting shell check. `Worker.ps1 Status` includes `nativeEstimatesMiB` for running checks and the current `shellProfiles` count.
 

@@ -1458,8 +1458,41 @@ class Worker(unittest.TestCase):
         self.assertEqual(slots.forecast(ticket,{}),(3328,0))
         self.assertEqual(slots.forecast(dict(ticket,dockerLimitMiB=0),{}),(4096,0))
         output=slots.hook(dict(event,tool_input=dict(command=cmd)))['hookSpecificOutput']
+        self.assertRegex(output['updatedInput']['command'],r'--cleanup=[a-f0-9]{32}-c ')
         self.assertIn(' - 3072 "$__cw_pid"',output['updatedInput']['command'])
-        self.assertTrue(output['updatedInput']['command'].endswith(cmd))
+        self.assertTrue(output['updatedInput']['command'].endswith(cmd.removeprefix('docker run ')))
+
+    def test_quoted_docker_workloads_and_builds(self):
+        import local_slots as slots
+        e=dict(tool_name='Bash',cwd=str(self.root))
+        cmd="cd /tmp && docker run --rm --memory 1g --entrypoint sh image -c 'x=$(node -v); echo $x | head'"
+        self.assertEqual(slots.docker_scope(cmd,'Bash')[0],'wrapped')
+        self.assertEqual(slots.docker_scope(cmd,'Bash')[1][1],1024)
+        self.assertEqual(slots.docker_scope(cmd,'PowerShell'),('compound',None))
+        for body in [cmd+'; docker image ls | grep test', 'wc -l f; cat f | head -1; '+cmd]:
+            self.assertEqual(slots.docker_scope(body,'Bash')[0],'wrapped')
+        for body in [cmd+'; pnpm build',cmd+' && docker run --rm demo',
+                     cmd.replace('1g','$LIMIT'),cmd+'; git status',cmd+'; echo "$HOME"']:
+            self.assertEqual(slots.docker_scope(body,'Bash'),('compound',None))
+        for body in ['docker build --memory 1g -f File . 2>&1 | tail -5',
+                     'docker build -t demo - < Dockerfile | tail -2']:
+            tagged='# queue-size: small\n'+body
+            key=slots.fingerprint(e,tagged)
+            self.assertRegex(key,'^[a-f0-9]{32}$')
+            self.assertEqual(key,slots.fingerprint(e,body))
+            self.assertNotEqual(key,slots.fingerprint(e,body+' --no-cache'))
+            self.assertNotEqual(key,slots.fingerprint(dict(e,cwd='elsewhere'),body))
+            out=slots.hook(dict(e,tool_input=dict(command=tagged)))['hookSpecificOutput']
+            prefix=out['updatedInput']['command'].splitlines()[0]
+            self.assertIn(' - build "$__cw_pid"',prefix)
+            self.assertNotIn('Dockerfile',prefix)
+            info=dict(size='large',profile=key,dockerScope='build',sizeHint='small')
+            self.assertEqual(slots.forecast(info,{key:[0,[[160,True]]*3]}),(3072,0))
+        group='docker run -d --name db --memory 1g image && docker run --rm --memory 3g tool; docker rm -f db'
+        self.assertEqual(slots.docker_scope(group,'Bash'),('compound',None))
+        self.assertRegex(slots.fingerprint(e,group),'^[a-f0-9]{32}$')
+        self.assertRegex(slots.fingerprint(e,'pnpm test file.docker.test.ts'),'^[a-f0-9]{32}$')
+        self.assertEqual(slots.fingerprint(e,'docker --context remote run --rm image'),'-')
 
     def test_anonymous_peak_requires_continuous_exclusive_measurements(self):
         import local_slots as slots
@@ -2234,7 +2267,10 @@ wait('done')"""
                 data={'command':command,'run_in_background':True}
                 output=slots.hook({'tool_name':shell,'tool_input':data})['hookSpecificOutput']
                 self.assertNotIn('permissionDecision',output)
-                self.assertTrue(output['updatedInput']['command'].endswith('\n'+command))
+                if command.startswith('docker run '):
+                    self.assertRegex(output['updatedInput']['command'],r'\ndocker run --label=dev\.claude-checks\.shell-container=[a-f0-9]{32} --rm demo$')
+                else:
+                    self.assertTrue(output['updatedInput']['command'].endswith('\n'+command))
                 self.assertIn('TURBO_CONCURRENCY',output['updatedInput']['command'])
                 self.assertIn('wait-width',output['updatedInput']['command'])
                 self.assertIn('/proc/$BASHPID/winpid' if shell=='Bash' else ' $PID',
@@ -2788,6 +2824,121 @@ class PoolTests(unittest.TestCase):
                 self.assertTrue(path.is_file())
 
 
+class ShellCleanupTests(unittest.TestCase):
+    def setUp(self):
+        import shell_cleanup,local_slots
+        self.sc,self.slots=shell_cleanup,local_slots
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name).resolve()
+        self.nonce='1'*32
+        self.lease=self.nonce+'-cnvi'
+        self.sc.register(self.root,self.lease,123,456)
+        self.path=self.root/'shell-cleanup'/(self.lease+'.json')
+        self.logs=[]
+        self.removed=[]
+        self.ids={'container':'a'*64,'network':'b'*64,'volume':'disk','image':'sha256:'+'d'*64}
+        self.labels=dict.fromkeys(self.ids,self.nonce)
+        self.tags=['queue-tmp-test:latest']
+
+    def dc(self,resource,op,*args,timeout):
+        ident=self.ids[resource]
+        if op=='ls':
+            self.assertIn('label='+self.sc.LABEL+resource+'='+self.nonce,args)
+            return '' if resource in self.removed else ident
+        self.assertEqual(args[-1],ident)
+        if op=='inspect':
+            return ident+' '+self.labels[resource]+{'image':' '+json.dumps(self.tags),'volume':' local plain'}.get(resource,'')
+        self.assertEqual(op,'rm')
+        self.assertEqual(args[:-1],{'container':('-f','-v'),'image':('--no-prune',)}.get(resource,()))
+        self.removed.append(resource)
+        return ident
+
+    def test_waiter_registers_before_command_only_after_grant(self):
+        slots=self.slots
+        lease='2'*32+'-c'
+        path=self.path.with_name(lease+'.json')
+        with patch.object(slots,'STATE',self.root),patch.object(slots,'birth',return_value=456), \
+                patch.object(slots,'_sample',return_value=(456,12)),patch.object(slots,'await_grant') as grant:
+            grant.side_effect=SystemExit('cancelled')
+            with self.assertRaises(SystemExit):slots.wait('regular',lease=lease)
+            self.assertFalse(path.exists())
+            grant.side_effect=None
+            self.assertEqual(slots.wait('regular',lease=lease),1)
+            self.assertEqual(json.loads(path.read_text()),[os.getppid(),456])
+            with self.assertRaises(FileExistsError):slots.wait('regular',lease=lease)
+
+    def test_default_disposable_detection_and_keep(self):
+        for text in ('docker run --rm image anything','docker run --name test node npm test',
+                     'docker run --rm image npm test 2>&1 | tail -20',
+                     'docker run node sh -lc "pnpm test"', 'docker --context desktop-linux run python pytest',
+                     'docker run --rm -v cache:/deps alpine true'):
+            marked,lease=self.sc.mark(text)
+            self.assertEqual(lease[32:],'-c')
+            self.assertEqual(marked.replace('--label='+self.sc.LABEL+'container='+lease[:32]+' ',''),text)
+            self.assertEqual(self.sc.mark('# queue-docker: keep\n'+text)[1],None)
+        for text in ('docker run -d --rm db','docker run --name web app npm start','docker run pg postgres',
+                     'docker run node npm test --watch','docker run --restart=always node npm test',
+                     'docker run --name cache redis','docker exec existing node --test','docker build -t app .',
+                     'docker volume create db','docker network create net','docker --context elsewhere run --rm image',
+                     'echo "docker run --rm image"',"cat <<'EOF'\ndocker run --rm image\nEOF",
+                     'docker run --rm image &','docker run --rm "$IMAGE" npm test'):
+            self.assertEqual(self.sc.mark(text),(text,None))
+
+    def test_fixture_directive_and_literal_boundaries(self):
+        import re
+        header='# queue-docker: disposable\n# queue-priority: 80\n'
+        commands=('docker network create net && docker volume create db\n'
+                  'docker build -t queue-tmp-test .; docker run -d --name pg pg\n'
+                  'docker run --rm test sh -c "echo hello; docker run fake"')
+        for shell in ('PowerShell','Bash'):
+            event=dict(tool_name=shell,tool_input=dict(command=header+commands))
+            out=self.slots.hook(event)['hookSpecificOutput']['updatedInput']['command']
+            nonce=re.search(r'--cleanup=([0-9a-f]{32})-cnvi',out)[1]
+            self.assertEqual(out.count('='+nonce+' '),5)
+            self.assertIn('echo hello; docker run fake',out)
+            self.assertNotIn('shell-volume=',self.slots.hook(dict(event,tool_input=dict(
+                command='docker run --rm -v existing:/data node npm test')))['hookSpecificOutput']['updatedInput']['command'])
+        for body in ('docker build -t production .','docker --context remote run --rm img',
+                     'docker compose up','docker build -t queue-tmp-test --push .','docker network create $NAME'):
+            with self.assertRaises(ValueError):self.sc.mark(header+body)
+
+    def test_owner_identity_and_recovery_without_live_ticket(self):
+        slots=self.slots
+        with patch.object(slots,'birth',return_value=456):
+            self.sc.sweep(self.root,self.dc,slots.shell_finished,self.logs.append)
+        with patch.object(slots,'birth',return_value=None),patch.object(slots,'_children',return_value=({1:[123]},0)):
+            self.sc.sweep(self.root,self.dc,slots.shell_finished,self.logs.append)
+        self.assertEqual(self.removed,[])
+        def offline(*a,**kw):raise subprocess.TimeoutExpired('docker',1)
+        self.sc.sweep(self.root,offline,lambda *a:True,self.logs.append)
+        self.assertTrue(self.path.exists())
+        os.utime(self.path.with_suffix('.drain'),(1,1))
+        with patch.object(slots,'birth',return_value=999):
+            self.sc.sweep(self.root,self.dc,slots.shell_finished,self.logs.append)
+        self.assertEqual(self.removed,['container','network','volume','image'])
+        self.assertFalse(self.path.exists())
+
+    def test_late_daemon_creation(self):
+        self.removed=list(self.ids)
+        self.sc.sweep(self.root,self.dc,lambda *a:True,self.logs.append)
+        self.assertTrue(self.path.exists())
+        self.removed.remove('container')
+        os.utime(self.path.with_suffix('.drain'),(1,1))
+        self.sc.sweep(self.root,self.dc,lambda *a:True,self.logs.append)
+        self.assertIn('container',self.removed)
+        self.assertFalse(self.path.exists())
+
+    def test_mismatched_or_shared_ownership_is_preserved(self):
+        for kind in ('container','network','volume'):self.labels[kind]='0'*32
+        self.tags.append('retained:latest')
+        self.sc.sweep(self.root,self.dc,lambda *a:True,self.logs.append)
+        self.assertFalse(self.removed)
+        self.path.unlink()
+        self.sc.sweep(self.root,None,None,None)
+        with self.assertRaises(ValueError):self.sc.register(self.root,'../bad',123,456)
+
+
 class ContainerStorageTests(unittest.TestCase):
     def setUp(self):
         import check_storage
@@ -2796,6 +2947,9 @@ class ContainerStorageTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve() / 'a worktree'
         self.root.mkdir()
+        self.state = self.root.parent / 'worker'
+        self.state.mkdir()
+        self.rewrite = lambda command: self.storage.docker_command(command, state=self.state)
         self.config = self.root / 'phpstan.neon.dist'
         self.config.write_text('parameters:\n    tmpDir: storage/cache/phpstan\n')
         self.run_php = ('docker run --rm --memory 3g --cpus 2 -v "' + self.root.as_posix() +
@@ -2804,20 +2958,23 @@ class ContainerStorageTests(unittest.TestCase):
     def test_docker_hooks_keep_payload_and_isolate_cache_per_worktree(self):
         import local_slots
         cmd = self.run_php
-        first = self.storage.docker_command(cmd)
-        self.assertRegex(first, r'--mount=type=volume,src=check-phpstan-[0-9a-f]{24},dst=/app/storage/cache/phpstan,volume-nocopy ')
+        first = self.rewrite(cmd)
+        self.assertRegex(first, r'--mount=type=volume,src=check-phpstan-[0-9a-f]{24},dst=/app/storage/cache/phpstan,volume-nocopy,volume-label=dev\.claude\.framework-cache=[0-9a-f]{32} ')
         self.assertTrue(first.endswith(cmd.removeprefix('docker run ')))
-        self.assertEqual(self.storage.docker_command(first), first)
+        self.assertEqual(self.rewrite(first), first)
         other = self.root.parent / 'another'
         other.mkdir()
         (other / self.config.name).write_bytes(self.config.read_bytes())
-        second = self.storage.docker_command(cmd.replace(self.root.as_posix(),other.as_posix()))
+        second = self.rewrite(cmd.replace(self.root.as_posix(),other.as_posix()))
         self.assertNotEqual(first.split()[2], second.split()[2])
         for tool in ('Bash','PowerShell'):
             prefix = 'MSYS_NO_PATHCONV=1 ' if tool == 'Bash' else ''
             raw = '# queue-size: small\n' + prefix + cmd
-            result=local_slots.hook(dict(tool_name=tool,tool_input=dict(command=raw)))
-            self.assertTrue(result['hookSpecificOutput']['updatedInput']['command'].endswith(prefix+first))
+            with patch.object(local_slots,'STATE',self.state):
+                result=local_slots.hook(dict(tool_name=tool,tool_input=dict(command=raw)))
+            import re
+            adjusted=result['hookSpecificOutput']['updatedInput']['command']
+            self.assertTrue(re.sub(r'--label=dev\.claude-checks\.shell-container=[0-9a-f]{32} ', '', adjusted).endswith(prefix+first))
 
     def test_unsafe_or_ambiguous_cache_paths_and_commands_unchanged(self):
         cmd = self.run_php
@@ -2825,13 +2982,103 @@ class ContainerStorageTests(unittest.TestCase):
                        '-v old:/app/storage/cache', '--mount=type=volume,src=old,dst=/app/storage/cache/phpstan',
                        '--tmpfs /app/storage/cache/phpstan'):
             case=cmd.replace('--rm','--rm '+option)
-            self.assertEqual(self.storage.docker_command(case),case)
+            self.assertEqual(self.rewrite(case),case)
         for case in ('echo '+cmd,cmd.replace('--rm',''),cmd.replace('docker run','docker --context remote run')):
-            self.assertEqual(self.storage.docker_command(case),case)
+            self.assertEqual(self.rewrite(case),case)
         for path in ('../../escape','cache/../../phpstan','src','tmp/$(touch x)','cache/other',
                      '/tmp/phpstan','cache/phpstan\n    tmpDir: tmp/phpstan'):
             self.config.write_text('parameters:\n    tmpDir: '+path+'\n')
-            self.assertEqual(self.storage.docker_command(cmd),cmd)
+            self.assertEqual(self.rewrite(cmd),cmd)
+
+    def test_framework_cache_reuse_and_version_isolation(self):
+        self.config.unlink()
+        (self.root/'package.json').write_text('{"scripts":{"build":"next build"}}')
+        cmd = 'docker run --rm -v "' + self.root.as_posix() + ':/app" -w /app example/dev:1 '
+        for payload, target in (('npm run build','.next/cache'), ('npx vite build','node_modules/.vite'),
+                ('pnpm exec turbo run test','.turbo/cache'), ('python -m pytest -q','.pytest_cache'),
+                ('sh -ec "uv run ruff check ."','.ruff_cache'), ('mypy src','.mypy_cache')):
+            with self.subTest(payload=payload):
+                first = self.rewrite(cmd + payload)
+                self.assertIn(',dst=/app/' + target + ',volume-nocopy,volume-label=',first)
+                self.assertEqual(self.rewrite(cmd + payload),first)
+                self.assertEqual(self.rewrite(first),first)
+                self.assertFalse((self.root/target).exists())
+        key = lambda s: self.rewrite(s).split('src=')[1].split(',')[0]
+        before = key(cmd + 'npm run build')
+        self.assertEqual(before,key(cmd + 'next build'))
+        (self.root/'pnpm-lock.yaml').write_text('next: 16')
+        self.assertNotEqual(key(cmd + 'next build'),before)
+        self.assertNotEqual(key(cmd + 'next build'),key(cmd.replace('dev:1','dev:2') + 'next build'))
+        py = key(cmd + 'pytest')
+        (self.root/'requirements.txt').write_text('pytest==8.2.1')
+        self.assertNotEqual(key(cmd + 'pytest'),py)
+
+    def test_framework_overrides_do_not_get_shadowed(self):
+        self.config.unlink()
+        (self.root/'package.json').write_text('{"scripts":{"build":"npm ci && next build"}}')
+        cmd = 'docker run --rm -v "' + self.root.as_posix() + ':/app" -w /app example/dev '
+        (self.root/'pyproject.toml').write_text('[tool.ruff]\ncache-dir="custom"')
+        (self.root/'next.config.ts').write_text('export default {distDir:"output"}')
+        for payload in ('next build','npm run build','ruff check','mypy --cache-dir out','echo pytest',
+                        'pytest -o cache_dir=foo','sh -c "cd sub && pytest"', 'mytool pytest'):
+            self.assertNotIn('volume-label=',self.rewrite(cmd + payload))
+        for option in ('--user 1000', '-e PYTEST_ADDOPTS', '--mount=type=volume,src=custom,dst=/app/.pytest_cache',
+                       '-v old:/app/.pytest_cache/x', '-v old:/app/./.pytest_cache'):
+            self.assertNotIn('volume-label=',self.rewrite(cmd.replace('--rm','--rm '+option) + 'pytest'))
+        self.assertNotIn('volume-label=',self.rewrite(cmd.replace(':/app"',':/app:ro"') + 'pytest'))
+        self.assertNotIn('volume-label=',self.rewrite(cmd.replace(' -w /app','') + 'pytest'))
+        self.assertNotIn('volume-label=',self.rewrite(cmd.replace('--rm','--rm -v deps:/app/node_modules') + 'vite'))
+        with patch.dict(os.environ, DOCKER_HOST='tcp://remote'):
+            self.assertNotIn('volume-label=',self.rewrite(cmd + 'pytest'))
+        self.assertFalse((self.state/'framework-caches').exists())
+
+    def test_cache_cleanup_requires_age_receipt_label_and_no_references(self):
+        storage = self.storage
+        registry = self.state/'framework-caches'
+        self.rewrite(self.run_php)
+        path, = registry.glob('*.use')
+        name, token = storage.receipt(path)
+        info = {'Name':name,'Driver':'local','Labels':{storage.CACHE_LABEL:token}}
+        removed = []
+        def dc(*args, timeout):
+            if args[:2] == ('volume','ls'):
+                return name + '\ncheck-phpstan-legacy'
+            if args[:2] == ('volume','inspect'):
+                self.assertEqual(args[-1],name)
+                return json.dumps(info)
+            if args[0] == 'ps':
+                self.assertEqual(args,('ps','-aq','--filter','volume='+name))
+                return use()
+            self.assertEqual(args,('volume','rm',name))
+            removed.append(name)
+            return name
+        self.assertEqual(storage.prune_caches(self.state,None),0)
+        expire = lambda: os.utime(path,(1,1))
+        expire()
+        use = lambda: 'stopped-container'
+        self.assertEqual(storage.prune_caches(self.state,dc),0)
+        self.assertGreater(path.stat().st_mtime,1)
+        expire()
+        use = lambda: ''
+        for extra in ({'Labels':{}},{'Labels':{storage.CACHE_LABEL:'wrong'}},{'Driver':'other'},
+                      {'Options':{'device':'outside'}},{'Name':'other'}):
+            with patch.dict(info,extra):
+                self.assertEqual(storage.prune_caches(self.state,dc),0)
+        def use():
+            self.rewrite(self.run_php)
+            return ''
+        self.assertEqual(storage.prune_caches(self.state,dc),0)
+        self.assertEqual(removed,[])
+        use = lambda: ''
+        expire()
+        self.assertEqual(storage.prune_caches(self.state,dc),1)
+        self.assertFalse(path.exists())
+        self.assertEqual(removed,[name])
+        self.rewrite(self.run_php)
+        self.assertNotEqual(storage.receipt(path)[0],name)
+        expire()
+        self.assertEqual(storage.prune_caches(self.state,lambda *a,**kw:''),0)
+        self.assertFalse(path.exists())
 
     def test_custom_cache_and_scratch_overrides(self):
         import local_slots

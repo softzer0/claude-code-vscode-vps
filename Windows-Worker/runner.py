@@ -1263,6 +1263,14 @@ def housekeeping(active,folders=None):
     out.unlink()
   except (KeyError,ValueError,OSError):pass
 
+ if os.name=='nt' and (state/'framework-caches').is_dir():
+  import check_storage
+  try:
+   count=check_storage.prune_caches(state,dc)
+   if count:log('expired framework caches removed: '+str(count))
+  except (OSError,ValueError,sp.SubprocessError):
+   log('framework cache cleanup deferred')
+
 # A real flush of the working filesystem, for registered test fixtures that
 # shell out to bare sync. Never install this into the shared dependency layer.
 SCOPED_SYNC = """set -e
@@ -1768,7 +1776,7 @@ def publish_status(snapshot,stem='status'):
    time.sleep(.02*(attempt+1))
 
 def serve(launch_id=None,held=None):
- import msvcrt,local_slots,wsl_cache,scout_setup
+ import msvcrt,local_slots,wsl_cache,scout_setup,shell_cleanup
  reclaim=wsl_cache.Reclaimer(state,run,mem,log)
  f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
@@ -1807,7 +1815,8 @@ def serve(launch_id=None,held=None):
  (state/STOP_MARKER).unlink(missing_ok=True)
  log('worker started pid='+str(os.getpid()))
  # Keep slow Docker removal retries off the dispatcher.
- sweep=None
+ sweep=cleanup=None
+ nextcleanup=0
  with job_executor() as pool, cf.ThreadPoolExecutor(max_workers=1) as janitor, ListenerMonitor() as monitor, local_slots.ShellHistory(state,shell_containers,resolve_anonymous) as history:
   if held is not None:held.close()  # ShellHistory has reopened the active tickets.
   reload_marker=state/('reload-'+launch_id) if launch_id else None
@@ -1857,6 +1866,13 @@ def serve(launch_id=None,held=None):
      lastcleanup=time.monotonic()
      candidates=frozenset(p for p in state.iterdir() if p.name not in live)
      sweep=janitor.submit(housekeeping,tuple(live),candidates)
+    if cleanup is not None and cleanup.done():
+     if cleanup.exception():log('local Docker cleanup sweep failed')
+     cleanup=None
+    if cleanup is None and time.monotonic()>=nextcleanup:
+     nextcleanup=time.monotonic()+10
+     if (state/'shell-cleanup').is_dir():
+      cleanup=janitor.submit(shell_cleanup.sweep,state,dc,local_slots.shell_finished,log)
     monitor.phase('native tickets')
     plan.native,pending=local_slots.tickets(state,time.time(),history)
     busy=len(live)+len(plan.native)

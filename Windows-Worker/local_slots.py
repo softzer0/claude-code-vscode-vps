@@ -56,7 +56,7 @@ HEAVY=re.compile(r'(?i)(?:^|[\s;/|&(])(?:'
     r'(?:pnpm|npm|yarn|bun|composer)(?:\.cmd)?\s+[^;|&\n]*?\b(?:test|check|typecheck|build|lint|ci|install|tsc|vitest|jest|turbo)\b'
     r'|(?:npx\s+)?(?:vitest|jest|turbo|tsc|tsgo|vue-tsc|phpunit|pest|pytest|playwright|esbuild|webpack|gradle|mvn|eslint)(?:\.cmd)?\b'
     r'|(?:python[0-9.]*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|node\s+--test|(?:cargo|go|dotnet|bun|deno)\s+(?:build|test)|(?:vite|astro|next)\s+build)\b'
-    r'|(?:docker|podman)(?:\.exe)?\s+(?:--context\s+\S+\s+)?(?:compose\s+(?:[^;&|\n]*?\s+)?(?:build|up|run)|buildx?\b|run\b|exec\s+[^;\n]*\b(?:test|tsc|typecheck|phpunit|pytest|vitest|check|jest|build)\b))')
+    r'|(?:docker|podman)(?:\.exe)?\s+(?:--context[= ]\S+\s+)?(?:compose\s+(?:[^;&|\n]*?\s+)?(?:build|up|run)|buildx?\b|(?:container\s+)?run\b|exec\s+[^;\n]*\b(?:test|tsc|typecheck|phpunit|pytest|vitest|check|jest|build)\b))')
 READER=re.compile(r'(?i)^(?:git\s+(?:show|status|diff|grep|log|commit)|gh\s+(?:issue|pr)\s+(?:comment|view)|rg|grep|cat|echo|printf|ls|head|tail|select-string|get-content|write-output)\b')
 
 
@@ -244,6 +244,67 @@ def disposable(command):
     return docker_target(args,profile=True)
 
 
+def wrapped_run(body):
+    """Recognize a single literal Bash run with simple host-side reporting.
+
+    A quoted sh -c payload is just one argument. Do not expand variables,
+    follow redirects, run commands, or give one container's limit to a pipeline.
+    """
+    # Only the restricted, non-expanding shell grammar below can qualify.
+    # Keep ambiguous quoting, substitutions and redirects on the exact-only path.
+    tokens=re.compile(r"""'[^']*'|"[^"$\x60\\]*"|[^'"$\\\x60\n\r<>*?~#(){}]+""")
+    pos=0
+    while pos<len(body):
+        match=tokens.match(body,pos)
+        if not match:return None
+        pos=match.end()
+    lexer=shlex.shlex(body,posix=True,punctuation_chars=True)
+    lexer.whitespace_split=True
+    lexer.commenters=''
+    parts=[[]]
+    try:
+        for word in lexer:
+            if word in (';','&&','|'):
+                if not parts[-1]:return None
+                parts.append([])
+            elif re.fullmatch(r'[();<>|&]+',word):return None
+            else:parts[-1].append(word)
+    except ValueError:return None
+    run=None
+    for args in parts:
+        if not args:return None
+        if args[0]=='cd' and len(args)==2 and not run:continue
+        if args[0] in ('wc','cat','head','tail','grep'):continue
+        if args[:3]==['docker','image','ls'] and run:continue
+        if args[0]=='MSYS_NO_PATHCONV=1':args=args[1:]
+        if run or not args or args[0] not in ('docker','docker.exe'):return None
+        run=docker_target(args[1:],profile=True)
+        if not run:return None
+    return run
+
+
+def docker_scope(command,tool):
+    """Separate local workload identity from per-container RAM attribution."""
+    body=re.sub(r'\A(?:\s*#\s*queue-(?:priority|size):[^\n]*\n)*','',command).strip()
+    if not EXTERNAL.search(body):return None,None
+    direct=disposable(body)
+    if direct:return 'direct',direct
+    if re.search(r'(?i)\b(?:ssh|wsl|podman|kubectl|nerdctl|DOCKER_HOST|DOCKER_CONTEXT)\b'
+                 r'|(?:^|\s)(?:-H|--host|--context)(?:[=\s]|$)',body):return None,None
+    if tool=='Bash':
+        run=wrapped_run(body)
+        if run:return 'wrapped',run
+    # BuildKit and composed workflows can consume daemon RAM which is not
+    # visible in a single container. A matching digest permits a size hint,
+    # never a learned discount from just the CLI or one service.
+    operations=re.findall(r'(?i)(?:^|[\s;&|])docker(?:\.exe)?\s+(buildx?|compose|run|exec)\b',body)
+    operations=[op.lower() for op in operations]
+    if operations in (['build'],['buildx']):return 'build',None
+    if len(operations)>1 or 'compose' in operations or ('run' in operations and container_key(body)=='-'):
+        return 'compound',None
+    return None,None
+
+
 def command_shape(cwd,command):
     # Resolve one literal cd. Complex shell scripts retain exact matching.
     text=without_reporting(command)
@@ -289,12 +350,16 @@ def fingerprint(event,command):
     while lines and re.match(r'#\s*queue-(?:priority|size):',lines[0].strip()):lines=lines[1:]
     if not event.get('cwd'):return '-'
     body='\n'.join(lines).strip()
-    if EXTERNAL.search(body):
-        run=disposable(body)
-        if run:
+    if EXTERNAL.search(re.sub(r'(?i)\.docker\.(?=(?:test|spec)\.)','.',body)):
+        scope_kind,run=docker_scope(body,event['tool_name'])
+        if scope_kind=='direct':
             scope=worktree_scope(event['cwd'])
             location=scope[:2] if scope else os.path.normcase(os.path.normpath(event['cwd']))
             key=['docker-run-v1',location,event['tool_name'],run[0]]
+            return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+        if scope_kind:
+            # Include every argument, host-side operation and input redirect.
+            key=['docker-shell-v1',scope_kind,os.path.normcase(os.path.normpath(event['cwd'])),event['tool_name'],body]
             return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
         if container_key(command)=='-':return '-'
     shape=command_shape(event['cwd'],body)
@@ -353,6 +418,9 @@ def load_peaks(state):
 
 
 def forecast(info,history):
+    if info.get('dockerScope'):
+        # No trustworthy per-job accounting for this whole command.
+        return _forecast(info,{})
     cost,hits=_forecast(info,history)
     limit=info.get('dockerLimitMiB')
     # Only a literal single-container command supplies this bound. Allow
@@ -656,6 +724,7 @@ class ShellHistory:
         with self.lock:jobs=list(self.jobs.values())
         for job in jobs:
             info=job['info']
+            if info.get('dockerScope'):continue
             clients=info.get('clients',{})
             owner=next(iter(clients)) if len(clients)==1 and all(clients.values()) else None
             if job.get('lookup')==owner:continue
@@ -780,7 +849,7 @@ class ShellHistory:
             try:(self.state/'slots'/(key+'.sample')).unlink(missing_ok=True)
             except OSError:pass
             # A listener handover may miss an interim peak or container.
-            if job.get('inherited') or job.get('missed') or info.get('unmeasured'):continue
+            if job.get('inherited') or job.get('missed') or info.get('unmeasured') or info.get('dockerScope'):continue
             if not PROFILE.fullmatch(info.get('profile','')):continue
             if 'dockerLimitMiB' in info:
                 if (not job.get('ambiguous') and job.get('singleClient') and job.get('measuredId')
@@ -828,7 +897,7 @@ class ShellHistory:
                     if not info['vmMiB']:cost=max(cost,COSTS[info['size']])
                 elif job['info'].get('external') or job['info'].get('unmeasured'):cost=max(cost,COSTS[info['size']])
                 cost=max(cost,job['peak'])
-                info['sampled']=not (job['info'].get('unmeasured') or job['info'].get('external')
+                info['sampled']=not (info.get('dockerScope') or job['info'].get('unmeasured') or job['info'].get('external')
                                      or job['info'].get('container'))
         return cost
 
@@ -839,6 +908,7 @@ def ticket_options(event,command):
     rank=label=hint=None
     for line in command.splitlines():
         line=line.strip()
+        if re.fullmatch(r'#\s*queue-docker:\s*(disposable|keep)',line):continue
         if not re.match(r'#\s*queue-(?:priority|size):',line):break
         match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',line,re.ASCII)
         size=re.fullmatch(r'#\s*queue-size:\s*(small|normal|large)',line)
@@ -857,18 +927,28 @@ def hook(event):
     inputs=event.get('tool_input') or {}
     command=inputs.get('command','')
     size=classify(command)
+    import check_storage,shell_cleanup
+    if not size and shell_cleanup.policy(command)=='disposable':size='regular'
     if not size:return
     # The permission system still sees the original command. No allow rule,
     # shell payload, working directory or environment crosses the worker boundary.
     args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait-width',size]
-    try:options=ticket_options(event,command)
+    try:
+        options=ticket_options(event,command)
+        adjusted=check_storage.docker_command(command,BUILD_ENV,state=STATE)
+        adjusted,lease=shell_cleanup.mark(adjusted)
     except ValueError as exc:
         return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(exc)}}
-    args+=options+[container_key(command)]
+    kind,run=docker_scope(command,tool)
+    opaque=kind in ('build','compound')
+    args+=options+['-' if opaque else container_key(command)]
     family=family_key(event,command)
-    run=disposable(command)
-    if run and run[1]<=65536:args.extend([family,str(run[1])])
+    if opaque:args.extend(['-',kind])
+    elif run and run[1]<=65536:args.extend([family,str(run[1])])
     elif family!='-':args.append(family)
+    if lease:
+        # A separate flag leaves the positional protocol for pre-upgrade waiters intact.
+        args.insert(6,'--cleanup='+lease)
     # Only the validated digit crosses back to the shell. Capture the parent
     # before command substitution so the ticket belongs to the actual shell.
     keys=('TURBO_CONCURRENCY','npm_config_workspace_concurrency','GOMAXPROCS',
@@ -890,8 +970,6 @@ def hook(event):
             prefix+='export '+' '.join(k+'='+shlex.quote(v) for k,v in BUILD_ENV.items())+'\n'
         else:
             prefix+=''.join("$env:"+k+"='"+v.replace("'","''")+"'\n" for k,v in BUILD_ENV.items())
-    import check_storage
-    adjusted=check_storage.docker_command(command,BUILD_ENV)
     return {'hookSpecificOutput':{'hookEventName':'PreToolUse',
             'updatedInput':dict(inputs,command=prefix+adjusted),
             'additionalContext':'This command waits for a shared Windows worker slot. Use the background option for long checks. A wait is not a pass.'}}
@@ -944,6 +1022,14 @@ def _sample(pid,measure=True):
 
 def birth(pid):
     return _sample(pid,False)[0]
+
+
+def shell_finished(pid,opened):
+    current=birth(pid)
+    if current is not None:return current!=opened
+    # An access error is not proof of exit. Confirm absence independently.
+    children,_=_children()
+    return bool(children) and not any(pid in group for group in children.values())
 
 
 def _children(external=None,names=None):
@@ -1069,7 +1155,7 @@ def grant(pending,free,history=None):
     return False
 
 
-def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-'):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-',lease=None):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -1090,7 +1176,10 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
           'waiter':os.getpid(),'started':birth(os.getpid())}
     if PROFILE.fullmatch(container):data['container']=container
     elif PROFILE.fullmatch(family) and PROFILE.fullmatch(profile):data['family']=family
-    if re.fullmatch('0|[1-9][0-9]{0,4}',docker_limit) and int(docker_limit)<=65536:
+    if docker_limit in ('build','compound'):
+        data.pop('container',None)
+        data['dockerScope']=docker_limit
+    elif re.fullmatch('0|[1-9][0-9]{0,4}',docker_limit) and int(docker_limit)<=65536:
         data['dockerLimitMiB']=int(docker_limit)
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
@@ -1099,6 +1188,9 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
     tmp.rename(path)
     try:
         await_grant(path,STATE/'status.json')
+        if lease:
+            import shell_cleanup
+            shell_cleanup.register(STATE,lease,pid,opened)
         try:
             snapshot=json.loads((STATE/'status.json').read_bytes())
             if 0<=time.time()-snapshot['time']<=10 and snapshot.get('taskParallelism')==2:return 2
@@ -1172,7 +1264,12 @@ def queue_guidance(folder,enable):
           "For a self-contained disposable Node test bundle prefer `python \""+
           (ROOT/'check_storage.py').as_posix()+"\" node FILE.mjs` (no host mounts, dependencies or network). "
           "Use the native runner for Windows, network, sibling file or installed dependency requirements. "
-          "Keep native scratch in the worker temp directory. Avoid overriding TEMP or TMP with worktree paths.")
+          "Keep native scratch in the worker temp directory. Avoid overriding TEMP or TMP with worktree paths. "
+          "Use foreground docker run --rm for disposable tests. For temporary Docker fixtures use one Bash or PowerShell "
+          "call starting with '# queue-docker: disposable'. Use plain literal docker network create, docker volume create, "
+          "docker build -t queue-tmp-NAME, docker run and the test in that same call. Use unique names. "
+          "Those resources are removed when the shell exits. Never include persistent services or shared data. "
+          "Use '# queue-docker: keep' to retain test containers for debugging.")
     if before.count(start)!=before.count(end) or before.count(start)>1 or before.find(end)<before.find(start):
         raise ValueError('Ambiguous queue guidance section')
     nl=b'\r\n' if b'\r\n' in before else b'\n'
@@ -1216,13 +1313,15 @@ def configure(home,enable):
 
 if __name__=='__main__':
     mode=sys.argv[1]
+    sys.path.insert(0,str(ROOT))
     if mode in ('wait','wait-width'):
-        if len(sys.argv) in (7,9,10,11,12):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1])
+        lease=sys.argv.pop(2)[10:] if len(sys.argv)>2 and sys.argv[2].startswith('--cleanup=') else None
+        if len(sys.argv) in (7,9,10,11,12):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1],lease=lease)
+        elif lease:sys.exit('Invalid Docker cleanup ticket')
         else:width=wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
         if mode=='wait-width':print(width)
     elif mode=='hook':
         # Isolated Python excludes even the directory of this trusted script.
-        sys.path.insert(0,str(ROOT))
         result=hook(json.load(sys.stdin.buffer))
         if result:print(json.dumps(result))
     elif mode in ('enable','disable'):configure(Path.home(),mode=='enable')
