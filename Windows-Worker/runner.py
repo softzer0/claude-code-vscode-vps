@@ -72,7 +72,14 @@ def dockmem():
  return int(x)//1024
 RAM_TARGET=1024
 AGE_SECONDS=600
+RESERVE_SECONDS=3*AGE_SECONDS
 BACKFILL_COOLDOWN=90
+
+def reservation_time(row):
+ # Priority 100 earns a protected turn at 30 minutes, priority 0 at 60.
+ # Absolute deadlines prevent a fresh stream of fast jobs from leapfrogging.
+ rank,stamp,_,_=row
+ return stamp+RESERVE_SECONDS+(100-rank)*RESERVE_SECONDS/100
 
 LIGHT_MIB=2304
 
@@ -372,7 +379,10 @@ def estimate(profile,suite,history=()):
  # The coordinator collapses per-file arguments to one key per runtime.
  # Let the first clean targeted measurement inform the next related file.
  targeted=suite.startswith('run-') and '_' in suite and not cfg.get('fixtures')
- if passed==len(samples)==1 and (suite in ('test','check','typecheck','build') or targeted) and kind!='fullstack':
+ # Preserve a measured typecheck's first reduction across partial runs.
+ # A partial run may still raise the padded peak, never lower it.
+ first=passed==1 and (len(samples)==1 or suite=='typecheck')
+ if first and (suite in ('test','check','typecheck','build') or targeted) and kind!='fullstack':
   floor=max(384,(initial*3+3)//4)
  # Fixture runs can miss short-lived containers. Never discount on idle samples.
  if suite.startswith('docker-') or (suite.startswith('run-') and cfg.get('fixtures')):
@@ -524,52 +534,162 @@ def reprioritize(key,value):
  print(key,'priority='+str(rank))
 
 
-def queue_rows():
- import local_slots
- history=local_slots.load_peaks(state)
+def queue_rows(live=False,snapshot=None):
+ # Linux workers use only managed jobs and have no Windows slot module.
+ samples={row['pid']:row for row in (snapshot or {}).get('nativeReadings',[])
+          if isinstance(row,dict) and type(row.get('pid')) is int} if live else {}
+ sources=[] if live else [(state,'*.request')]
+ if (state/'slots').is_dir() and (base/'local_slots.py').is_file():
+  import local_slots
+  history=local_slots.load_peaks(state)
+  sources.append((state/'slots','*.live' if live else '*.wait'))
  rows=[]
- for folder,pattern in [(state,'*.request'),(state/'slots','*.wait')]:
+ for folder,pattern in sources:
   if folder.resolve()!=folder:continue
   for path in folder.glob(pattern):
    if not re.fullmatch('[a-f0-9]{16}|[a-f0-9]{32}',path.stem):continue
    try:
     info,rank=ticket_info(path)
-    label=info.get('label','shell') if path.suffix=='.wait' else info['project']
+    label=info['project'] if path.suffix=='.request' else info.get('label','shell')
+    if live and os.name=='nt' and local_slots.birth(info['pid'])!=info['birth']:continue
     details=[label,info.get('suite',info.get('size','-')),info.get('commit','-')[:10],
              'session='+info.get('sourceSession','-')]
-    if path.suffix=='.wait' and info.get('size') in local_slots.COSTS:
+    if path.suffix!='.request' and info.get('size') in local_slots.COSTS:
      cost,hits=local_slots.forecast(info,history)
+     # A shell can run successive commands. Ignore readings from before
+     # this ticket existed, even when its shell PID is unchanged.
+     reading=samples.get(info.get('pid'))
+     if reading and snapshot['time']>=path.stat().st_mtime:
+      if type(reading.get('estimateMiB')) is int and reading['estimateMiB']>0:
+       cost=reading['estimateMiB']
+      if type(reading.get('usedMiB')) is int and reading['usedMiB']>0:
+       details.append('usedMiB='+str(reading['usedMiB']))
      details+=['estimateMiB='+str(cost),'successes='+str(hits)]
     elif path.suffix=='.request' and valid(info):
      details.append('estimateMiB='+str(MemoryPlan().predict(info)))
     details.append('hint='+info.get('sizeHint','normal'))
     safe=' '.join(re.sub(r'[^a-zA-Z0-9_.=-]','_',s)[:72] for s in details)
     rows.append((-rank,path.stat().st_mtime,path.stem,safe))
-   except (OSError,ValueError,TypeError,KeyError):continue
+   except (OSError,ValueError,TypeError,KeyError,OverflowError):continue
  return sorted(rows)
 
 
+def queue_hosts():
+ if os.name=='nt':
+  path=base/'hosts.json'
+  hosts=json.loads(path.read_bytes())['hosts'] if path.exists() else []
+ else:
+  hosts=[h for cfg in projects.values() for h in cfg.get('workerHosts',[])]
+ if type(hosts)!=list or any(not isinstance(h,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]*',h) for h in hosts):
+  raise ValueError('Invalid worker host configuration')
+ return sorted(set(hosts)-{'local'})
+
+
+def local_report(known):
+ # Read existing tickets without invoking the listener's grant/cleanup paths.
+ try:
+  snap=json.loads((state/'status.json').read_bytes())
+  age=int(time.time()-snap['time'])
+  if not 0<=age<=90:raise ValueError()
+ except (OSError,KeyError,ValueError,TypeError):
+  snap={}
+ hold=snap.get('queueHold') or ('awaiting dispatch' if snap else 'listener status unavailable or stale')
+ summary='listener status unavailable or stale'
+ if snap:
+  fields=[f'last-seen={age}s']
+  try:
+   key=(state/'worker-id').read_text().strip()
+   if re.fullmatch('[a-f0-9]{16}',key):
+    platform='windows' if os.name=='nt' else 'macos' if sys.platform=='darwin' else 'linux'
+    fields.insert(0,'worker='+platform+'-'+key)
+  except (OSError,ValueError):pass
+  for field in ('availableMiB','dispatchBudgetMiB','smallestWaitingMiB','recentCpuPercent','reservedMiB'):
+   if snap.get(field) is not None:fields.append(field+'='+str(snap[field]))
+  if snap.get('queueHold'):fields.append('hold='+hold)
+  summary=' '.join(fields)
+ running=[]
+ waiting=[]
+ for neg,stamp,key,details in queue_rows():
+  elapsed=max(0,int(time.time()-stamp))
+  waiting.append([key,f'priority={-neg} {details} wait={elapsed}s hold={hold}'])
+ for neg,stamp,key,details in queue_rows(live=True,snapshot=snap):
+  running.append([key,f'priority={-neg} {details} ticketAge={max(0,int(time.time()-stamp))}s'])
+ jobs={j['id']:j for j in snap.get('jobs',[])}
+ for key in snap.get('active',[]):
+  if key in known or not re.fullmatch('[a-f0-9]{16}',key):continue
+  j=jobs.get(key,{})
+  detail=' '.join([j.get('project','-'),j.get('suite','-'),'worker=local'])
+  if j.get('host'):detail+=' origin='+j['host']
+  try:
+   progress=json.loads((state/key/'progress.json').read_bytes())
+   detail+=f" stage={progress['stage']} elapsed={progress['elapsed']}s quiet={progress['quiet']}s"
+  except (OSError,ValueError,KeyError,TypeError):pass
+  running.append([key,detail])
+ # A ticket may have moved from waiting to running during the read.
+ active={key for key,_ in running}
+ return dict(running=running,waiting=[row for row in waiting if row[0] not in active],
+             workers=[summary],stale=not snap)
+
+
+def show_queue(host=None):
+ hosts=[] if host=='local' else queue_hosts()
+ if host and host!='local':
+  if host not in hosts:raise SystemExit('Unknown worker host.')
+  hosts=[host]
+ reports={}
+ if hosts:
+  with cf.ThreadPoolExecutor(max_workers=min(8,len(hosts))) as pool:
+   reports=dict(zip(hosts,pool.map(lambda h:peer.queue_report(sys.modules[__name__],h),hosts)))
+ if host in (None,'local'):
+  # The coordinator owns the row for a leased job. Worker totals include
+  # other queues, so never add their advertised counters to visible jobs.
+  known={key for report in reports.values() for kind in ('running','waiting') for key,_ in report.get(kind,[])}
+  reports={'local':local_report(known),**reports}
+ # A worker may be visible through several SSH hosts. Prefer a direct
+ # ticket, then the most recent running observation, then a waiting one.
+ known={peer.reference(key) for report in reports.values() for kind in ('running','waiting')
+        for key,_ in report.get(kind,[])}
+ own=None
+ if 'local' in reports:
+  try:own=(state/'worker-id').read_text().strip()
+  except (OSError,ValueError):pass
+ observed={}
+ for origin,report in reports.items():
+  for ref,kind,worker,age,detail in report.get('activity',[]):
+   if ref in known or worker.split('-')[-1]==own:continue
+   item=(kind!='running',age,worker,origin,kind,detail)
+   if ref not in observed or item<observed[ref]:observed[ref]=item
+ for ref,(_,age,worker,origin,kind,detail) in observed.items():
+  reports[origin][kind].append([ref,f'worker={worker} {detail} last-seen={age}s'])
+ counts={kind:sum(len(report.get(kind,[])) for report in reports.values()) for kind in ('running','waiting')}
+ partial=any('error' in report or report.get('stale') for report in reports.values())
+ print('Queue'+(' (partial)' if partial else ''),'running='+str(counts['running']),'waiting='+str(counts['waiting']))
+ for kind in counts:
+  for origin,report in reports.items():
+   for key,detail in report.get(kind,[]):print(key,kind,'source='+origin,detail)
+ for origin,report in reports.items():
+  if 'error' in report:print(origin,'unavailable:',report['error'])
+  else:
+   for line in report['workers']:print(origin,line)
+
+
 def manage_queue(action,args):
+ if action=='queue':
+  if not args:return show_queue()
+  if len(args)==2 and args[0]=='--host':return show_queue(args[1])
+  raise SystemExit('Expected queue [--host ALIAS].')
  if '--host' in args:
   i=args.index('--host')
   if i+2!=len(args):raise SystemExit('Expected one registered SSH alias.')
   host=args[i+1];args=args[:i]
-  if host=='local' or host not in json.loads((base/'hosts.json').read_bytes())['hosts']:
+  if host not in queue_hosts():
    raise SystemExit('Unknown worker host.')
-  if action=='priority':
-   if len(args)!=2 or not re.fullmatch('[a-f0-9]{16}',args[0]):raise SystemExit('Expected a remote job ID and priority.')
-   parse_priority(args[1])
-  elif args:raise SystemExit('Unexpected queue arguments.')
+  if len(args)!=2 or not re.fullmatch('[a-f0-9]{16}',args[0]):raise SystemExit('Expected a remote job ID and priority.')
+  parse_priority(args[1])
   print(get(ssh(host,action,*args),timeout=15))
- elif action=='priority':
+ else:
   if len(args)!=2:raise SystemExit('Use priority JOBID NUMBER.')
   reprioritize(*args)
- else:
-  if args:raise SystemExit('Unexpected queue arguments.')
-  rows=queue_rows()
-  for neg,stamp,key,details in rows:
-   print(key,'priority='+str(-neg),details,'wait='+str(max(0,int(time.time()-stamp)))+'s')
-  if not rows:print('Queue empty.')
 
 
 class MemoryPlan:
@@ -580,6 +700,9 @@ class MemoryPlan:
   self.policy=policy
   self.sampled=-100;self.samples={};self.wait=None
   self.offers={};self.floor=0
+  self.reserved=None
+  self.host_available=None
+  self.local_waiting=0
   self.peerLimits={}
   self.focusedPeers=set()
   self.postgres_busy=False
@@ -686,9 +809,11 @@ class MemoryPlan:
    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(recent[-6:]));os.replace(tmp,path)
   except (OSError,ValueError,KeyError):pass
  def start(self,j,name):
-  return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,
+  return dict(id=j['id'],project=j['project'],suite=j['suite'],name=name,host=j.get('host','local'),
+              priority=j.get('priority',50),claimed=int(time.time()),
               estimate=self.predict(j),used=0,peak=0,readings=0,sizeHint=j.get('sizeHint','normal'))
  def running(self,active,unknown,host=None):
+  active=self.active_report=list(active)
   now=time.monotonic()
   self.native_samples=[]
   self.native_readings=[]
@@ -860,6 +985,12 @@ class MemoryPlan:
    else:free=min(free,cost-1)
   return free
 
+ def poll_floor(self,host,choice,budget):
+  if not choice:return 0
+  rank,_,target,cost=choice
+  if self.reserved and (host!=target or cost>budget):return 101
+  return rank+int(host!=target or cost>budget)
+
  def choose(self,pending,queue,busy,free,now,hosts=(),engine_ready=True,*,base=None,gate=None,history=None):
   # One order across shell tickets, local archives and current SSH offers.
   self.backfill=False
@@ -867,6 +998,8 @@ class MemoryPlan:
   self._choice_time=now
   self._choice_busy=busy
   self.backfill_budget=free
+  self.reserved=None
+  self.local_waiting=len(pending)+len(queue)
   self.dispatch_budget=free
   self.selected_confidence=1.
   self.base_budget=base
@@ -882,11 +1015,14 @@ class MemoryPlan:
           len(self.blockers)+1==busy and self.blockers<self.occupants and
           now>=self.backfill_after-BACKFILL_COOLDOWN+self.policy.window)
   options=[]
+  self.local_report=[]
   self.postgres_waiting=0
-  if not engine_ready:queue,hosts=(),()
+  if not engine_ready:hosts=()
   for stamp,path,cost in pending:
    try:info,rank=ticket_info(path)
    except (OSError,ValueError,TypeError,AttributeError):continue
+   self.local_report.append((path.stem,info.get('label','shell'),info.get('size','regular'),rank,
+                             stamp,cost,bool(info.get('postgres'))))
    if self.postgres_busy and info.get('postgres'):
     self.postgres_waiting+=1
     continue
@@ -896,11 +1032,15 @@ class MemoryPlan:
    try:
     job,rank=ticket_info(path)
     if not valid(job) or job.get('host')!='local':continue
-    if self.postgres_busy and peer.postgres(projects[job['project']],job['suite']):
+    database=peer.postgres(projects[job['project']],job['suite'])
+    stamp,cost=path.stat().st_mtime,self.predict(job)
+    self.local_report.append((path.stem,job['project'],job['suite'],rank,stamp,cost,database))
+    if not engine_ready:continue
+    if self.postgres_busy and database:
      self.postgres_waiting+=1
      continue
     tickets[path]=job
-    options.append((rank,path.stat().st_mtime,path,self.predict(job)))
+    options.append((rank,stamp,path,cost))
    except (OSError,ValueError,TypeError,AttributeError):continue
   for host in hosts:
    at,offers=self.offers.get(host,(0,()))
@@ -908,7 +1048,7 @@ class MemoryPlan:
     for rank,cost,age in offers:
      options.append((rank,at-age,host,cost))
   protected=None
-  self.options=sorted(options,key=lambda row:(-row[0],row[1],str(row[2])))
+  self.options=sorted(options,key=lambda row:(min(now,reservation_time(row)),-row[0],row[1],str(row[2])))
   for row in self.options:
    rank,stamp,target,cost=row
    allowed=free
@@ -919,6 +1059,14 @@ class MemoryPlan:
     else:
      score=self.confidence(tickets[target],history if target.suffix=='.wait' else None)
      allowed=min(free,self.flexible(base,gate,score))
+   # Drain to the earliest overdue request. At idle skip a request that
+   # cannot fit even alone, so an oversized check cannot freeze the queue.
+   if now>=reservation_time(row) and (busy or cost<=allowed):
+    self.reserved=row
+    self.selected_confidence=score
+    self.dispatch_budget=allowed
+    self.backfill_budget=allowed
+    return row
    if cost<=allowed:
     if not protected:
      self.selected_confidence=score
@@ -943,7 +1091,8 @@ class MemoryPlan:
  def local_candidate(self,queue,free):
   # Recheck the selected request against a fresh memory sample.
   for path in queue:
-   job=json.loads(path.read_text())
+   job,rank=ticket_info(path)
+   job['priority']=rank
    if not valid(job) or job.get('host')!='local':raise ValueError('Invalid local request')
    if self.predict(job)<=free:return path,job
   return None,None
@@ -1905,6 +2054,7 @@ def serve(launch_id=None,held=None,*,on_demand=False):
     monitor.phase('Docker memory stats')
     plan.refresh(active.values())
     ram=mem()
+    plan.host_available=ram
     monitor.phase('Docker CPU update')
     cpu.refresh(active.values(),ram,busy-len(active),engine.cores() or 1)
     monitor.phase('capacity calculation')
@@ -1940,7 +2090,9 @@ def serve(launch_id=None,held=None,*,on_demand=False):
      elif not choice or cost>budget:hold='CPU or memory headroom' if budget<free else 'waiting for memory'
      elif isinstance(target,str):hold='next SSH poll'
     if hold and hold!='next SSH poll':snapshot['slotTarget']=busy
+    plan.queue_hold=hold
     snapshot.update(postgresBusy=plan.postgres_busy,postgresWaiting=plan.postgres_waiting,
+                    reservedMiB=plan.reserved[3] if plan.reserved else None,
                     queueHold=hold,nextEstimateMiB=cost if choice else None,
                     dispatchBudgetMiB=budget,baseBudgetMiB=base_budget,growthAllowanceMiB=budget-base_budget,lendableMiB=plan.lendable,
                     smallestWaitingMiB=min((row[3] for row in plan.options),default=None),concurrencyLimit=admission.ceiling,startSpacingSeconds=admission.delay,
@@ -1992,7 +2144,7 @@ def serve(launch_id=None,held=None,*,on_demand=False):
      try:
       # A poll renews leases even when capacity is reserved. The coordinator
       # can claim newly arrived work only if it outranks our current choice.
-      plan.floor=rank+(1 if target is not None and (target!=h or cost>budget) else 0)
+      plan.floor=plan.poll_floor(h,choice,budget)
       claim=ready and plan.floor<=100
       status='ready' if claim else ('preview' if stage_busy() else 'busy')
       if claim and free<128:status='memory'
@@ -2001,7 +2153,7 @@ def serve(launch_id=None,held=None,*,on_demand=False):
       monitor.phase('SSH poll')
       # Leave one discovery slot for new work that has not been offered yet.
       slots=max(1,target_slots,busy+int(status=='ready'))
-      offer=plan.offer_budget(h,base_budget,admission,plan.backfill_budget) if claim else free
+      offer=plan.offer_budget(h,base_budget,admission,plan.backfill_budget) if claim else budget
       j=peer.poll(sys.modules[__name__],h,'windows',status,busy,slots,offer,renew,plan=plan)
       if plan.offers.get(h,(0,()))[1]:
        nextpoll[h]=time.time()+(max(3,admission.delay) if limit is None or busy<limit else 12)

@@ -93,12 +93,22 @@ if cmd in ('queue','priority'):
    save(j)
    show(j)
   else:
-   if len(sys.argv)!=2:stop('Use local-check queue.')
-   waiting=[j for j in jobs() if j['status']=='queued']
-   for j in sorted(waiting,key=worker_pool.order):
-    print(j['id'],'priority='+str(j.get('priority',50)),j['project'],j['suite'],j['commit'][:10],
-          'size='+j.get('sizeHint','normal'),'session='+j.get('sourceSession','-'),'wait='+str(max(0,int(time.time()-j['created'])))+'s')
-   if not waiting:print('Queue empty.')
+   if sys.argv[2:] not in ([],['json']):stop('Use local-check queue [json].')
+   snapshot=worker_pool.queue_snapshot(base,jobs())
+ if cmd=='queue':
+  if sys.argv[2:]:print(json.dumps(snapshot))
+  else:
+   activity=snapshot['activity']
+   running=len(snapshot['running'])
+   waiting=len(snapshot['waiting'])
+   extra=sum(row[1]=='running' for row in activity)
+   print('Queue','running='+str(running+extra),'waiting='+str(waiting+len(activity)-extra),
+         'vpsRunning='+str(running),'vpsWaiting='+str(waiting))
+   for kind in ('running','waiting'):
+    for key,detail in snapshot[kind]:print(key,kind,detail)
+    for ref,status,worker,seen,detail in activity:
+     if status==kind:print(ref,kind,'via='+worker,detail,'last-seen='+str(seen)+'s')
+   print('\n'.join(snapshot['workers']) or 'No matching worker has checked in yet.')
  sys.exit(0)
 fail_fast=cmd in ('test','check') and '--fail-fast' in sys.argv[2:]
 if fail_fast:sys.argv.remove('--fail-fast')

@@ -49,7 +49,29 @@ Windows and standalone Linux workers learn from their own managed container peak
 
 ## Inspect and recover
 
-Use `local-check workers` on the queue host to see the machine ID, state, occupied slots, estimated spare capacity and last contact. `local-check status JOBID` includes the assigned worker or compatible candidates. A worker silent for more than two minutes appears offline. Remaining capacity is an estimate and depends on other workloads.
+Run `Worker.ps1 Queue` on Windows or `python3 ~/.local/share/claude-worker/runner.py queue` on Linux for one view of the local worker and its registered SSH queues. The command reads each host in parallel on demand. Use `-SshAlias` on Windows or `--host` on Linux followed by a registered alias to focus on one queue, or `local` to skip SSH. A partial report names unavailable hosts. Update their queue scripts if they predate combined reporting.
+
+Each visible job is counted once, even when both a worker and its coordinator report it. The worker reports below the jobs include overlapping counts. Avoid adding those counts to the totals. Look at `hold` and compare `estimateMiB` with the dispatch budget when a job is waiting.
+
+On a development host, `local-check queue` includes jobs on that host and individual checks reported by its workers. Rows starting with `view-` are read-only observations. Their references cannot cancel, reprioritize or inspect the logs of another machine's jobs. Use the originating machine for those operations. `local-check workers` shows the worker summaries and `local-check status JOBID` explains a job submitted on this host.
+
+Windows and Linux send reports on normal outbound SSH polls. They include local jobs and directly observed eligible work from other registered queues. A report can show the task label or folder basename, check category, priority, age, estimated and measured memory, and the reason for waiting. Treat labels as visible to connected hosts. Use non-sensitive names. Command text, full paths, session IDs, control IDs and credentials are excluded from these reports. A label that fails the short-name filter appears as `private`.
+
+Reports can lag by a poll. `last-seen` shows their age. A worker silent for more than two minutes appears offline and its individual observations disappear. Up to 256 observations fit in each worker report, subject to the existing message size limit. `omitted` indicates trimmed rows. Earlier workers supply only aggregate counts.
+
+| Field | Meaning |
+|---|---|
+| `vpsWaiting` | Jobs queued on this SSH host |
+| `vpsRunning` | Jobs with an active lease on this SSH host |
+| `localWaiting` | Waiting shells and managed requests on that worker |
+| `otherWaiting` | Recent eligible offers from other SSH hosts visible to that worker |
+| `running` | Checks running across the worker |
+| `hostAvailableMiB` | Physical RAM available on Windows or Linux at the last poll |
+| `dispatchBudgetMiB` | Estimated capacity for a new check after growth and scheduling limits |
+| `estimateMiB` | Memory estimate for the requested job |
+| `reservedMiB` | Estimate of an overdue check with the next turn |
+
+Counts from other machines reveal no commands or project names. Multiple workers can see the same offers, so read each report separately. A waiting job can have enough physical RAM and still be waiting for its turn, CPU headroom or memory for running jobs to grow.
 
 - The coordinator renews each pool claim for five minutes. An expired claim can be taken by another eligible machine. Lease checks prevent late reports from overwriting a newer result. A connection partition can still cause repeated execution, so use checks without external side effects.
 - The worker saves results before transmission and retries pending reports on later polls. A matching saved receipt can be replayed on the same machine. Automatic test placement on the development host uses its own separate resource checks.

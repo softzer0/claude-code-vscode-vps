@@ -33,6 +33,10 @@ ENV = ['CI=1', 'HOME=/tmp/runner', 'GIT_TERMINAL_PROMPT=0',
        'TURBO_TELEMETRY_DISABLED=1', 'npm_config_audit=false', 'npm_config_fund=false',
        'npm_config_update_notifier=false', 'PYTHONNOUSERSITE=1', 'PIP_DISABLE_PIP_VERSION_CHECK=1']
 NODE_PATH = 'PATH=/tmp/tools/bin:/usr/local/bin:/usr/bin:/bin'
+# Official BusyBox 1.37.0-musl multi-platform index. The default glibc
+# variant needs a newer libc than the Debian Bookworm Node images provide.
+BUSYBOX_IMAGE = 'docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d'
+BUSYBOX_LABEL = 'dev.claude.busybox'
 
 
 class Unsupported(ValueError):
@@ -332,7 +336,7 @@ def lock(path, job):
         yield
 
 
-def inspect(r, ref, expected=None):
+def inspect(r, ref, expected=None, metadata=None):
     try:
         info = json.loads(r.dc('image','inspect',ref,timeout=30))[0]
     except subprocess.CalledProcessError as err:
@@ -345,6 +349,8 @@ def inspect(r, ref, expected=None):
     labels=info.get('Config',{}).get('Labels') or info.get('Labels') or {}
     if expected and labels.get('dev.claude.dependencies')!=expected:
         raise Unsupported('Unexpected dependency image label. Check the local worker cache.')
+    if metadata is not None:
+        metadata.update(labels)
     return ident
 
 
@@ -470,22 +476,52 @@ def save_resolution(path,body):
             os.unlink(tmp.name)
 
 
+def install_busybox(r, name):
+    # The engine chooses the native architecture. Transfer only the binary,
+    # with no shared mounts, daemon socket or host-side executable.
+    binary=r.run(r.docker+['run','--rm','--pull=missing','--network=none',
+                 '--user=1000:1000','--cap-drop=ALL','--security-opt=no-new-privileges',
+                 '--memory=64m','--pids-limit=24','--entrypoint=/bin/busybox',
+                 BUSYBOX_IMAGE,'cat','/bin/busybox'],
+                 stdout=subprocess.PIPE,check=True,timeout=210).stdout
+    if not binary.startswith(b'\x7fELF') or len(binary)>8*1024*1024:
+        raise Unsupported('Invalid BusyBox binary from the pinned worker image.')
+    r.dc('exec','-i',name,'sh','-ec',
+         'mkdir -p /tmp/tools/bin; cd /tmp/tools/bin; '
+         'file=$(mktemp); cat > "$file"; chmod 755 "$file"; mv -T "$file" busybox; '
+         'test "$(command -v busybox)" = /tmp/tools/bin/busybox; busybox sh -c true',
+         input=binary,timeout=30)
+
+
 def dependency_image(job,r,plan,base,key):
     tag='localhost/claude-check-deps:'+key
-    cached=inspect(r,tag,key)
+    labels={}
+    cached=inspect(r,tag,key,labels)
+    node=plan.language=='node'
     job.cache='hit' if cached else 'preparing'
-    if not cached:
-        name=start(job,r,plan,base,True,key)
+    if not cached or (node and labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE):
+        # Under the project lock, upgrade an owned cache in place from its
+        # immutable image ID. Existing containers keep running the old image.
+        install=not cached and bool(plan.install)
+        name=start(job,r,plan,cached or base,install,key)
         try:
-            upload_inputs(job,r,name,plan)
-            job.cmd(name,'dependencies',plan.install,timeout=1500)
+            if install:
+                upload_inputs(job,r,name,plan)
+                job.cmd(name,'dependencies',plan.install,timeout=1500)
+            changes=[]
+            if node:
+                job.stage='dependencies'
+                job.progress(0,0)
+                install_busybox(r,name)
+                changes=['--change','LABEL '+BUSYBOX_LABEL+'='+BUSYBOX_IMAGE]
             job.stage='save-image'
             job.progress(0,0)
-            r.dc('commit',name,tag,timeout=210)
+            r.dc('commit',*changes,name,tag,timeout=210)
         finally:
             r.dc('rm','-f','-v',name,timeout=45)
-        cached=inspect(r,tag,key)
-        if not cached:
+        labels.clear()
+        cached=inspect(r,tag,key,labels)
+        if not cached or (node and labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE):
             raise Unsupported('Could not verify the prepared image.')
         job.cache='created'
     return cached
@@ -509,7 +545,7 @@ def prepare(job,r,plan):
             base=inspect(r,ref)
             if not base:
                 raise Unsupported('Base image unavailable. Check the worker registry connection.')
-        if not plan.install:
+        if not plan.install and plan.language!='node':
             job.cache='base'
             return start(job,r,plan,base,False,cache_key(plan,base,project))
         prepared=plan

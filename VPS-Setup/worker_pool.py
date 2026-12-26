@@ -7,6 +7,35 @@ OFFLINE=120
 PEER=re.compile(r'(?:windows|linux|macos)-[a-f0-9]{16}')
 STATES={'ready','busy','memory','preview','engine','starting','storage'}
 SUITES={'test','check','lint','build','typecheck','js','php','incident','layout','docker-auto'}
+HOLDS={'all slots occupied','sustained CPU load','start spacing','waiting for CPU samples',
+       'CPU spike','waiting for memory','preview startup','Docker unavailable','waiting for PostgreSQL',
+       'older job priority','CPU or memory headroom','next SSH poll','higher priority work','dispatch order'}
+
+def reference(key):
+    return 'view-'+hashlib.sha256(('queue:'+key).encode()).hexdigest()[:16]
+
+def public_label(value):
+    if (not isinstance(value,str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}',value)
+            or re.search(r'(?i)token|secret|password|credential|api[-_]?key|^sk[-_]|^gh[pousr]_|^github_pat_|^AKIA|[a-z0-9]{24}',value)):
+        return 'private'
+    return value
+
+def activity_rows(raw):
+    # Telemetry must never affect a lease. Copy only checked display fields,
+    # ignoring optional data from an incompatible or malformed sender.
+    if type(raw) is not list or len(raw)>256:return
+    for row in raw:
+        if type(row) is not list or len(row)!=9:continue
+        ref,kind,label,suite,rank,age,cost,used,hold=row
+        if (not isinstance(ref,str) or not re.fullmatch('view-[a-f0-9]{16}',ref)
+                or kind not in ('running','waiting') or type(suite) is not str
+                or suite not in SUITES|{'light','regular','large','docker','custom'}
+                or type(rank) is not int or not 0<=rank<=100 or type(age) is not int or not 0<=age<=31536000
+                or type(cost) is not int or not 0<=cost<=16777216 or type(hold) is not str
+                or (used is not None and (type(used) is not int or not 0<=used<=16777216))
+                or (hold and hold not in HOLDS)):continue
+        yield [ref,kind,public_label(label),suite,rank,age,cost,used,hold]
+
 def require(ok):
     if not ok:raise ValueError('Invalid worker advertisement')
 
@@ -16,6 +45,14 @@ def validate(data,projects):
         require(type(data[k]) is int and 0<=data[k]<=limit)
     require(1<=data['slots'] and isinstance(data['projects'],dict) and len(data['projects'])<=256)
     result={k:data[k] for k in ('worker','state','busy','slots','free')}
+    if isinstance(data.get('hold'),str) and data['hold'] in HOLDS:
+        result['hold']=data['hold']
+    result['activity']=list(activity_rows(data.get('activity')))
+    if type(data.get('omitted')) is int and 0<data['omitted']<=16777216:result['omitted']=data['omitted']
+    for k in ('hostAvailableMiB','localWaiting','otherWaiting','reservedMiB'):
+        if k in data:
+            require(type(data[k]) is int and 0<=data[k]<=16777216)
+            result[k]=data[k]
     result['failFast']=data.get('failFast') is True
     result['projects']={}
     result['sizes']={}
@@ -78,8 +115,13 @@ def poll(base,data,projects,jobs,save,now=None):
     candidate=None
     low=False
     offers=[]
+    details=[]
     floor=data.get('minPriority',0)
     require(type(floor) is int and 0<=floor<=101)
+    selection=data.get('selection')
+    if selection is not None:
+        require(type(selection) is list and len(selection)==2 and all(type(n) is int for n in selection)
+                and 0<=selection[0]<=100 and 128<=selection[1]<=65536)
     for j in sorted(pending,key=order):
         if j['status']=='running':
             if j.get('worker')==worker and j.get('lease') and renew.get(j['id'])==j['lease']:
@@ -91,13 +133,18 @@ def poll(base,data,projects,jobs,save,now=None):
         cost=permits(peer,j)
         if not cost:continue
         rank=j.get('priority',50)
-        if not candidate and peer['state']=='ready' and peer['busy']<peer['slots'] and rank>=floor:
+        if (not candidate and peer['state']=='ready' and peer['busy']<peer['slots'] and rank>=floor
+                and (selection is None or selection==[rank,cost])):
             if peer['free']>=cost:
                 candidate=j
                 continue
             low=True
-        # Exchange scheduling hints only, without project, session or job identifiers.
-        offers.append([rank,cost,max(0,now-j.get('created',now))])
+        age=max(0,now-j.get('created',now))
+        offers.append([rank,cost,age])
+        # A separate display channel never participates in ordering or leasing.
+        if data.get('wantActivity') is True and len(details)<256:
+            suite=j['suite'] if j['suite'] in SUITES else 'docker' if j['suite'].startswith('docker-') else 'custom'
+            details.append([reference(j['id']),public_label(j['project']),suite,rank,age,cost])
     if low and not candidate:peer['state']='memory'
     if candidate:
         candidate.pop('progress',None)
@@ -113,6 +160,18 @@ def poll(base,data,projects,jobs,save,now=None):
     require(directory.resolve()==directory)
     directory.mkdir(mode=0o700,exist_ok=True)
     path=directory/worker
+    # An older listener can still be draining during a rolling upgrade.
+    # Keep a recent independent observation until the first native report.
+    # An explicit empty list clears the display immediately.
+    if 'activity' in data:
+        peer['activityAt']=now
+    elif path.is_file() and not path.is_symlink():
+        try:
+            previous=json.loads(path.read_text())
+            if 0<=now-previous['activityAt']<30:
+                peer['activityAt']=previous['activityAt']
+                peer['activity']=list(activity_rows(previous.get('activity')))
+        except (OSError,KeyError,ValueError,TypeError):pass
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(peer))
     os.replace(tmp,path)
@@ -121,8 +180,10 @@ def poll(base,data,projects,jobs,save,now=None):
         ticket={k:candidate[k] for k in ('id','project','suite','commit','lease','worker','failFast') if k in candidate}
         if data.get('testIndex') is True:ticket['testIndex']=True
         if data.get('sizeHints') is True:ticket['sizeHint']=candidate.get('sizeHint','normal')
+        if data.get('wantActivity') is True:ticket['priority']=candidate.get('priority',50)
     if data.get('wantOffers') is True:
         reply={'ticket':ticket,'offers':offers[:20]}
+        if data.get('wantActivity') is True:reply['queueDetails']=details
         if data.get('wantSlotLimit') is True:reply['slotLimit']=SLOT_LIMIT
         if data.get('wantFocusedHints') is True:reply['focusedHints']=True
         return reply
@@ -248,18 +309,99 @@ def node_lock(base,authorize,source,out):
             shutil.copyfileobj(f,out,65536)
 
 
-def describe(base,job=None):
-    now=int(time.time())
+def reports(base,now):
     directory=base/'workers'
-    rows=[]
     for f in sorted(directory.glob('*')):
         if not PEER.fullmatch(f.name) or f.is_symlink():continue
         try:
             d=json.loads(f.read_text())
             age=max(0,now-d['at'])
-            if job and not permits(d,job):continue
             state='offline' if age>OFFLINE else d['state']
-            if job and state=='ready' and permits(d,job)>d['free']:state='memory'
-            rows.append(f"{f.name} {state} slots={d['busy']}/{d['slots']} spare={d['free']}MiB last-seen={age}s")
+            if state not in STATES|{'offline'} or not all(type(d[k]) is int for k in ('busy','free','slots')):continue
+            yield f.name,state,age,d
         except (KeyError,OSError,ValueError,TypeError):continue
+
+def worker_lines(peers,job=None):
+    rows=[]
+    for name,state,age,d in peers:
+        if job and not permits(d,job):continue
+        if job and state=='ready' and permits(d,job)>d['free']:state='memory'
+        fields=[f"{name} {state}",f"running={d['busy']}",f"dispatchBudgetMiB={d['free']}"]
+        for key in ('hostAvailableMiB','localWaiting','otherWaiting','reservedMiB'):
+            if key in d:fields.append(f"{key}={d[key]}")
+        if job:fields.append(f"estimateMiB={permits(d,job)}")
+        if state!='offline' and d.get('hold'):fields.append('hold='+d['hold'])
+        if state!='offline' and d.get('omitted'):fields.append('omitted='+str(d['omitted']))
+        rows.append(' '.join(fields+[f"last-seen={age}s"]))
+    return rows
+
+def describe(base,job=None):
+    rows=worker_lines(reports(base,int(time.time())),job)
     return '\n'.join(rows) or 'No matching worker has checked in yet.'
+
+def waiting_reason(job,peers,now):
+    if job.get('delay',0)>now:return 'retry in '+str(int(job['delay']-now))+'s'
+    # Report the best eligible worker. A full or offline peer cannot explain
+    # a delay if a second worker can claim this job on its next poll.
+    choices=[]
+    for name,state,age,d in peers:
+        cost=permits(d,job)
+        if not cost:
+            suite=job['suite'].split('_')[0]+'_file' if '_' in job['suite'] else job['suite']
+            if suite not in d.get('deferred',{}).get(job['project'],[]):continue
+        if state=='offline':reason='offline'
+        elif not cost:reason='waiting for PostgreSQL'
+        elif state in ('engine','storage','preview','starting'):reason=state
+        elif d.get('hold') not in (None,'next SSH poll','waiting for memory'):reason=d['hold']
+        elif cost>d['free']:reason=f"memory {d['free']}/{cost} MiB available"
+        elif state=='ready' and d['busy']<d['slots']:reason='next poll'
+        elif d.get('reservedMiB'):reason='older job priority'
+        else:reason=d.get('hold') or ('all slots occupied' if d['busy']>=d['slots'] else state)
+        choices.append((reason!='next poll',state=='offline',-d['free'],name,reason,cost))
+    if not choices:return 'no compatible worker' if peers else 'no worker reports'
+    _,_,_,name,reason,cost=min(choices)
+    return reason+' worker='+name+(' estimateMiB='+str(cost) if cost else '')
+
+def shared_activity(peers,known):
+    # If multiple workers see the same eligible request, show a single
+    # observation. A current lease wins over a prior waiting report.
+    selected={}
+    for name,state,seen,d in peers:
+        if state=='offline':continue
+        seen+=max(0,d['at']-d.get('activityAt',d['at']))
+        if seen>OFFLINE:continue
+        for ref,kind,label,suite,rank,age,cost,used,hold in activity_rows(d.get('activity')):
+            if ref in known:continue
+            fields=[label,suite,'priority='+str(rank),'estimateMiB='+str(cost)]
+            if kind=='waiting':
+                fields.extend(['wait='+str(age+seen)+'s','hold='+(hold or 'dispatch order')])
+            else:
+                fields.append('age='+str(age+seen)+'s')
+                if used is not None:fields.append('usedMiB='+str(used))
+            row=(kind!='running',seen,name,kind,' '.join(fields))
+            if ref not in selected or row<selected[ref]:selected[ref]=row
+    return [[ref,kind,name,seen,detail] for ref,(_,seen,name,kind,detail) in selected.items()]
+
+def queue_snapshot(base,jobs):
+    # Only display fields cross the SSH boundary. Never serialize an entire
+    # ticket, its lease, a worktree path, a command or a result excerpt.
+    now=int(time.time())
+    peers=list(reports(base,now))
+    result=dict(version=1,running=[],waiting=[],workers=worker_lines(peers),
+                activity=shared_activity(peers,{reference(j['id']) for j in jobs}))
+    for j in sorted((x for x in jobs if x['status'] in ('running','queued')),key=order):
+        fields=[j['project'],j['suite'],j['commit'][:10],'priority='+str(j.get('priority',50)),
+                'size='+j.get('sizeHint','normal'),'session='+j.get('sourceSession','-')]
+        if j['status']=='running' and j.get('expires',now+1)>now:
+            fields.append('worker='+j.get('worker',j.get('route','unknown')))
+            p=j.get('progress')
+            if p:
+                fields.extend(['stage='+p['stage'],f"elapsed={p['elapsed']}s",f"quiet={p['quiet']}s"])
+                if now-p['time']>240:fields.append(f"last-update={now-p['time']}s")
+            result['running'].append([j['id'],' '.join(fields)])
+        else:
+            reason=waiting_reason(j,peers,now)
+            if j['status']=='running':reason='expired lease, awaiting reclaim. '+reason
+            fields.extend(['wait='+str(max(0,now-int(j['created'])))+'s','hold='+reason])
+            result['waiting'].append([j['id'],' '.join(fields)])
+    return result

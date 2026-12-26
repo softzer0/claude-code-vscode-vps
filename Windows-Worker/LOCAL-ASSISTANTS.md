@@ -45,7 +45,7 @@ $w = '<WORKER_DIR>'
 & "$w\Worker.ps1" List
 ~~~
 
-`Queue` shows waiting requests. `Status` shows running work, the listener heartbeat and `queueHold`. A job leaving the waiting list may just have started. A stale heartbeat alone should not stop you from submitting one intended local check. The slot helper and `Worker.ps1 Submit` support [on-demand recovery](README.md#on-demand-listener-recovery). Respect a deliberate stop. If recovery fails, report it and keep any saved request ID. Avoid tight polling and duplicate submissions.
+`Queue` shows running and waiting jobs on this worker and all registered SSH hosts. Check `source`, `hold` and the job ID before submitting more work. A partial report means some jobs could be missing. Use `Queue -SshAlias local` for an offline view of this worker. `Status` provides the detailed listener heartbeat and scheduling measurements. A stale heartbeat alone should not stop you from submitting one intended local check. The slot helper and `Worker.ps1 Submit` support [on-demand recovery](README.md#on-demand-listener-recovery). Respect a deliberate stop. If recovery fails, report it and keep any saved request ID. Avoid tight polling and duplicate submissions.
 
 ## Pick one route
 

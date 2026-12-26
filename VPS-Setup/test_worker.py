@@ -1439,6 +1439,41 @@ class Worker(unittest.TestCase):
         self.assertEqual(choose(['extra'],120,5400),5120)
         self.assertFalse(plan.backfill)
 
+    def test_overdue_turn_blocks_new_work_until_it_can_start(self):
+        plan=runner.MemoryPlan()
+        hosts=['a','b']
+        path=self.root/('a'*32+'.wait')
+        path.write_text('{"priority":100}')
+        pending=[(4999,path,768)]
+        plan.offers={'a':(5000,[[80,4608,3000],[80,2432,30]]),'b':(5000,[[95,768,60]])}
+        short=plan.choose(pending,[],3,2800,5000,hosts)
+        self.assertEqual(short,plan.reserved)
+        self.assertEqual(short[2:4],('a',4608))
+        self.assertEqual(plan.poll_floor('a',short,2800),101)
+        self.assertEqual(plan.poll_floor('b',short,2800),101)
+        self.assertFalse(plan.backfill)
+        eligible=plan.choose(pending,[],1,4800,5001,hosts)
+        self.assertEqual(plan.poll_floor('a',eligible,4800),80)
+        self.assertEqual(plan.poll_floor('b',eligible,4800),101)
+        # An impossible request cannot stop a completely idle worker.
+        self.assertEqual(plan.choose(pending,[],0,2800,5002,hosts)[2],path)
+        self.assertIsNone(plan.reserved)
+        # An older local shell gets the same protection as an SSH check.
+        self.assertEqual(plan.choose([(1,path,4096)],[],1,2000,5003,hosts)[2],path)
+        self.assertEqual(plan.local_waiting,1)
+        self.assertEqual(plan.poll_floor('a',plan.reserved,2000),101)
+
+    def test_typecheck_estimates_keep_complete_peak_after_short_failure(self):
+        cfg={'profile':'monorepo'}
+        samples=[[1934,True],[1002,False]]
+        self.assertEqual(runner.estimate(cfg,'typecheck',samples),3072)
+        self.assertEqual(runner.estimate(cfg,'typecheck',samples[:1]),3072)
+        self.assertEqual(runner.estimate(cfg,'typecheck',samples[1:]),4096)
+        self.assertEqual(runner.estimate(dict(cfg,jobMiB=4096),'typecheck',samples),3072)
+        self.assertEqual(runner.estimate(cfg,'typecheck',samples+[[3975,True]]),4864)
+        self.assertGreaterEqual(runner.estimate(cfg,'typecheck',samples+[[3400,False]]),4080)
+        self.assertEqual(runner.estimate(cfg,'check',samples),4096)
+
     def test_cross_host_backfill_keeps_oldest_priority(self):
         plan=runner.MemoryPlan()
         hosts=['one','two']
@@ -2247,6 +2282,72 @@ wait('done')"""
             self.assertEqual(plan.choose(pending,[],0,3000,1000)[2],db)
             self.assertIn('run-db',peer.projects_for(runner,'dev','linux',plan)['demo']['suites'])
 
+    def test_queue_unifies_all_sources_without_double_counting_leases(self):
+        key=self.job['id']
+        snap=dict(time=runner.time.time(),active=[key,'1'*16],queueHold='sustained CPU load',
+                  dispatchBudgetMiB=0,availableMiB=5000,jobs=[self.job])
+        (self.root/'status.json').write_text(json.dumps(snap))
+        (self.root/('2'*16+'.request')).write_text(json.dumps(dict(self.job,priority=75)))
+        data=dict(version=1,running=[[key,'demo check worker=linux-abc stage=unit']],
+                  waiting=[['3'*16,'demo lint hold=memory']],workers=['linux-abc running=9'])
+        second=dict(version=1,running=[],waiting=[['4'*16,'demo test hold=engine']],workers=[])
+        def fetch(argv,timeout):
+            self.assertEqual(argv[-3:],['~/.local/bin/local-check','queue','json'])
+            return json.dumps(data if argv[-4]=='one' else second)
+        out=io.StringIO()
+        with patch.object(runner,'queue_hosts',return_value=['one','two']),patch.object(runner,'get',fetch), \
+             contextlib.redirect_stdout(out):
+            runner.manage_queue('queue',[])
+        text=out.getvalue()
+        self.assertIn('Queue running=2 waiting=3',text)
+        self.assertEqual(text.count(key),1)
+        self.assertIn('running source=one demo check',text)
+        self.assertIn('waiting source=two demo test hold=engine',text)
+        self.assertIn('waiting source=local priority=75',text)
+        self.assertIn('hold=sustained CPU load',text)
+
+    def test_queue_offline_and_malformed_peers_do_not_hide_work(self):
+        (self.root/'status.json').write_text(json.dumps(dict(time=1,active=['a'*16])))
+        def fetch(argv,timeout):
+            if argv[-4]=='one':raise subprocess.TimeoutExpired('ssh',timeout)
+            return json.dumps(dict(version=1,running=[],waiting=[['b'*16,'\x1b[31munsafe']],workers=[]))
+        with patch.object(runner,'queue_hosts',return_value=['one','two']),patch.object(runner,'get',fetch):
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):runner.manage_queue('queue',[])
+            self.assertIn('Queue (partial) running=0 waiting=0',out.getvalue())
+            self.assertIn('SSH timeout',out.getvalue())
+            self.assertIn('invalid',out.getvalue())
+            self.assertIn('stale',out.getvalue())
+            self.assertNotIn('unsafe',out.getvalue())
+            self.assertRaises(SystemExit,runner.manage_queue,'queue',['--host','unregistered'])
+            with patch.object(runner,'get',side_effect=AssertionError),contextlib.redirect_stdout(io.StringIO()):
+                runner.manage_queue('queue',['--host','local'])
+
+    def test_live_slot_view_is_read_only(self):
+        import local_slots
+        folder=self.root/'slots'
+        folder.mkdir()
+        ticket=folder/('7'*32+'.live')
+        ticket.write_text(json.dumps(dict(size='regular',label='active-shell',birth=5,pid=23,priority=80)))
+        with patch.object(local_slots,'birth',return_value=5):
+            view=runner.local_report(set())
+        self.assertIn('active-shell',view['running'][0][1])
+        self.assertEqual(view['waiting'],[])
+        self.assertTrue(ticket.is_file())
+        status=self.root/'status.json'
+        snap=dict(time=ticket.stat().st_mtime,nativeReadings=[dict(pid=23,estimateMiB=735,usedMiB=351)])
+        with patch.object(local_slots,'birth',return_value=5):
+            status.write_text(json.dumps(snap))
+            detail=runner.local_report(set())['running'][0][1]
+            self.assertIn('estimateMiB=735',detail)
+            self.assertIn('usedMiB=351',detail)
+            snap['time']-=1
+            status.write_text(json.dumps(snap))
+            fallback=runner.local_report(set())['running'][0][1]
+            self.assertIn('estimateMiB=',fallback)
+            self.assertNotIn('estimateMiB=735',fallback)
+            self.assertNotIn('usedMiB=',fallback)
+
     def test_native_priority_labels_and_reorder(self):
         import local_slots as slots
         for tool in ('Bash','PowerShell'):
@@ -2527,6 +2628,11 @@ wait('done')"""
             self.assertTrue(slots.grant(pending,3072))
             active,pending=slots.tickets(self.root,runner.time.time())
             self.assertEqual(active,[json.loads(item.with_suffix('.live').read_text())])
+            history=types.SimpleNamespace(estimate=lambda *args:3072)
+            measured,_=slots.tickets(self.root,runner.time.time(),history)
+            self.assertEqual(measured[0]['ticketKey'],item.stem)
+            self.assertEqual(measured[0]['ticketTime'],item.with_suffix('.live').stat().st_mtime)
+            self.assertNotIn('ticketKey',item.with_suffix('.live').read_text())
             self.assertEqual(pending,[])
             plan=runner.MemoryPlan()
             before=plan.capacity(5200,[])
@@ -2785,6 +2891,26 @@ class PoolTests(unittest.TestCase):
     def poll(self,now=100,**kwargs):
         return self.w.poll(self.base,dict(self.data,**kwargs),self.projects,lambda:[self.job],lambda j:None,now)
 
+    def test_queue_explains_capacity_offline_and_next_poll(self):
+        self.job.update(created=10,lease='never-shared')
+        def reason(now=110):
+            with patch.object(self.w.time,'time',return_value=now):
+                view=self.w.queue_snapshot(self.base,[self.job])
+            self.assertNotIn('never-shared',json.dumps(view))
+            return view['waiting'][0][1]
+        self.assertIn('no worker reports',reason())
+        self.poll(free=512)
+        self.assertIn('memory 512/1024 MiB',reason())
+        self.poll(state='busy',hold='sustained CPU load')
+        self.assertIn('sustained CPU load',reason())
+        self.poll(worker='linux-'+'b'*16,minPriority=101)
+        self.assertIn('next poll',reason())
+        self.assertIn('offline',reason(500))
+        self.job.update(status='running',expires=105)
+        self.assertIn('expired lease',reason())
+        self.job.update(status='queued',delay=120)
+        self.assertIn('retry in 10s',reason())
+
     def cached_lock(self,key,used,size=100,scope=None):
         scope=scope or self.w.lock_scope(('demo','examples/project'))
         path=self.base/'node-locks'/scope/key
@@ -2854,6 +2980,117 @@ class PoolTests(unittest.TestCase):
     def test_lock_sweep_failure_does_not_block_a_claim(self):
         with patch.object(self.w,'prune_node_locks',side_effect=OSError('cache unavailable')):
             self.assertEqual(self.poll()['id'],self.job['id'])
+
+    def test_queue_counts_budget_and_reserved_lease(self):
+        old=dict(self.job,created=10,priority=80)
+        newer=dict(self.job,created=20,id='b'*16,priority=100,suite='lint')
+        self.data['projects']['demo']['suites']['lint']=512
+        data=dict(self.data,localWaiting=10,otherWaiting=2,hostAvailableMiB=5100,
+                  free=800,reservedMiB=1024,selection=[80,1024])
+        def poll():
+            return self.w.poll(self.base,data,self.projects,lambda:[newer,old],lambda j:None,100)
+        self.assertIsNone(poll())
+        summary=self.w.describe(self.base,old)
+        for field in ('hostAvailableMiB=5100','dispatchBudgetMiB=800','estimateMiB=1024',
+                      'localWaiting=10','otherWaiting=2','reservedMiB=1024','running=0'):
+            self.assertIn(field,summary)
+        self.assertNotIn('spare=',summary)
+        self.assertNotIn('slots=',summary)
+        self.assertNotIn('never-shared',summary)
+        data['free']=1300
+        self.assertEqual(poll()['id'],old['id'])
+        self.assertEqual(newer['status'],'queued')
+        for invalid in (dict(localWaiting=-1),dict(hostAvailableMiB=True),dict(selection=[80,'123'])):
+            self.assertRaises(ValueError,self.poll,**invalid)
+
+    def test_both_workers_share_forecast_and_counts(self):
+        import peer
+        plan=runner.MemoryPlan()
+        cfg={'demo':dict(slug='examples/project',profile='monorepo',jobMiB=4096,workerHosts=['dev'])}
+        with patch.object(runner,'projects',cfg),patch.object(runner,'state',self.base), \
+                patch.object(runner,'get',return_value='{"ticket":null,"offers":[]}') as rpc:
+            j=dict(project='demo',suite='typecheck')
+            plan.history(j).write_text('[[1934,true],[1002,false]]')
+            plan.host_available=5120
+            plan.local_waiting=10
+            plan.offers={'other':(runner.time.time(),[[80,4608,3000]])}
+            plan.reserved=(80,0,'dev',3072)
+            for kind in ('windows','linux'):
+                peer.poll(runner,'dev',kind,'ready',1,2,3300,{},plan=plan)
+                wire=json.loads(rpc.call_args.kwargs['input'])
+                ad=self.w.validate(wire,cfg)
+                self.assertEqual(ad['localWaiting'],10)
+                self.assertEqual(ad['otherWaiting'],1)
+                self.assertEqual(ad['hostAvailableMiB'],5120)
+                self.assertEqual(ad['free'],3300)
+                self.assertEqual(ad['projects']['demo']['typecheck'],3072)
+                self.assertEqual(wire['selection'],[80,3072])
+                self.assertNotIn('other',wire)
+
+    def test_activity_round_trip_on_both_workers(self):
+        import peer
+        now=int(runner.time.time())
+        plan=runner.MemoryPlan()
+        plan.native=[dict(ticketKey='a'*32,ticketTime=now-25,label='unit-client',size='regular',priority=90,
+                          sourceSession='never-shared',command='do not send',pid=20444)]
+        plan.native_readings=[dict(estimateMiB=1856,usedMiB=1201)]
+        plan.local_report=[('b'*32,'PR-123','large',70,now-20,4096,False),
+                           ('c'*32,'sk-test-secret','regular',55,now-10,1200,True)]
+        plan.dispatch_budget=900
+        plan.postgres_busy=True
+        plan.queue_hold='waiting for memory'
+        plan.active_report=[dict(self.job,host='dev',estimate=2048),
+                            dict(self.job,id='d'*16,host='elsewhere',estimate=1280)]
+        cfg={'demo':dict(slug='examples/project',profile='npm',jobMiB=4096,workerHosts=['dev'])}
+        with patch.object(runner,'projects',cfg),patch.object(runner,'state',self.base), \
+                patch.object(runner,'get',return_value='{"ticket":null,"offers":[]}') as rpc:
+            for kind in ('windows','linux'):
+                peer.poll(runner,'dev',kind,'busy',2,2,900,{},plan=plan)
+                wire=json.loads(rpc.call_args.kwargs['input'])
+                self.assertEqual(len(wire['activity']),4)
+                self.w.poll(self.base,wire,cfg,lambda:[],lambda j:self.fail('claim'),now)
+        report=self.w.queue_snapshot(self.base,[])
+        self.assertEqual(len(report['activity']),4)
+        for item in ('unit-client','priority=90','usedMiB=1201','PR-123','waiting for memory',
+                     'waiting for PostgreSQL','private',peer.reference('d'*16)):
+            self.assertIn(item,json.dumps(report))
+        for item in ('a'*32,'never-shared','sk-test-secret','do not send','elsewhere',peer.reference(self.job['id'])):
+            self.assertNotIn(item,json.dumps(wire['activity']))
+        with patch.object(self.w.time,'time',return_value=now+121):
+            self.assertEqual(self.w.queue_snapshot(self.base,[])['activity'],[])
+
+    def test_display_data_cannot_change_claims_or_relay_private_text(self):
+        import peer
+        row=['view-'+'f'*16,'waiting','/private/path','test',20,1,256,None,'dispatch order']
+        invalid=[row+['unexpected'],None,[],row[:-1]+['unsafe text'],row[:4]+[False]+row[5:]]
+        self.assertEqual(list(self.w.activity_rows(invalid)),[])
+        self.assertEqual(list(self.w.activity_rows([row]))[0][2],'private')
+        self.assertEqual(peer.short_label('github_pat_danger'),'private')
+        self.assertEqual(peer.short_label('demo-app'),'demo-app')
+        result=self.poll(activity=invalid,wantOffers=True,wantActivity=True)
+        self.assertEqual(result['ticket']['id'],self.job['id'])
+        self.assertEqual(result['queueDetails'],[])
+        self.assertEqual(self.w.reference(self.job['id']),peer.reference(self.job['id']))
+
+    def test_rolling_upgrade_never_renews_an_old_observation(self):
+        rows=[['view-'+'e'*16,'running','demo','test',50,10,512,200,'']]
+        for at,extra,count in [(100,dict(activity=rows),1),(110,{},1),(131,{},0),
+                                (140,dict(activity=rows),1),(141,dict(activity=[]),0)]:
+            self.poll(now=at,state='busy',**extra)
+            with patch.object(self.w.time,'time',return_value=at):
+                self.assertEqual(len(self.w.queue_snapshot(self.base,[])['activity']),count)
+
+    def test_cross_host_offers_have_no_control_identifiers(self):
+        import peer
+        self.job.update(created=80,priority=80)
+        packet=self.poll(state='busy',wantOffers=True,wantActivity=True)
+        self.assertNotIn(self.job['id'],json.dumps(packet))
+        self.assertEqual(packet['queueDetails'],[[peer.reference(self.job['id']),'demo','test',80,20,1024]])
+        plan=runner.MemoryPlan()
+        plan.queue_details={'dev':(100,packet['queueDetails'])}
+        self.assertEqual(peer.activity(plan,'dev',105),[])
+        self.assertEqual(peer.activity(plan,'other',105)[0][5],25)
+        self.assertEqual(peer.activity(plan,'other',156),[])
 
     def test_order_capacity_and_nonidentifying_worker_hints(self):
         low=dict(self.job,priority=5,created=10)
@@ -3115,6 +3352,9 @@ class ShellCleanupTests(unittest.TestCase):
 
     def test_waiter_registers_before_command_only_after_grant(self):
         slots=self.slots
+        if os.name!='nt':
+            # Exercise the grant/cleanup order without a Windows file lock.
+            self.enterContext(patch.object(slots,'_try_lock',return_value=True))
         lease='2'*32+'-c'
         path=self.path.with_name(lease+'.json')
         with patch.object(slots,'STATE',self.root),patch.object(slots,'birth',return_value=456), \
@@ -3146,6 +3386,7 @@ class ShellCleanupTests(unittest.TestCase):
 
     def test_fixture_directive_and_literal_boundaries(self):
         import re
+        self.enterContext(patch.object(self.slots,'STATE',self.root))
         header='# queue-docker: disposable\n# queue-priority: 80\n'
         commands=('docker network create net && docker volume create db\n'
                   'docker build -t queue-tmp-test .; docker run -d --name pg pg\n'
@@ -3439,6 +3680,14 @@ class WslCacheTests(unittest.TestCase):
         for value in ('[experimental]\nautoMemoryReclaim=disabled','[wsl2]\npageReporting=false'):
             path.write_text(value)
             self.assertFalse(self.w.permitted(path))
+
+    def test_reclaim_tracks_the_reserved_check_even_when_a_smaller_job_fits(self):
+        snap=dict(queueHold='waiting for memory',smallestWaitingMiB=768,
+                  dispatchBudgetMiB=3010,availableMiB=self.host,reservedMiB=4096)
+        self.cache.tick(snap,unittest.mock.Mock(),True,True)
+        self.assertEqual(self.cache.request[2],1086)
+        self.cache.tick(dict(snap,reservedMiB=None),unittest.mock.Mock(),True,True)
+        self.assertIsNone(self.cache.request)
 
     def test_only_for_sustained_memory_holds_and_healthy_engine(self):
         snap = dict(queueHold='waiting for memory', smallestWaitingMiB=4096,

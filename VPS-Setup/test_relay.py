@@ -33,6 +33,22 @@ from unittest.mock import patch
 sys.path.insert(0,sys.argv[1])
 import worker as w
 r=w.r
+assert r.queue_hosts()==['example']
+with patch.object(r,'get',return_value='{"version":1,"running":[],"waiting":[],"workers":[]}') as call:
+    r.manage_queue('queue',[])
+    assert call.call_args.args[0][-4:]==['example','~/.local/bin/local-check','queue','json']
+assert 'local_slots' not in sys.modules
+activity=r.MemoryPlan()
+active_job={'id':'f'*16,'host':'second','suite':'test','project':'sample','priority':72}
+activity.active_report=[activity.start(active_job,'container')]
+activity.queue_details={'second':(r.time.time(),[['view-'+'b'*16,'sample','lint',5,22,512]])}
+activity.queue_hold='sustained CPU load'
+with patch.object(r,'get',return_value='{"ticket":null,"offers":[]}') as send:
+    w.peer.poll(r,'example','linux','busy',1,1,0,{},plan=activity)
+    observed=r.json.loads(send.call_args.kwargs['input'])['activity']
+    assert [row[1] for row in observed]==['running','waiting']
+    assert observed[0][4]==72 and observed[1][-1]=='sustained CPU load'
+    assert active_job['id'] not in str(observed)
 plan=r.MemoryPlan()
 assert w.slots() is None
 settings=w.ROOT/'hosts.json'
@@ -71,6 +87,15 @@ for i in range(2):
 new=r.MemoryPlan()
 assert new.predict(job)==2048
 assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['test']==2048
+assert w.host_available()>=0
+typed=dict(job,suite='typecheck')
+new.history(typed).write_text('[[1934,true],[1002,false]]')
+assert w.peer.projects_for(r,'example','linux',new)['sample']['suites']['typecheck']==3072
+turn=r.MemoryPlan()
+turn.offers={'example':(5000,[[80,4608,3000],[99,768,20]])}
+choice=turn.choose([],[],1,3000,5000,['example'])
+assert choice==turn.reserved and turn.poll_floor('example',choice,3000)==101
+assert turn.poll_floor('example',choice,5000)==80
 assert new.predict(dict(job,sizeHint='small'))==2048
 assert new.predict(dict(job,sizeHint='large'))==2048
 assert r.scheduling()==r.FAST
@@ -240,7 +265,29 @@ with patch.object(r.time,'monotonic') as clock,patch.object(w,'capacity',return_
             job=matches[0]
             self.assertEqual(job['id'],key)
             call('priority',key,'55',ok=False)
-            self.assertEqual(call('queue'),'Queue empty.')
+            summary=call('queue')
+            self.assertIn('vpsWaiting=0',summary)
+            self.assertIn('vpsRunning=1',summary)
+            self.assertIn(key+' running',summary)
+            view=json.loads(call('queue','json'))
+            self.assertEqual(view['running'][0][0],key)
+            self.assertEqual(view['waiting'],[])
+            self.assertNotIn(job['lease'],json.dumps(view))
+            self.assertNotIn(str(repo),json.dumps(view))
+            data={'worker':job['worker'],'state':'busy','busy':1,'slots':1,'free':400,
+                  'renew':{key:job['lease']},'projects':{},
+                  'activity':[['view-'+'f'*16,'waiting','cli-tests','regular',70,5,2048,None,'waiting for memory']]}
+            self.assertIsNone(json.loads(call('_poll',body=data)))
+            combined=call('queue')
+            self.assertIn('Queue running=1 waiting=1 vpsRunning=1 vpsWaiting=0',combined)
+            self.assertIn('cli-tests regular priority=70 estimateMiB=2048',combined)
+            self.assertIn('hold=waiting for memory',combined)
+            self.assertNotIn(job['lease'],combined)
+            call('priority','view-'+'f'*16,'55',ok=False)
+            data['activity']=[]
+            call('_poll',body=data)
+            self.assertNotIn('cli-tests',call('queue'))
+            self.assertIn('dispatchBudgetMiB=4096',summary)
             self.assertIn(job['worker'],call('status',key))
             alert=dict(stage='runtime',detail='test demo ... FAILED')
             call('_alert',key,'0'*32,body=alert,ok=False)

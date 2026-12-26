@@ -187,6 +187,56 @@ class Detection(unittest.TestCase):
         self.assertRaises(auto.Unsupported,self.detect,{**data,'.npmrc':'registry=https://example.invalid'},native_target=target)
         self.assertRaises(auto.Unsupported,self.detect,{**data,'yarn.lock':''},native_target=target)
 
+    def test_busybox_upgrades_existing_node_cache_once_offline(self):
+        for engine in ('docker','podman'):
+            with self.subTest(engine=engine):
+                key='a'*64
+                label={'dev.claude.dependencies':key}
+                calls=[]
+                def dc(*args,**kw):
+                    calls.append(args)
+                    if args[:2]==('image','inspect'):
+                        return json.dumps([{'Id':'b'*64,'Config':{'Labels':label}}])
+                    if args[0]=='exec':
+                        self.assertEqual(kw['input'],b'\x7fELFdata')
+                        self.assertIn('busybox sh -c true',args[-1])
+                    if args[0]=='commit':
+                        self.assertIn('LABEL '+auto.BUSYBOX_LABEL+'='+auto.BUSYBOX_IMAGE,args)
+                        label[auto.BUSYBOX_LABEL]=auto.BUSYBOX_IMAGE
+                def run(argv,**kw):
+                    self.assertEqual(argv[:2],[engine,'run'])
+                    self.assertIn('--network=none',argv)
+                    self.assertIn('--rm',argv)
+                    self.assertEqual(argv[-3:],[auto.BUSYBOX_IMAGE,'cat','/bin/busybox'])
+                    return SimpleNamespace(stdout=b'\x7fELFdata')
+                r=SimpleNamespace(docker=[engine],run=run,dc=dc)
+                job=SimpleNamespace(name='demo',containers=[],managed=engine=='docker',
+                                    cost=1024,label='label',progress=lambda *args:None)
+                plan=auto.Plan('node','node:24-bookworm',{},'must not reinstall','',[auto.NODE_PATH])
+                auto.dependency_image(job,r,plan,'base',key)
+                self.assertEqual(job.cache,'created')
+                self.assertIn('--network=none',calls[1])
+                self.assertIn('b'*64,calls[1])
+                auto.dependency_image(job,r,plan,'base',key)
+                self.assertEqual(job.cache,'hit')
+                self.assertEqual([args[0] for args in calls],
+                                 ['image','run','exec','commit','rm','image','image'])
+
+    def test_dependency_free_node_never_caches_failed_busybox_install(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls=[]
+            r=SimpleNamespace(state=Path(root),projects={'demo':{}},docker=['docker'],
+                              dc=lambda *args,**kw:calls.append(args),
+                              run=lambda *a,**kw:SimpleNamespace(stdout=b'bad binary'))
+            job=SimpleNamespace(j={'project':'demo','host':'local'},name='demo',managed=True,
+                                containers=[],label='label',progress=lambda *args:None)
+            plan=auto.Plan('node','node:24-bookworm',{},'','',[auto.NODE_PATH])
+            with patch.object(auto,'inspect',side_effect=['base',None]):
+                self.assertRaisesRegex(auto.Unsupported,'Invalid BusyBox',auto.prepare,job,r,plan)
+            self.assertIn('--network=none',calls[0])
+            self.assertEqual([args[0] for args in calls],['run','rm'])
+            self.assertFalse(list(Path(root).glob('recent-*.json')))
+
     def test_lock_survives_image_eviction_and_tracks_inputs(self):
         with tempfile.TemporaryDirectory() as root:
             calls=[]
@@ -202,7 +252,12 @@ class Detection(unittest.TestCase):
                 plan=self.detect(source,native_target='file.test.js')
                 # The fourth distinct image also looks up the oldest tag for eviction.
                 responses=iter([base,'cached'] if hit else [base,None,'cached'])
-                with patch.object(auto,'inspect',side_effect=lambda *args:next(responses,None)):
+                def inspect_image(*args):
+                    image=next(responses,None)
+                    if image=='cached':
+                        args[3][auto.BUSYBOX_LABEL]=auto.BUSYBOX_IMAGE
+                    return image
+                with patch.object(auto,'inspect',side_effect=inspect_image),patch.object(auto,'install_busybox'):
                     auto.prepare(job,r,plan)
                 self.assertNotIn(plan.lockfile,plan.files)
                 return job.node_lock,list(calls)

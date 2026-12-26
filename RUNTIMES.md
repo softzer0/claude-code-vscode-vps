@@ -26,7 +26,7 @@ local-check run node-test tools/example/test/runner.test.mjs
 
 The first selects the package's native suite. Its test script must be `node --test` or use a simple glob such as `node --test test/*.test.mjs`. The second runs one `.test` or `.spec` JavaScript file under its nearest package. Tests run serially in an offline container with a 1 GiB limit. The worker checks the target against the commit and invokes Node directly. A job needs at least one passing test to succeed.
 
-Package and single-file runs share the same dependency image. Independent nested packages use their own manifests. The worker looks for `package-lock.json` or `pnpm-lock.yaml` beside the package manifest or at the root of its declared workspace. Native tests with neither dependencies nor a lockfile need only the Node base image.
+Package and single-file runs share the same dependency image. Independent nested packages use their own manifests. The worker looks for `package-lock.json` or `pnpm-lock.yaml` beside the package manifest or at the root of its declared workspace. Native tests with neither dependencies nor a lockfile skip package installation.
 
 Check the target and counts with `local-check status JOBID`. For tests needing install scripts, private packages or custom commands, use the configured project suite, such as `local-check js` where listed, or a prepared runtime. Runtime-only registrations keep their explicit allowlist. An existing custom `node-test` profile takes precedence.
 
@@ -51,6 +51,7 @@ Commit a lockfile when separate VPS queues or CI must agree. Custom overrides, p
 `local-check status JOBID` includes the runtime and cache result. A new dependency image shows `cache=created`, a repeat shows `cache=hit` and a project needing only the base image shows `cache=base`. A failure during setup cannot count as a pass.
 
 - The cache key includes the project, SSH alias, base image ID, preparation recipe and dependency inputs. A source-only edit reuses the image. Changing the lockfile or relevant manifests prepares another image. Concurrent jobs for the same project wait for the first preparation.
+- Automatic Node images include `busybox sh` alongside the existing shells. Windows and Linux workers use the same digest-pinned official BusyBox image. On first use the worker upgrades older caches without reinstalling dependencies or changing lockfiles. Later runs reuse the updated image.
 - The worker retains up to three recent dependency tags per project and host. Each worker maintains its own local cache. Pull an updated base image on that worker to refresh the base. Cache images contain private dependency metadata and packages. Keep them local.
 - Existing specialized Node registrations keep their original suite commands and can reuse dependency images for supported inputs. `cache=legacy` identifies a fallback to their existing installer. Full-stack services, Docker fixture tests and browser layout jobs retain separate setup. Explicitly registered `run` commands always use their pinned images.
 

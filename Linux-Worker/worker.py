@@ -13,14 +13,17 @@ if MAC:
 else:
     import local_job
 
+def host_available():
+    return int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines()
+                    if s.startswith('MemAvailable:')))//1024
+
 def capacity(policy=r.FAST):
     if MAC:return desktop.capacity(r)
     if os.geteuid()==0 or os.access('/var/run/docker.sock',os.W_OK) or not os.access('/usr/bin/podman',os.X_OK):return 'engine',0
     info=json.loads(r.dc('info','--format','json',timeout=10))['host']
     if not info['security']['rootless'] or info['cgroupVersion']!='v2':return 'engine',0
     if shutil.disk_usage(ROOT).free<8192*1048576:return 'storage',0
-    available=int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines()
-                       if s.startswith('MemAvailable:')))//1024
+    available=host_available()
     available-={r.FAST:896,r.BALANCED:1536,r.CAUTIOUS:2048}[policy]
     cg=Path('/sys/fs/cgroup')/Path('/proc/self/cgroup').read_text().split('::')[-1].strip().lstrip('/')
     for folder in (cg,*cg.parents):
@@ -168,14 +171,19 @@ def serve():
                             budget=base if MAC else plan.flexible(base,admission)
                             choice=plan.choose([],[],len(jobs),budget,time.time(),hosts,base=base,gate=admission)
                             budget=plan.dispatch_budget
-                            plan.floor=0
-                            if choice:
-                                rank,_,target,cost=choice
-                                plan.floor=rank+int(host!=target or cost>budget)
+                            plan.floor=plan.poll_floor(host,choice,budget)
+                            if not MAC:plan.host_available=host_available()
                             busy=bool(admission.reason and status=='ready') or plan.floor>100
+                            plan.queue_hold=admission.reason
+                            if not plan.queue_hold and plan.floor>100:
+                                plan.queue_hold='older job priority' if plan.reserved else 'higher priority work'
+                            if status!='ready':plan.queue_hold=None
                             target_slots=admission.target(len(jobs),budget,plan,choice)
                             advertised=max(1,target_slots,len(jobs)+int(not busy and status=='ready'))
-                            offer=plan.offer_budget(host,base,admission,plan.backfill_budget) if not busy else free
+                            offer=plan.offer_budget(host,base,admission,plan.backfill_budget) if not busy else budget
+                            # A previous host in this same cycle may just have
+                            # started work, even if capacity sampling failed.
+                            plan.active_report=list(active.values())
                             j=peer.poll(r,host,'macos' if MAC else 'linux','busy' if busy else status,
                                         len(jobs),advertised,offer,renew,plan=plan)
                             if not j:continue
@@ -216,10 +224,19 @@ def serve():
                         except Exception as ex:
                             plan.offers.pop(host,None)
                             r.log(host+' contact failed '+type(ex).__name__)
+                # Keep active IDs available to the local queue display even
+                # when a coordinator cannot be reached. Never persist leases.
+                hold={'engine':'engine unavailable','storage':'low disk space','memory':'waiting for memory'}.get(status)
+                if not hold and pending:hold=getattr(plan,'queue_hold',None)
+                r.publish_status(dict(time=int(time.time()),pid=os.getpid(),jobs=list(active.values()),
+                    active=list(active),availableMiB=plan.host_available,queueHold=hold,
+                    dispatchBudgetMiB=getattr(plan,'dispatch_budget',None) if hosts else None,
+                    recentCpuPercent=round(admission.mean*100) if admission.mean is not None else None))
             except Exception as ex:r.log('listener '+type(ex).__name__)
             time.sleep(1 if active or any(rows for _,rows in plan.offers.values()) else 5)
 
 if __name__=='__main__':
     if sys.argv[1:]==['check']:print(capacity(r.scheduling()))
     elif sys.argv[1:]==['serve']:serve()
-    else:raise SystemExit('Expected check or serve')
+    elif sys.argv[1:2]==['queue']:r.manage_queue('queue',sys.argv[2:])
+    else:raise SystemExit('Expected check, queue or serve')

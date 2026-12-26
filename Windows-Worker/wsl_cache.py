@@ -69,7 +69,8 @@ class Reclaimer:
     def tick(self, snapshot, engine, low_cpu, enabled):
         """Only the dispatcher publishes pressure. Never wait for WSL in its loop."""
         now = time.monotonic()
-        gap = (snapshot['smallestWaitingMiB'] or 0) - snapshot['dispatchBudgetMiB']
+        # A smaller ticket cannot use the next slot during an overdue turn.
+        gap = (snapshot.get('reservedMiB') or snapshot['smallestWaitingMiB'] or 0) - snapshot['dispatchBudgetMiB']
         blocked = (enabled is True and low_cpu and gap > 0
                    and snapshot['queueHold'] == 'waiting for memory')
         if not blocked:

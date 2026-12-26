@@ -1197,7 +1197,9 @@ def tickets(state,now,history=None):
                 continue
             cost=history.estimate(path,info) if history else COSTS[info['size']]
             if path.suffix=='.live':
-                if history:info['estimateMiB']=cost
+                # Enrich only the listener's in-memory measurement. Plain
+                # ticket readers still get the on-disk fields unchanged.
+                if history:info.update(estimateMiB=cost,ticketKey=path.stem,ticketTime=created)
                 if type(info.get('started')) is not int or type(info.get('waiter')) is not int:
                     # Unknown ticket format still occupies a slot without a RAM discount.
                     info.update(started=2**64,waiter=0,baseline=None)

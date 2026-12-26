@@ -1,5 +1,5 @@
 """Shared outbound SSH transport for Windows and rootless Linux workers."""
-import json,os,re,secrets,time
+import hashlib,json,os,re,secrets,time
 from pathlib import Path
 
 def identity(state,kind):
@@ -9,6 +9,92 @@ def identity(state,kind):
     key=path.read_text().strip()
     if not re.fullmatch('[0-9a-f]{16}',key):raise ValueError('Invalid local worker ID')
     return kind+'-'+key
+
+def reference(key):
+    # Display references are not usable with priority, cancel, or a job lease.
+    return 'view-'+hashlib.sha256(('queue:'+key).encode()).hexdigest()[:16]
+
+def short_label(value):
+    # Never try to sanitize an entire command or a path into a public label.
+    if (not isinstance(value,str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}',value)
+            or re.search(r'(?i)token|secret|password|credential|api[-_]?key|^sk[-_]|^gh[pousr]_|^github_pat_|^AKIA|[a-z0-9]{24}',value)):
+        return 'private'
+    return value
+
+def public_suite(suite):
+    if suite in ('light','regular','large','check','test','build','lint','typecheck','layout','php','js','incident'):
+        return suite
+    return 'docker' if suite=='docker' or suite.startswith('docker-') else 'custom'
+
+def activity(plan,host,now):
+    """Build display data from the same measurements used by admission."""
+    rows=[]
+    def add(key,kind,label,suite,rank,stamp,cost,used=None,postgres=False):
+        hold=''
+        if kind=='waiting':
+            hold=getattr(plan,'queue_hold',None)
+            if postgres and plan.postgres_busy:hold='waiting for PostgreSQL'
+            elif hold in (None,'next SSH poll','waiting for memory'):
+                if cost>getattr(plan,'dispatch_budget',0):hold='waiting for memory'
+                elif plan.reserved:hold='older job priority'
+                else:hold='dispatch order'
+        rows.append([reference(key),kind,short_label(label),public_suite(suite),rank,
+                     max(0,min(31536000,int(now-stamp))),cost,used,hold])
+    for j in getattr(plan,'active_report',()):
+        if j.get('host')==host:continue  # Already listed by the receiving queue.
+        add(j['id'],'running',j['project'],j['suite'],j.get('priority',50),
+            j.get('claimed',now),j['estimate'],j.get('used') if j.get('readings') else None)
+    for info,reading in zip(plan.native,getattr(plan,'native_readings',())):
+        if 'ticketKey' in info:
+            add(info['ticketKey'],'running',info.get('label','shell'),info['size'],info.get('priority',50),
+                info['ticketTime'],reading['estimateMiB'],reading['usedMiB'] or None)
+    for key,label,suite,rank,stamp,cost,postgres in getattr(plan,'local_report',()):
+        add(key,'waiting',label,suite,rank,stamp,cost,postgres=postgres)
+    # Only locally observed work and direct offers can be shared. Never
+    # re-advertise another worker's report or use it to make a claim.
+    for origin,(at,offers) in getattr(plan,'queue_details',{}).items():
+        if origin==host or not 0<=now-at<55:continue
+        for ref,label,suite,rank,age,cost in offers:
+            if not re.fullmatch('view-[a-f0-9]{16}',ref):continue
+            rows.append([ref,'waiting',short_label(label),public_suite(suite),rank,min(31536000,age+int(now-at)),
+                         cost,None,getattr(plan,'queue_hold',None) or 'next SSH poll'])
+    return rows
+
+def queue_report(r,host):
+    """Fetch a read-only snapshot. Never claim work or renew a lease here."""
+    import subprocess
+    try:
+        report=json.loads(r.get(r.ssh(host,'queue','json'),timeout=10))
+        if type(report)!=dict or report.get('version')!=1:raise ValueError()
+        def clean(text):
+            if not isinstance(text,str) or not text.isascii() or not text.isprintable() or len(text)>1024:
+                raise ValueError()
+            return text
+        seen=set()
+        for kind in ('running','waiting'):
+            if type(report[kind]) is not list:raise ValueError()
+            for key,detail in report[kind]:
+                if not re.fullmatch('[a-f0-9]{16}',key) or key in seen:raise ValueError()
+                seen.add(key)
+                clean(detail)
+        if type(report['workers']) is not list:raise ValueError()
+        for line in report['workers']:clean(line)
+        extra=report.get('activity',[])
+        if type(extra) is not list:raise ValueError()
+        for ref,kind,worker,age,detail in extra:
+            if (not re.fullmatch('view-[a-f0-9]{16}',ref) or kind not in ('running','waiting')
+                    or not re.fullmatch('(?:windows|linux|macos)-[a-f0-9]{16}',worker)
+                    or type(age)!=int or not 0<=age<=120):raise ValueError()
+            clean(detail)
+        return dict(running=report['running'],waiting=report['waiting'],workers=report['workers'],activity=extra)
+    except subprocess.TimeoutExpired:
+        return {'error':'SSH timeout'}
+    except subprocess.CalledProcessError as exc:
+        if b'Use local-check queue.' in (exc.stderr or b''):
+            return {'error':'older coordinator, upgrade local-check for a combined view'}
+        return {'error':'SSH or coordinator unavailable'}
+    except (OSError,KeyError,TypeError,ValueError,RecursionError):
+        return {'error':'queue report unavailable or invalid'}
 
 def suite_key(suite):
     if re.fullmatch('docker-auto-[a-f0-9]{24}',suite):return 'docker-auto'
@@ -83,11 +169,37 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
           'busy':min(wire,busy),'slots':min(wire,slots),'free':min(16777216,max(0,int(free))),'renew':renew}
     if plan is not None:
         data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True,wantSlotLimit=True,wantFocusedHints=True)
+        # Keep the old aggregate fields for earlier coordinators.
+        data['localWaiting']=plan.local_waiting
+        if getattr(plan,'queue_hold',None):data['hold']=plan.queue_hold
+        data['otherWaiting']=sum(len(rows) for h,(at,rows) in plan.offers.items()
+                                 if h!=host and 0<=time.time()-at<55)
+        if plan.host_available is not None:data['hostAvailableMiB']=plan.host_available
+        if plan.reserved:
+            rank,_,target,cost=plan.reserved
+            data['reservedMiB']=cost
+            if target==host:data['selection']=[rank,cost]
         # The first poll and older coordinators enforce the old 75% lower bound.
         if host not in plan.focusedPeers:
             for cfg in data['projects'].values():
                 for suite,pair in cfg.get('sizes',{}).items():
                     pair[0]=max(pair[0],cfg['suites'][suite]*3//4)
+    if plan is not None:
+        data['wantActivity']=True
+        # Keep optional telemetry inside the coordinator's existing 256 KiB
+        # limit. Scheduling and renewals take precedence over display rows.
+        try:
+            items=activity(plan,host,time.time())
+            data['activity']=items[:256]
+            data['omitted']=len(items)-len(data['activity'])
+            while data['activity'] and len(json.dumps(data).encode())>262144:
+                n=max(1,len(data['activity'])//2)
+                del data['activity'][-n:]
+                data['omitted']+=n
+        except (TypeError,KeyError,ValueError,AttributeError,OverflowError):
+            data.pop('activity',None)
+        if len(json.dumps(data).encode())>262144:
+            for key in ('activity','omitted','wantActivity','hold'):data.pop(key,None)
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if data.get('wantOffers') and isinstance(value,dict) and 'offers' in value:
         rows=value['offers']
@@ -100,9 +212,18 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
         maximum=value.get('slotLimit',6)
         if type(maximum) is int and 6<=maximum<=256:plan.peerLimits[host]=maximum
         plan.offers[host]=(time.time(),rows)
+        if not hasattr(plan,'queue_details'):plan.queue_details={}
+        plan.queue_details.pop(host,None)
+        details=value.get('queueDetails',[])
+        if (type(details) is list and len(details)<=256 and all(
+                type(row) is list and len(row)==6 and all(type(v) is str and len(v)<=48 for v in row[:3])
+                and all(type(v) is int for v in row[3:]) and 0<=row[3]<=100
+                and 0<=row[4]<=31536000 and 128<=row[5]<=65536 for row in details)):
+            plan.queue_details[host]=(time.time(),details)
         value=value['ticket']
     if value is None:return None
     j={k:value[k] for k in ('project','suite','commit','id','lease','worker')}
+    if type(value.get('priority')) is int and 0<=value['priority']<=100:j['priority']=value['priority']
     if value.get('testIndex') is True:j['testIndex']=True
     if 'failFast' in value:
         if value['failFast'] is not True or j['suite'] not in ('check','test'):
