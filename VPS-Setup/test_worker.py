@@ -30,6 +30,70 @@ else:
     spec.loader.exec_module(notices)
 
 
+def mock_environment(**overrides):
+    # Restoring patch.dict(os.environ) can delete empty Windows variables
+    # from the native environment, breaking later Git subprocesses.
+    return patch.object(os,'environ',dict(os.environ,**overrides))
+
+
+@unittest.skipUnless(os.name=='nt','Windows listener launch')
+class ListenerLaunchTests(unittest.TestCase):
+    def test_detached_start_and_reload_outlive_powershell(self):
+        import shutil, time
+        # Run the real launcher against a short-lived stand-in. No access to
+        # the installation's queue or services, even if a check fails.
+        stub=r"""
+import ctypes, json, os, sys, time
+from pathlib import Path
+if sys.argv[1]=='status': sys.exit(0)
+root=Path(__file__).resolve().parent
+assert Path.cwd()==root and sys.argv[1]=='serve'
+state=root/'state'
+kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+in_job=ctypes.c_int()
+assert kernel.IsProcessInJob(ctypes.c_void_p(-1),None,ctypes.byref(in_job))
+snapshot=dict(pid=os.getpid(),launchId=sys.argv[2],previous=sys.argv[3:],
+              active=[],draining=[],canReload=True,console=bool(kernel.GetConsoleWindow()),
+              inJob=bool(in_job.value),home=str(Path.home()))
+os.chdir(root.parent.parent)
+tmp=state/'status.tmp'
+tmp.write_text(json.dumps(snapshot))
+tmp.replace(state/'status.json')
+for _ in range(600):
+    if (root/'ping').is_file():
+        (root/'pong').touch()
+        break
+    time.sleep(.05)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"worker with spaces"
+            root.mkdir()
+            script=root/'Worker.ps1'
+            shutil.copyfile(Path(runner.__file__).with_name(script.name),script)
+            (root/'runner.py').write_text(stub)
+            previous=[]
+            for action in ('Start','Reload'):
+                with self.subTest(action=action):
+                    run=subprocess.run(['pwsh.exe','-NoProfile','-NonInteractive','-File',
+                        str(script),action,'-ListenerOnly'],capture_output=True,text=True,timeout=55)
+                    self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+                    data=json.loads((root/'state/status.json').read_bytes())
+                    self.assertEqual(data['previous'],previous)
+                    self.assertNotIn(data['launchId'],previous)
+                    previous=[data['launchId']]
+                    self.assertIn('Started detached worker '+str(data['pid']),run.stdout)
+                    self.assertEqual(Path(data['home']),Path.home())
+                    self.assertFalse(data['inJob'] or data['console'])
+                    # Answer a request that was issued only after the caller exited.
+                    (root/'ping').touch()
+                    for _ in range(100):
+                        if (root/'pong').exists():break
+                        time.sleep(.05)
+                    self.assertTrue((root/'pong').exists())
+                    (root/'ping').unlink()
+                    (root/'pong').unlink()
+
+
 @unittest.skipUnless(os.name=='nt','Windows storage and junctions')
 class StorageTests(unittest.TestCase):
     def test_windows_storage(self):
@@ -2451,7 +2515,7 @@ wait('done')"""
         self.assertEqual(self.watch(),(0,'',''))
 
     def test_last_success_wakes_once(self):
-        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='one'):
+        with mock_environment(CLAUDE_CODE_SESSION_ID='one'):
             notices.track(self.job)
         self.report('passed')
         code,out,note=self.watch()
@@ -2494,10 +2558,10 @@ wait('done')"""
         self.report('passed')
         key=self.job['id']
         self.another()
-        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='two'):
+        with mock_environment(CLAUDE_CODE_SESSION_ID='two'):
             with self.assertRaises(SystemExit):
                 notices.configure([key,'wake'])
-        with patch.dict(os.environ,CLAUDE_CODE_SESSION_ID='one'),contextlib.redirect_stdout(io.StringIO()):
+        with mock_environment(CLAUDE_CODE_SESSION_ID='one'),contextlib.redirect_stdout(io.StringIO()):
             notices.configure([key,'wake'])
             notices.configure([key,'batch'])
             self.assertEqual(self.watch(),(0,'',''))
@@ -3028,7 +3092,7 @@ class ContainerStorageTests(unittest.TestCase):
         self.assertNotIn('volume-label=',self.rewrite(cmd.replace(':/app"',':/app:ro"') + 'pytest'))
         self.assertNotIn('volume-label=',self.rewrite(cmd.replace(' -w /app','') + 'pytest'))
         self.assertNotIn('volume-label=',self.rewrite(cmd.replace('--rm','--rm -v deps:/app/node_modules') + 'vite'))
-        with patch.dict(os.environ, DOCKER_HOST='tcp://remote'):
+        with mock_environment(DOCKER_HOST='tcp://remote'):
             self.assertNotIn('volume-label=',self.rewrite(cmd + 'pytest'))
         self.assertFalse((self.state/'framework-caches').exists())
 
@@ -3275,7 +3339,7 @@ class WslCacheTests(unittest.TestCase):
     def test_only_fixed_commands_with_bounded_timeouts(self):
         self.cache.run = unittest.mock.Mock()
         self.cache.run.return_value.stdout = b''
-        with patch.dict(os.environ, SystemRoot='system'):
+        with mock_environment(SystemRoot='system'):
             for action, timeout in [(self.w.READ, 10), (self.w.DROP, 20), (self.w.COMPACT, 45)]:
                 self.cache._wsl(action)
                 self.assertEqual(self.cache.run.call_args.kwargs['timeout'], timeout)

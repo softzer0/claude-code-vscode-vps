@@ -22,12 +22,6 @@ if($Action -in 'Start','Reload'){
     if(Test-Path -LiteralPath "$PSScriptRoot\storage.local.json"){throw 'Worker storage unavailable. Check the configured volume.'}
     New-Item -ItemType Directory -Path $dir | Out-Null
   }
-  # Use Explorer's desktop dispatch. Shell.Application.ShellExecute on its
-  # own can still launch a child of the terminal or application being updated.
-  $shell=New-Object -ComObject Shell.Application
-  $hwnd=0
-  $desktop=$shell.Windows().FindWindowSW(0,0,8,[ref]$hwnd,1).Document.Application
-  if(!$desktop){throw 'Start the worker from a signed-in Windows desktop with Explorer running.'}
   $launch=[guid]::NewGuid().ToString('N')
   $log=Join-Path $dir "startup-$launch.txt"
   $statusPath=Join-Path $dir 'status.json'
@@ -40,9 +34,27 @@ if($Action -in 'Start','Reload'){
     $arguments+=' '+$prior.launchId
     $ListenerOnly=$true
   }
-  $desktop.ShellExecute($python,$arguments,$PSScriptRoot,'open',0)
-  # ShellExecute has no process handle. Accept only this launch's first
-  # heartbeat, never a leftover status file or a different running worker.
+  # Launch locally through Windows Management Instrumentation in the caller's
+  # account. Keep the listener out of the editor, terminal and Explorer trees.
+  # WMI has a job of its own, so explicitly request a separate process.
+  $breakawayFromJob=0x01000000
+  $noWindow=0x08000000
+  $newProcessGroup=0x00000200
+  $startup=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
+    ShowWindow=[uint16]0
+    CreateFlags=[uint32]($breakawayFromJob -bor $noWindow -bor $newProcessGroup)
+  }
+  $created=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine=('"'+$python+'" '+$arguments)
+    CurrentDirectory=$PSScriptRoot
+    ProcessStartupInformation=$startup
+  }
+  if($created.ReturnValue -ne 0 -or !$created.ProcessId){
+    throw "Windows could not start the detached listener (Win32_Process.Create code $($created.ReturnValue)). Check local WMI permissions."
+  }
+  # A successful Create only means Windows accepted the launch. Require the
+  # new listener's own heartbeat, including during a cooperative reload.
+  $snapshot=$null
   $deadline=[DateTime]::UtcNow.AddSeconds(30)
   do {
     Start-Sleep -Milliseconds 250
@@ -50,10 +62,12 @@ if($Action -in 'Start','Reload'){
     try {$snapshot=Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json}
     catch [System.IO.IOException] {continue}
     catch [System.Management.Automation.ItemNotFoundException] {continue}
-    if($snapshot.launchId -eq $launch){break}
+    if($snapshot.launchId -ceq $launch){break}
   } while([DateTime]::UtcNow -lt $deadline)
-  if($snapshot.launchId -ne $launch){throw "No worker startup confirmation. Check $log and run Worker.ps1 Status."}
-  Write-Output "Started worker $($snapshot.pid) through Windows Explorer"
+  if($snapshot.launchId -cne $launch -or $snapshot.pid -ne $created.ProcessId){
+    throw "No matching startup confirmation for worker $($created.ProcessId). Check $log and run Worker.ps1 Status."
+  }
+  Write-Output "Started detached worker $($snapshot.pid)"
   $stage=Join-Path $PSScriptRoot 'project-previews'
   if(!$ListenerOnly -and (Test-Path -LiteralPath "$stage\stage_worker.py" -PathType Leaf) -and (Test-Path -LiteralPath "$stage\recipes.py" -PathType Leaf)){
     $stageProc=Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory $stage -ArgumentList @('-B','stage_worker.py') -RedirectStandardError "$dir\stage-startup-$([guid]::NewGuid()).txt" -PassThru
