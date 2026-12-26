@@ -7,6 +7,7 @@ P=pathlib.Path
 base=P(__file__).resolve().parent
 if os.name=='nt':
  import local_slots
+ from local_slots import DISPATCH_VERSION,DISPATCH_LOCK,STOP_MARKER
  state=local_slots.STATE
  os.environ.update(local_slots.BUILD_ENV)
  if local_slots.BUILD_ENV:tempfile.tempdir=local_slots.BUILD_ENV['TEMP']
@@ -1761,9 +1762,6 @@ class ListenerMonitor:
   (state/'listener.json').unlink(missing_ok=True)
 
 
-DISPATCH_VERSION=19
-STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
-
 def publish_status(snapshot,stem='status'):
  tmp=state/(stem+'.tmp')
  tmp.write_text(json.dumps(snapshot))
@@ -1775,10 +1773,10 @@ def publish_status(snapshot,stem='status'):
    if attempt==5:raise
    time.sleep(.02*(attempt+1))
 
-def serve(launch_id=None,held=None):
+def serve(launch_id=None,held=None,*,on_demand=False):
  import msvcrt,local_slots,wsl_cache,scout_setup,shell_cleanup
  reclaim=wsl_cache.Reclaimer(state,run,mem,log)
- f=(state/f'dispatcher-v{DISPATCH_VERSION}.lock').open('a+b');f.seek(0)
+ f=(state/DISPATCH_LOCK).open('a+b');f.seek(0)
  try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:sys.exit('A worker is already running')
  # During a rolling upgrade, the previous worker may be draining a lengthy
@@ -1812,8 +1810,11 @@ def serve(launch_id=None,held=None):
     if type(entry.get('peak'))==int and 0<entry['peak']<=16384:
      active[entry['id']]['peak']=entry['peak']
  # Keep the legacy stop marker in place until the old executor finishes.
- (state/STOP_MARKER).unlink(missing_ok=True)
- log('worker started pid='+str(os.getpid()))
+ if on_demand:
+  # Stop may have arrived after the submitter probed the lock.
+  if (state/STOP_MARKER).exists():sys.exit('Worker stopped by operator')
+ else:(state/STOP_MARKER).unlink(missing_ok=True)
+ log('worker started pid='+str(os.getpid())+(' on demand' if on_demand else ''))
  # Keep slow Docker removal retries off the dispatcher.
  sweep=cleanup=None
  nextcleanup=0
@@ -2021,6 +2022,21 @@ def serve(launch_id=None,held=None):
  if status_file.exists() and json.loads(status_file.read_text()).get('pid')==os.getpid():
   status_file.unlink(missing_ok=True)
  log('worker stopped')
+
+
+def submit_local(j):
+ # Publish once before waking the listener. A recovery failure must leave a
+ # durable receipt and the same request ID, never invite a duplicate submit.
+ t=state/(j['id']+'.tmp')
+ t.write_text(json.dumps(j))
+ t.rename(t.with_suffix('.request'))
+ print('Queued local HEAD',j['id'],j['project'],j['commit'],'priority='+str(j['priority']),flush=True)
+ if os.name=='nt':
+  try:local_slots.ensure_listener()
+  except local_slots.ListenerUnavailable as exc:
+   print(f'{exc} Request {j["id"]} is saved. Do not resubmit.',file=sys.stderr)
+
+
 if __name__=='__main__':
  op=sys.argv[1] if len(sys.argv)>1 else 'status'
  if op=='serve':
@@ -2030,8 +2046,9 @@ if __name__=='__main__':
    sys.stderr=(state/f'startup-{launch_id}.txt').open('x',encoding='utf8')
    from contextlib import ExitStack
    with ExitStack() as held:
-    if len(sys.argv)==4:local_slots.handover(state,sys.argv[3],held)
-    serve(launch_id,held)
+    on_demand=sys.argv[3:]==['--on-demand']
+    if len(sys.argv)==4 and not on_demand:local_slots.handover(state,sys.argv[3],held)
+    serve(launch_id,held,on_demand=on_demand)
   else:sys.exit('Invalid worker launch ID')
  elif op=='mode':set_mode(sys.argv[2:])
  elif op=='stop':
@@ -2054,7 +2071,7 @@ if __name__=='__main__':
   if fast:
    if j['suite'] not in ('test','check'):sys.exit('Use --fail-fast with test or check')
    j['failFast']=True
-  t=state/(j['id']+'.tmp');t.write_text(json.dumps(j));t.rename(t.with_suffix('.request'));print('Queued local HEAD',j['id'],j['project'],j['commit'],'priority='+str(rank))
+  submit_local(j)
  elif op=='status':
   if (state/'status.json').exists():
    status=json.loads((state/'status.json').read_text())

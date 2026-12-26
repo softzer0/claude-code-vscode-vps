@@ -8,12 +8,14 @@ param(
   [ValidateSet('small','normal','large')][string]$Size='normal',
   [switch]$FailFast,
   [switch]$ListenerOnly,
+  [switch]$OnDemand,
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias,
   [ValidatePattern('^(?:100|[1-9]?[0-9])$')][string]$Priority='50',
   [ValidatePattern('^(?:[0-9a-f]{16}|[0-9a-f]{32})$')][string]$JobId
 )
 $ErrorActionPreference='Stop'
+if($OnDemand -and ($Action -ne 'Start' -or !$ListenerOnly)){throw 'On-demand recovery requires Start -ListenerOnly.'}
 $scriptPath=Join-Path $PSScriptRoot 'runner.py'
 $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 if($Action -in 'Start','Reload'){
@@ -26,6 +28,7 @@ if($Action -in 'Start','Reload'){
   $log=Join-Path $dir "startup-$launch.txt"
   $statusPath=Join-Path $dir 'status.json'
   $arguments='-B "{0}" serve {1}' -f $scriptPath,$launch
+  if($OnDemand){$arguments+=' --on-demand'}
   if($Action -eq 'Reload'){
     $prior=Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
     if(!$prior.canReload -or $prior.active.Count -or $prior.draining.Count -or $prior.launchId -cnotmatch '^[0-9a-f]{32}$'){
@@ -68,6 +71,7 @@ if($Action -in 'Start','Reload'){
     throw "No matching startup confirmation for worker $($created.ProcessId). Check $log and run Worker.ps1 Status."
   }
   Write-Output "Started detached worker $($snapshot.pid)"
+  if($OnDemand){return}
   $stage=Join-Path $PSScriptRoot 'project-previews'
   if(!$ListenerOnly -and (Test-Path -LiteralPath "$stage\stage_worker.py" -PathType Leaf) -and (Test-Path -LiteralPath "$stage\recipes.py" -PathType Leaf)){
     $stageProc=Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory $stage -ArgumentList @('-B','stage_worker.py') -RedirectStandardError "$dir\stage-startup-$([guid]::NewGuid()).txt" -PassThru

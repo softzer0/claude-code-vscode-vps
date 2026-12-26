@@ -38,6 +38,60 @@ def mock_environment(**overrides):
 
 @unittest.skipUnless(os.name=='nt','Windows listener launch')
 class ListenerLaunchTests(unittest.TestCase):
+    def test_concurrent_tickets_wake_one_detached_listener(self):
+        import local_slots as slots, shutil, time
+        # Exercise the real wait-width and PowerShell launcher in an isolated
+        # installation. The stub owns the real lock and can grant only here.
+        stub=r"""
+from pathlib import Path
+import json, os, sys, time, local_slots as slots
+assert sys.argv[1]=='serve' and sys.argv[3:]==['--on-demand']
+state=slots.STATE
+os.chdir(state.parent.parent.parent)
+with (state/'launches').open('a') as log:print(os.getpid(),file=log)
+with (state/slots.DISPATCH_LOCK).open('a+b') as lock:
+    assert slots._try_lock(lock)
+    data=dict(launchId=sys.argv[2],pid=os.getpid(),localQueue=True,taskParallelism=2,time=time.time())
+    tmp=state/'startup.tmp'
+    tmp.write_text(json.dumps(data))
+    tmp.replace(state/'status.json')
+    for _ in range(600):
+        for path in (state/'slots').glob('*.wait'):
+            path.rename(path.with_suffix('.live'))
+        if (state/'finish').exists():break
+        time.sleep(.05)
+(state/'finished').touch()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'offline worker'
+            state=root/'state'
+            state.mkdir(parents=True)
+            for name in ('Worker.ps1','local_slots.py'):
+                shutil.copyfile(Path(runner.__file__).with_name(name),root/name)
+            for name in ('hosts.json','projects.json'):(root/name).write_text('{}')
+            (root/'runner.py').write_text(stub)
+            # Simulate a crash immediately after a fresh heartbeat, even
+            # with a currently valid PID. A PID or timestamp alone can lie.
+            (state/'status.json').write_text(json.dumps(dict(pid=os.getpid(),localQueue=True,time=time.time())))
+            def ticket(_):
+                return subprocess.run([sys.executable,'-I','-B','-S',str(root/'local_slots.py'),
+                    'wait-width','light',str(os.getpid())],capture_output=True,text=True,timeout=65)
+            try:
+                with ThreadPoolExecutor(3) as pool:
+                    results=list(pool.map(ticket,range(3)))
+                for result in results:
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual(result.stdout.strip(),'2')
+                self.assertEqual(len((state/'launches').read_text().splitlines()),1)
+                self.assertEqual(len(list((state/'slots').glob('*.live'))),3)
+            finally:
+                (state/'finish').touch()
+                if (state/'launches').exists():
+                    for _ in range(100):
+                        if (state/'finished').exists():break
+                        time.sleep(.05)
+                    self.assertTrue((state/'finished').exists())
+
     def test_detached_start_and_reload_outlive_powershell(self):
         import shutil, time
         # Run the real launcher against a short-lived stand-in. No access to
@@ -365,6 +419,60 @@ class Worker(unittest.TestCase):
         for change in [patch.object(runner,'state',self.root),patch.object(notices,'BASE',self.root)]:
             change.start()
             self.addCleanup(change.stop)
+
+    @unittest.skipUnless(os.name=='nt','Windows process locks')
+    def test_live_lock_manual_stop_and_failed_recovery(self):
+        import local_slots as slots
+        with patch.object(slots,'ROOT',self.root),patch.object(slots,'STATE',self.root), \
+                patch.object(slots,'_launch_listener',side_effect=OSError()) as launch:
+            for name in ('hosts.json','projects.json','Worker.ps1','runner.py'):(self.root/name).touch()
+            with (self.root/slots.DISPATCH_LOCK).open('a+b') as held:
+                self.assertTrue(slots._try_lock(held))
+                self.assertFalse(slots.ensure_listener())
+            stop=self.root/slots.STOP_MARKER
+            stop.touch()
+            with self.assertRaisesRegex(slots.ListenerUnavailable,'intentionally'):slots.ensure_listener()
+            launch.assert_not_called()
+            stop.unlink()
+            with self.assertRaisesRegex(slots.ListenerUnavailable,'verify or start'):slots.ensure_listener()
+            with self.assertRaisesRegex(slots.ListenerUnavailable,'already attempted'):slots.ensure_listener()
+            launch.assert_called_once()
+
+    @unittest.skipUnless(os.name=='nt','Windows managed submission')
+    def test_managed_request_is_durable_before_wake_failure(self):
+        import local_slots as slots
+        request=dict(self.job,host='local',priority=50)
+        path=self.root/(request['id']+'.request')
+        def wake():
+            self.assertEqual(json.loads(path.read_bytes()),request)
+            raise slots.ListenerUnavailable('unavailable')
+        with patch.object(slots,'ensure_listener',side_effect=wake) as launch, \
+                contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+            runner.submit_local(request)
+        launch.assert_called_once()
+        self.assertIn(request['id'],out.getvalue())
+        self.assertIn('Do not resubmit',err.getvalue())
+        self.assertEqual(list(self.root.glob('*.request')),[path])
+
+    def test_waiting_ticket_rechecks_listener_without_resubmitting(self):
+        import local_slots as slots
+        path=self.root/('b'*32+'.wait')
+        path.touch()
+        beat=self.root/'status.json'
+        beat.write_text('{"localQueue":true}')
+        def restart():
+            self.assertTrue(path.exists())
+            if wake.call_count==2:path.rename(path.with_suffix('.live'))
+            return wake.call_count==2
+        wake=unittest.mock.Mock(side_effect=restart)
+        clock=[10]
+        def tick(_):
+            clock[0]+=16
+            self.assertLess(clock[0],50)
+        with patch.object(slots.time,'monotonic',side_effect=lambda:clock[0]),patch.object(slots.time,'sleep',side_effect=tick):
+            slots.await_grant(path,beat,restore=wake)
+        self.assertEqual(wake.call_count,2)
+        self.assertTrue(path.with_suffix('.live').exists())
 
     def test_inner_limits_follow_demand_and_do_not_multiply(self):
         import local_slots as slots

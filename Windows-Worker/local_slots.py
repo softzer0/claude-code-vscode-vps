@@ -1,5 +1,6 @@
 """Cooperative Windows queue for local Claude commands. Tickets carry no shell input."""
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -49,6 +50,12 @@ def storage(root):
 
 
 STATE,BUILD_ENV=storage(ROOT) if os.name=='nt' else (ROOT/'state',{})
+
+# Same byte range that runner.serve owns for its entire lifetime. Windows
+# releases it on process exit even if the last heartbeat still looks fresh.
+DISPATCH_VERSION=19
+DISPATCH_LOCK=f'dispatcher-v{DISPATCH_VERSION}.lock'
+STOP_MARKER=f'stop-v{DISPATCH_VERSION}'
 
 COSTS={'light':1536,'regular':3072,'large':4096}
 TICKET=re.compile('[0-9a-f]{32}')
@@ -1155,6 +1162,70 @@ def grant(pending,free,history=None):
     return False
 
 
+class ListenerUnavailable(RuntimeError):
+    pass
+
+
+def _try_lock(file):
+    import msvcrt
+    file.seek(0)
+    try:msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EDEADLK):return False
+        raise
+    return True
+
+
+def _listener_running():
+    with (STATE/DISPATCH_LOCK).open('a+b') as lock:
+        return not _try_lock(lock)
+
+
+def _launch_listener():
+    # Only invoke the installed launcher, with no job payload or project cwd.
+    # Keep its output separate from the numeric wait-width protocol.
+    powershell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    env=dict(os.environ,PATH=str(Path(sys.executable).parent)+os.pathsep+os.environ.get('PATH',''))
+    result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-File',
+        str(ROOT/'Worker.ps1'),'Start','-ListenerOnly','-OnDemand'],
+        cwd=ROOT,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+        timeout=45,creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise ListenerUnavailable('Could not start the Windows worker. Check Worker.ps1 Status and the startup log.')
+
+
+def ensure_listener():
+    """Coalesce simultaneous local requests. Never replace a live dispatcher."""
+    try:
+        # Close releases the gate on every path, including a cancelled request.
+        # The dispatcher never needs this gate to publish its first heartbeat.
+        with (STATE/'listener-start.lock').open('a+b') as gate:
+            deadline=time.monotonic()+50
+            while not _try_lock(gate):
+                if time.monotonic()>=deadline:
+                    raise ListenerUnavailable('Worker startup is still pending. Check Worker.ps1 Status.')
+                time.sleep(.2)
+            if (STATE/STOP_MARKER).exists():
+                raise ListenerUnavailable('Windows worker was stopped intentionally. Use Worker.ps1 Start to resume.')
+            if _listener_running():return False
+            # A planned reload can briefly leave the dispatcher lock free.
+            time.sleep(.4)
+            if _listener_running():return False
+            if not all((ROOT/name).is_file() for name in ('hosts.json','projects.json','Worker.ps1','runner.py')):
+                raise ListenerUnavailable('Use the installed Windows worker folder and complete Setup-Windows.ps1.')
+            # A failed start or rapid crash must not cause a launch per waiter.
+            retry=STATE/'listener-last-attempt'
+            if retry.exists() and 0<=time.time()-retry.stat().st_mtime<60:
+                raise ListenerUnavailable('Worker recovery was already attempted. Check Worker.ps1 Status before retrying.')
+            retry.touch()
+            _launch_listener()
+            if not _listener_running():
+                raise ListenerUnavailable('Windows worker exited during startup. Check Worker.ps1 Status.')
+            return True
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        raise ListenerUnavailable('Could not verify or start the Windows worker. Check Worker.ps1 Status.') from exc
+
+
 def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-',lease=None):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
@@ -1187,7 +1258,7 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
     tmp.write_text(json.dumps(data,separators=(',',':')))
     tmp.rename(path)
     try:
-        await_grant(path,STATE/'status.json')
+        await_grant(path,STATE/'status.json',restore=ensure_listener)
         if lease:
             import shell_cleanup
             shell_cleanup.register(STATE,lease,pid,opened)
@@ -1216,13 +1287,24 @@ def recovering(heartbeat,now):
         return False
 
 
-def await_grant(path,heartbeat):
+def await_grant(path,heartbeat,*,restore=None):
     # No capacity deadline. The live shell and waiter own this ticket.
     # Job execution limits start after admission. A dead listener still fails closed.
     live=path.with_suffix('.live')
     verified=False
     last_good=time.monotonic()
+    next_check=0
     while not live.is_file():
+        if restore and time.monotonic()>=next_check:
+            try:
+                if restore():
+                    verified=False
+                    last_good=time.monotonic()
+            except ListenerUnavailable as exc:
+                if live.is_file():return
+                raise SystemExit(f'{exc} The command did not run.') from None
+            if live.is_file():return
+            next_check=time.monotonic()+15
         try:
             if not verified:
                 if json.loads(heartbeat.read_bytes()).get('localQueue') is not True:

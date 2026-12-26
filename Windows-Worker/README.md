@@ -20,9 +20,15 @@ From the repository root, run the first command to see missing tools. The second
 
 On Windows, both `Start` and `Reload` use local Windows Management Instrumentation (WMI) to launch the listener under your account, independently of Explorer, your editor and the calling terminal. The launcher checks the new process ID and heartbeat before reporting success. If local WMI process creation is disabled, the command reports an error. No scheduled task, service or startup entry is added.
 
-The listener never starts Docker Desktop. If Docker stops, reopen it manually. The listener checks again on its next poll. If the listener itself exits unexpectedly, check for a fresh heartbeat with `.\Windows-Worker\Worker.ps1 Status` and start it again once you confirm it has stopped.
+### On-demand listener recovery
 
-After signing back in or restarting Windows, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start`. Add `-ListenerOnly` to leave the optional project preview controller alone. Use `.\Windows-Worker\Worker.ps1 Stop` to drain current work. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
+Once setup is complete, a local slot request or `Worker.ps1 Submit` can start a missing listener. Waiting local shells also check every 15 seconds while they have a ticket. Nothing runs just to check for a crash when the queue is idle. Windows releases the dispatcher's file lock on exit. A slow listener still owns that lock, so a delayed heartbeat cannot trigger a second instance.
+
+Concurrent requests share one launch attempt, with a 60-second cooldown after an attempt. A local shell must still receive its own slot before running. A managed submission keeps its original request ID even if launch fails. Check `Worker.ps1 Queue` before retrying. If a listener died while executing a job, inspect that job's result separately. Recovery does not replay running commands.
+
+`Worker.ps1 Stop` disables on-demand recovery until an explicit `Worker.ps1 Start`. Recovery only starts the listener. Docker Desktop and the optional preview controller stay under manual control.
+
+Windows polls registered VPSes. A submission made only on a VPS stays queued until the listener is running. To resume polling immediately after signing in, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start -ListenerOnly`. Omit `-ListenerOnly` to include the optional project preview controller. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
 
 ## Docker indexing and test storage
 
