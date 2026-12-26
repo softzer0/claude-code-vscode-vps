@@ -1,0 +1,17 @@
+{
+  "name": "ssh-queue-wake",
+  "displayName": "SSH Queue Wake",
+  "publisher": "local-tools",
+  "description": "Wake a registered local worker when a trusted VS Code Remote SSH workspace queues a check.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": { "vscode": "^1.100.0" },
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "main": "./extension.js",
+  "scripts": { "test": "node --test test.js" }
+}

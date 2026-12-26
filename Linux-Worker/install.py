@@ -102,7 +102,7 @@ def enable_linux(parser):
 Description=Remote project check worker
 [Service]
 ExecStart=/usr/bin/python3 -I -B %h/.local/share/claude-worker/worker.py serve
-Restart=on-failure
+Restart=always
 RestartSec=30
 Nice=10
 MemoryMax=1G
@@ -112,7 +112,10 @@ UMask=0077
 WantedBy=default.target
 """
     body=body.replace(b'/usr/bin/python3 ',os.fsencode(sys.executable)+b' ')
-    if unit.exists() and unit.read_bytes()!=body:parser.error('Review the existing service first')
+    # Upgrade only an exact copy of the prior generated unit. Explicit
+    # systemctl stops remain effective with Restart=always.
+    previous=body.replace(b'Restart=always\n',b'Restart=on-failure\n')
+    if unit.exists() and unit.read_bytes() not in (body,previous):parser.error('Review the existing service first')
     put(unit,body)
     subprocess.run(ctl+['daemon-reload'],check=True)
     subprocess.run(ctl+['enable','--now',unit.name],check=True)

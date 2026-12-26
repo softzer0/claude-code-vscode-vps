@@ -28,7 +28,9 @@ Concurrent requests share one launch attempt, with a 60-second cooldown after an
 
 `Worker.ps1 Stop` disables on-demand recovery until an explicit `Worker.ps1 Start`. Recovery only starts the listener. Docker Desktop and the optional preview controller stay under manual control.
 
-Windows polls registered VPSes. A submission made only on a VPS stays queued until the listener is running. To resume polling immediately after signing in, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start -ListenerOnly`. Omit `-ListenerOnly` to include the optional project preview controller. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
+Windows polls registered VPSes. To wake a missing listener from an open VS Code Remote SSH window, install [SSH Queue Wake](../SSH-Queue-Wake/README.md) on the worker desktop. Without a connected watcher, VPS submissions wait for the next worker poll.
+
+To resume polling immediately after signing in, open Docker Desktop and run `.\Windows-Worker\Worker.ps1 Start -ListenerOnly`. Omit `-ListenerOnly` to include the optional project preview controller. Register each new host using [the VPS installer](../VPS-Setup/README.md). To restore a trusted development alias on another machine, use `.\Windows-Worker\Worker.ps1 Register -SshAlias example-dev`. SSH host key verification and noninteractive key access must already work. Only enroll hosts and projects you trust to run code.
 
 ## Docker indexing and test storage
 

@@ -1,0 +1,1 @@
+43735f0f34bde1b5283330c94ef3c4575f9c0d5c28a1c4d21fab8aaf8c2f8961  ssh-queue-wake-0.1.0.vsix

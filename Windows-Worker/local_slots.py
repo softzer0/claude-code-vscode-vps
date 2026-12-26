@@ -1402,6 +1402,12 @@ if __name__=='__main__':
         elif lease:sys.exit('Invalid Docker cleanup ticket')
         else:width=wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
         if mode=='wait-width':print(width)
+    elif mode=='wake' and len(sys.argv)==2 and os.name=='nt':
+        # Remote SSH sends a hint only. No ticket, command or job parameters.
+        try:print('started' if ensure_listener() else 'running')
+        except ListenerUnavailable as exc:
+            if (STATE/STOP_MARKER).exists():print('stopped')
+            else:raise SystemExit(str(exc)) from None
     elif mode=='hook':
         # Isolated Python excludes even the directory of this trusted script.
         result=hook(json.load(sys.stdin.buffer))

@@ -8,6 +8,8 @@ Follow the [Windows setup](Windows-Worker/README.md) on the new PC. Register its
 
 ## Linux and macOS setup
 
+Linux runs the listener as a user service. The generated unit restarts it after unexpected exits, including clean exits. An explicit `systemctl --user stop claude-check-worker.service` remains effective. Run setup again to upgrade an unmodified older unit. For an additional signal from a trusted VS Code Remote SSH window on a Windows or Linux worker, see [SSH Queue Wake](SSH-Queue-Wake/README.md).
+
 `Setup-Unix.sh` enables [ClaudeWake](VPS-Setup/ClaudeWake/README.md) for the local user by default. It can use credits to resume paused local Claude sessions after a recorded reset. Add `--skip-claudewake` if this machine only runs checks. Neither choice changes the VPS watcher. The `--check-only` command schedules nothing.
 
 Use a trusted, non-root account with Git, OpenSSH, Python 3.11 or later and a pinned SSH alias that can reach the provisioned development account without an interactive prompt. On Linux prepare rootless Podman as described below. On macOS run Docker Desktop with the local `desktop-linux` context. Check that the worker can sign in from the background service environment. Update the VPS relay before connecting a new macOS worker.
