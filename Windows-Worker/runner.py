@@ -581,6 +581,9 @@ class MemoryPlan:
   self.sampled=-100;self.samples={};self.wait=None
   self.offers={};self.floor=0
   self.peerLimits={}
+  self.focusedPeers=set()
+  self.postgres_busy=False
+  self.postgres_waiting=0
   self.options=[]
   self.native_trends={}
   self.lendable=0
@@ -597,8 +600,21 @@ class MemoryPlan:
  def budgets(self,j):
   recent=self.prior(j)
   cost=estimate(projects[j['project']],j['suite'],recent)
+  cfg=projects[j['project']]
+  suite=peer.suite_key(j['suite'])
+  # A file runner or lint pass does not need a full project reservation.
+  # Keep container limits independent and respect explicit profile overrides.
+  if not recent and not cfg.get('jobMiB') and not peer.postgres(cfg,suite):
+   if suite=='lint':cost=min(cost,1792)
+   elif suite.startswith('run-') and suite.endswith('_file') and not cfg.get('runtimes',{}).get(suite[4:-5],{}).get('fixtures'):
+    cost=min(cost,2048)
   small=cost
-  if not recent and not j['suite'].startswith('docker-'):small=max(384,(cost*3+3)//4)
+  if not recent and not suite.startswith('docker-') and not peer.postgres(cfg,suite):small=max(384,(cost*3+3)//4)
+  if not recent and not peer.postgres(cfg,suite) and peer.focused(suite):
+   # Only file, lint and simple test requests. No fixture or build discounts.
+   runtime=cfg.get('runtimes',{}).get(suite[4:-5],{}) if suite.endswith('_file') else {}
+   if not runtime.get('fixtures') and cfg.get('profile')!='fullstack':
+    small=min(small,max(1024,(3*cost+7)//8))
   learned=sum(bool(ok) for _,ok in measurements(recent))>=2
   large=cost if learned else max(cost,min(5120,(cost*5+3)//4))
   return dict(normal=cost,small=min(cost,small),large=large)
@@ -744,8 +760,10 @@ class MemoryPlan:
                                      containerMiB=vm if matched else 0,growthMiB=max(0,need-used),lendableMiB=share))
   self.native_trends=live
   managed=[]
+  self.postgres_busy=any(info.get('postgres') for info in self.native)
   occupants={('shell',*key) for key in live}
   for item in active:
+   if peer.postgres(projects.get(item.get('project'),{}),item.get('suite','')):self.postgres_busy=True
    if item.get('id'):occupants.add(('container',item['id']))
    full=max(item['estimate'],item['peak'])
    fresh=0<=now-item.get('observedAt',now)<=15 and item.get('mode',self.policy.name)==self.policy.name
@@ -864,16 +882,23 @@ class MemoryPlan:
           len(self.blockers)+1==busy and self.blockers<self.occupants and
           now>=self.backfill_after-BACKFILL_COOLDOWN+self.policy.window)
   options=[]
+  self.postgres_waiting=0
   if not engine_ready:queue,hosts=(),()
   for stamp,path,cost in pending:
    try:info,rank=ticket_info(path)
    except (OSError,ValueError,TypeError,AttributeError):continue
+   if self.postgres_busy and info.get('postgres'):
+    self.postgres_waiting+=1
+    continue
    tickets[path]=info
    options.append((rank,stamp,path,cost))
   for path in queue:
    try:
     job,rank=ticket_info(path)
     if not valid(job) or job.get('host')!='local':continue
+    if self.postgres_busy and peer.postgres(projects[job['project']],job['suite']):
+     self.postgres_waiting+=1
+     continue
     tickets[path]=job
     options.append((rank,path.stat().st_mtime,path,self.predict(job)))
    except (OSError,ValueError,TypeError,AttributeError):continue
@@ -1909,12 +1934,14 @@ def serve(launch_id=None,held=None,*,on_demand=False):
     if pending or queue or choice or any(rows for _,rows in plan.offers.values()):
      if stage_busy():hold='preview startup'
      elif not choice and queue and not pending and not engine.ready():hold='Docker unavailable'
+     elif not plan.options and plan.postgres_waiting:hold='waiting for PostgreSQL'
      elif admission.reason:hold=admission.reason
      elif plan.backfill_blocked:hold='older job priority'
      elif not choice or cost>budget:hold='CPU or memory headroom' if budget<free else 'waiting for memory'
      elif isinstance(target,str):hold='next SSH poll'
     if hold and hold!='next SSH poll':snapshot['slotTarget']=busy
-    snapshot.update(queueHold=hold,nextEstimateMiB=cost if choice else None,
+    snapshot.update(postgresBusy=plan.postgres_busy,postgresWaiting=plan.postgres_waiting,
+                    queueHold=hold,nextEstimateMiB=cost if choice else None,
                     dispatchBudgetMiB=budget,baseBudgetMiB=base_budget,growthAllowanceMiB=budget-base_budget,lendableMiB=plan.lendable,
                     smallestWaitingMiB=min((row[3] for row in plan.options),default=None),concurrencyLimit=admission.ceiling,startSpacingSeconds=admission.delay,
                     recentCpuPercent=round(admission.mean*100) if admission.mean is not None else None,
@@ -1957,7 +1984,7 @@ def serve(launch_id=None,held=None,*,on_demand=False):
      if target.suffix=='.wait':
       if local_slots.grant([(stamp,target,cost)],free,history):
        admission.started(time.monotonic());plan.admitted()
-       log('Granted a local Claude check slot occupied='+str(busy+1)+' cpuTarget='+str(admission.ceiling)+' priority='+str(rank)+' waited='+str(int(now-stamp))+'s borrowedMiB='+str(max(0,cost-baseline)))
+       log('Granted a local Claude check slot occupied='+str(busy+1)+' ticket='+target.stem[:10]+' estimateMiB='+str(cost)+' cpuTarget='+str(admission.ceiling)+' priority='+str(rank)+' waited='+str(int(now-stamp))+'s borrowedMiB='+str(max(0,cost-baseline)))
       continue
      selected,j=plan.local_candidate([target],free)
     elif time.time()>nextpoll.get(h,0):
@@ -2027,10 +2054,32 @@ def serve(launch_id=None,held=None,*,on_demand=False):
 def submit_local(j):
  # Publish once before waking the listener. A recovery failure must leave a
  # durable receipt and the same request ID, never invite a duplicate submit.
- t=state/(j['id']+'.tmp')
- t.write_text(json.dumps(j))
- t.rename(t.with_suffix('.request'))
- print('Queued local HEAD',j['id'],j['project'],j['commit'],'priority='+str(j['priority']),flush=True)
+ if os.name=='nt':
+  sid=os.environ.get('CLAUDE_CODE_SESSION_ID','')
+  if sid:j['sourceSession']=hashlib.sha256(sid.encode()).hexdigest()[:10]
+ with (state/'local-submit.lock').open('a+b') as lock:
+  if os.name=='nt':
+   for attempt in range(100):
+    if local_slots._try_lock(lock):break
+    time.sleep(.02)
+   else:raise SystemExit('Submission busy. Nothing queued.')
+  waiting=[]
+  for path in state.glob('*.request'):
+   try:old,_=ticket_info(path)
+   except (OSError,ValueError,TypeError,AttributeError):continue
+   if (old.get('id')==path.stem and
+       all(old.get(k)==j.get(k) for k in ('project','commit','suite','host','failFast'))):
+    j=old
+    print('Already queued local HEAD',j['id'],flush=True)
+    break
+   waiting.append(old)
+  else:
+   if len(waiting)>=20 or sum(old.get('sourceSession')==j.get('sourceSession') for old in waiting)>=4:
+    raise SystemExit('Not queued. Check Worker.ps1 Queue and wait for a completion before submitting more.')
+   t=state/(j['id']+'.tmp')
+   t.write_text(json.dumps(j))
+   t.rename(t.with_suffix('.request'))
+   print('Queued local HEAD',j['id'],j['project'],j['commit'],'priority='+str(j['priority']),flush=True)
  if os.name=='nt':
   try:local_slots.ensure_listener()
   except local_slots.ListenerUnavailable as exc:

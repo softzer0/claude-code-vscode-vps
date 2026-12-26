@@ -325,13 +325,19 @@ else:
     if rank is not None and rank!=j.get('priority',50):
      print('Existing priority retained. Use local-check priority JOBID NUMBER for a queued job.',file=sys.stderr)
     receipt(j);sys.exit(0)
-  if len(queue)>=20:stop('Queue full. Cancel unneeded queued jobs.')
+  if len(queue)>=20:stop('Queue full. Wait for a completion before submitting more. Nothing queued.')
+  session=os.environ.get('CLAUDE_CODE_SESSION_ID')
+  if session:
+   source=hashlib.sha256(session.encode()).hexdigest()[:10]
+   pending=[job for job in queue if job['status']=='queued' and job.get('sourceSession')==source]
+   running=sum(job['status']=='running' for job in queue)
+   if len(pending)>=min(8,max(4,2*running)):
+    stop('Not queued. Waiting jobs from this session: '+str(len(pending))+'. Use local-check queue and wait for a completion. Do not retry in a loop.')
   j=dict(id=secrets.token_hex(8),created=int(time.time()),project=name,commit=sha,suite=cmd,folder=str(path),status='queued')
   j['priority']=50 if rank is None else rank
   j['sizeHint']=hint
   j['submittedNs']=time.time_ns()
-  session=os.environ.get('CLAUDE_CODE_SESSION_ID')
-  if session:j['sourceSession']=hashlib.sha256(session.encode()).hexdigest()[:10]
+  if session:j['sourceSession']=source
   if fail_fast:j['failFast']=True
   if target:j['targetFile']=target
   if cmd.startswith('docker-') and scan_sha is not None and selected_paths:j['dockerFile']=selected_paths[0]

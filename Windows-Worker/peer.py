@@ -15,6 +15,21 @@ def suite_key(suite):
     if suite.startswith('run-') and '_' in suite:return suite.split('_')[0]+'_file'
     return suite
 
+def focused(suite):
+    return suite in ('lint','test') or (suite.startswith('run-') and suite.endswith('_file'))
+
+
+def postgres(cfg,suite):
+    """Serialize PostgreSQL lifecycle work per worker, including custom runtimes."""
+    if cfg.get('profile')=='fullstack' and suite in ('php','check','test'):return True
+    if suite.startswith('run-'):
+        profile=cfg.get('runtimes',{}).get(suite[4:].split('_')[0],{})
+        return profile.get('postgres') is True or any(
+            re.search(r'(?i)\b(?:pg_restore|dropdb|createdb|initdb|pg_ctl|postgres)\b',arg)
+            for arg in profile.get('argv',[]))
+    return False
+
+
 def projects_for(r,host,kind,plan=None):
     roster={}
     for name,cfg in list(r.projects.items()):
@@ -42,8 +57,13 @@ def projects_for(r,host,kind,plan=None):
         # A static overestimate here prevents eligible work from ever reaching
         # the local memory check. Use the same per-suite history on both sides.
         costs={}
+        deferred=[]
         sizes={}
         for suite in names:
+            # Keep advertising unrelated suites and renewing all existing leases.
+            if getattr(plan,'postgres_busy',False) and postgres(cfg,suite):
+                if suite.startswith('run-'):deferred.append(suite)
+                continue
             if plan is None:
                 costs[suite]=min(65536,max(128,r.estimate(cfg,suite)))
                 continue
@@ -52,6 +72,7 @@ def projects_for(r,host,kind,plan=None):
             if budgets['small']!=budgets['large']:sizes[suite]=[budgets['small'],budgets['large']]
         roster[name]={'slug':cfg['slug'],'profile':profile,'suites':costs}
         if sizes:roster[name]['sizes']=sizes
+        if deferred:roster[name]['deferred']=deferred
     return roster
 
 def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
@@ -61,7 +82,12 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
     data={'worker':identity(r.state,kind),'projects':projects_for(r,host,kind,plan),'state':status,'failFast':True,'testIndex':True,
           'busy':min(wire,busy),'slots':min(wire,slots),'free':min(16777216,max(0,int(free))),'renew':renew}
     if plan is not None:
-        data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True,wantSlotLimit=True)
+        data.update(wantOffers=True,minPriority=plan.floor,sizeHints=True,wantSlotLimit=True,wantFocusedHints=True)
+        # The first poll and older coordinators enforce the old 75% lower bound.
+        if host not in plan.focusedPeers:
+            for cfg in data['projects'].values():
+                for suite,pair in cfg.get('sizes',{}).items():
+                    pair[0]=max(pair[0],cfg['suites'][suite]*3//4)
     value=json.loads(r.get(r.ssh(host,'_poll'),input=json.dumps(data).encode(),timeout=14))
     if data.get('wantOffers') and isinstance(value,dict) and 'offers' in value:
         rows=value['offers']
@@ -69,6 +95,8 @@ def poll(r,host,kind,status,busy,slots,free,renew,plan=None):
                 or any(type(n)!=int for n in row) or not 0<=row[0]<=100
                 or not 128<=row[1]<=65536 or not 0<=row[2]<=31536000 for row in rows)):
             raise ValueError('Invalid queue offers')
+        if value.get('focusedHints') is True:plan.focusedPeers.add(host)
+        else:plan.focusedPeers.discard(host)
         maximum=value.get('slotLimit',6)
         if type(maximum) is int and 6<=maximum<=256:plan.peerLimits[host]=maximum
         plan.offers[host]=(time.time(),rows)

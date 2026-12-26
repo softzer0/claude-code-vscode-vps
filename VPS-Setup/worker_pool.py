@@ -27,11 +27,20 @@ def validate(data,projects):
         require(all((s in SUITES or re.fullmatch(r'(?:docker-[a-z][a-z0-9_-]{0,30}|run-[a-z][a-z0-9-]{0,23}(?:_file)?)',s))
                     and type(cost) is int and 128<=cost<=65536 for s,cost in suites.items()))
         result['projects'][name]=suites
+        # A busy database runtime remains discoverable for submissions. Only
+        # advertised costs in projects can grant a lease on this poll.
+        deferred=info.get('deferred',[])
+        require(type(deferred) is list and len(deferred)+len(suites)<=128 and all(
+            type(k) is str and re.fullmatch(r'run-[a-z][a-z0-9-]{0,23}(?:_file)?',k) and k not in suites for k in deferred))
+        if deferred:result.setdefault('deferred',{})[name]=deferred
         sizes=info.get('sizes',{})
         require(type(sizes) is dict and len(sizes)<=len(suites))
         for key,pair in sizes.items():
             require(key in suites and type(pair) is list and len(pair)==2 and all(type(x) is int for x in pair))
-            require(max(128,suites[key]*3//4)<=pair[0]<=suites[key]<=pair[1]<=min(65536,(suites[key]*5+3)//4))
+            minimum=max(128,suites[key]*3//4)
+            if key in ('test','lint') or (key.startswith('run-') and key.endswith('_file')):
+                minimum=min(minimum,max(1024,(3*suites[key]+7)//8))
+            require(minimum<=pair[0]<=suites[key]<=pair[1]<=min(65536,(suites[key]*5+3)//4))
         result['sizes'][name]=sizes
     return result
 
@@ -49,7 +58,9 @@ def runtimes(base,project):
     names=set()
     for f in (base/'workers').glob('*'):
         if PEER.fullmatch(f.name) and not f.is_symlink():
-            names.update(k for k in json.loads(f.read_text())['projects'].get(project,{}) if k.startswith('run-'))
+            record=json.loads(f.read_text())
+            names.update(k for k in record['projects'].get(project,{}) if k.startswith('run-'))
+            names.update(record.get('deferred',{}).get(project,[]))
     return sorted(names)
 
 def order(job):
@@ -113,6 +124,7 @@ def poll(base,data,projects,jobs,save,now=None):
     if data.get('wantOffers') is True:
         reply={'ticket':ticket,'offers':offers[:20]}
         if data.get('wantSlotLimit') is True:reply['slotLimit']=SLOT_LIMIT
+        if data.get('wantFocusedHints') is True:reply['focusedHints']=True
         return reply
     return ticket
 

@@ -57,7 +57,8 @@ with (state/slots.DISPATCH_LOCK).open('a+b') as lock:
     tmp.replace(state/'status.json')
     for _ in range(600):
         for path in (state/'slots').glob('*.wait'):
-            path.rename(path.with_suffix('.live'))
+            # Match the real dispatcher's retry on a transient sharing violation.
+            slots.grant([(0,path,1)],1)
         if (state/'finish').exists():break
         time.sleep(.05)
 (state/'finished').touch()
@@ -453,6 +454,17 @@ class Worker(unittest.TestCase):
         self.assertIn(request['id'],out.getvalue())
         self.assertIn('Do not resubmit',err.getvalue())
         self.assertEqual(list(self.root.glob('*.request')),[path])
+
+    def test_managed_duplicate_before_per_source_limit(self):
+        with contextlib.ExitStack() as stack:
+            if os.name=='nt':stack.enter_context(patch.object(runner.local_slots,'ensure_listener'))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            for i in range(4):
+                runner.submit_local(dict(self.job,host='local',priority=50,id='%016x'%i,commit='%040x'%i))
+            runner.submit_local(dict(self.job,host='local',priority=80,id='a'*16,commit='0'*40))
+            self.assertEqual(len(list(self.root.glob('*.request'))),4)
+            with self.assertRaisesRegex(SystemExit,'Not queued'):
+                runner.submit_local(dict(self.job,host='local',priority=50))
 
     def test_waiting_ticket_rechecks_listener_without_resubmitting(self):
         import local_slots as slots
@@ -2048,7 +2060,7 @@ class Worker(unittest.TestCase):
         ticket=dict(size='large',profile=key)
         def predict(**changes):return slots.forecast(dict(ticket,**changes),h.history)[0]
         self.assertEqual(predict(),4096)
-        self.assertEqual(predict(sizeHint='small'),3072)
+        self.assertEqual(predict(sizeHint='small'),1536)
         self.assertEqual(predict(sizeHint='large'),5120)
         self.assertEqual(predict(profile='-',sizeHint='small'),4096)
         h.learn(key,800,False)
@@ -2182,6 +2194,58 @@ wait('done')"""
                     'vitest run --maxWorkers=2',base+' src/other','docker run node '+base,
                     base+' extra.test.ts'*4):
             self.assertEqual(slots.classify(cmd),'large',cmd)
+
+    @unittest.skipUnless(os.name=='nt','Windows native queue')
+    def test_waiter_pressure_and_postgres_detection(self):
+        import local_slots as slots
+        root=self.root/'slots'
+        root.mkdir()
+        with patch.object(slots,'STATE',self.root),patch.object(slots,'birth',return_value=42):
+            event=dict(tool_name='Bash',session_id='example',cwd=str(self.root),
+                       tool_input={'command':'dropdb --if-exists test_tmp'})
+            source=slots.ticket_options(event,'pnpm test')[2]
+            cmd=slots.hook(event)['hookSpecificOutput']['updatedInput']['command']
+            self.assertIn('--postgres',cmd.splitlines()[0])
+            self.assertFalse(slots.uses_postgres('psql -c "select 1"'))
+            self.assertFalse(slots.uses_postgres('echo "dropdb demo"'))
+            self.assertFalse(slots.uses_postgres("cat <<'EOF'\ndropdb demo\nEOF"))
+            self.assertTrue(slots.uses_postgres('docker exec db psql -c "DROP DATABASE test_tmp"'))
+            self.assertTrue(slots.uses_postgres('DB_HOST=fixture php artisan test'))
+            self.assertTrue(slots.uses_postgres('docker run --network tests php phpunit tests/PostgresFixtureTest.php'))
+            self.assertFalse(slots.uses_postgres('docker run --network=none php phpunit tests/Unit'))
+            for i in range(12):
+                data=dict(pid=123,waiter=124,birth=42,started=42,sourceSession=source if i<4 else 'other')
+                (root/('%032x.wait'%i)).write_text(json.dumps(data))
+                if i==3:
+                    self.assertIsNone(slots.pressure(self.root,'elsewhere'))
+                    self.assertIn('Not queued',slots.hook(event)['hookSpecificOutput']['permissionDecisionReason'])
+            self.assertIn('Not queued',slots.pressure(self.root,'elsewhere'))
+            self.assertEqual(len(list(root.glob('*.wait'))),12)
+            with patch.object(slots,'birth',return_value=43):
+                self.assertIsNone(slots.pressure(self.root,source))
+
+    def test_postgres_busy_skips_only_database_work(self):
+        import peer
+        cfg={'demo':dict(profile='npm',workerHosts=['dev'],slug='sample/repo',
+                         runtimes={'db':dict(postgres=True,argv=['my-test'])})}
+        plan=runner.MemoryPlan()
+        db=self.root/('c'*32+'.wait')
+        other=self.root/('d'*32+'.wait')
+        db.write_text('{"priority":99,"postgres":true}')
+        other.write_text('{}')
+        pending=[(10,db,1024),(15,other,1024)]
+        with patch.object(runner,'projects',cfg),patch.object(runner,'state',self.root):
+            plan.running([dict(project='demo',suite='run-db',estimate=2048,peak=1,used=1)],0)
+            self.assertEqual(plan.choose(pending,[],1,3000,1000)[2],other)
+            self.assertEqual(plan.postgres_waiting,1)
+            for kind in ('windows','linux'):
+                suites=peer.projects_for(runner,'dev',kind,plan)['demo']['suites']
+                self.assertNotIn('run-db',suites)
+                self.assertIn('test',suites)
+                self.assertLess(suites['lint'],suites['check'])
+            plan.running([],0)
+            self.assertEqual(plan.choose(pending,[],0,3000,1000)[2],db)
+            self.assertIn('run-db',peer.projects_for(runner,'dev','linux',plan)['demo']['suites'])
 
     def test_native_priority_labels_and_reorder(self):
         import local_slots as slots
@@ -2818,7 +2882,7 @@ class PoolTests(unittest.TestCase):
             for platform in ('windows','linux','macos'):
                 data=peer.projects_for(runner,'dev',platform,plan)
                 record=self.w.validate(dict(self.data,projects=data),cfg)
-                for hint,expected in [('small',3072),('normal',4096),('large',5120)]:
+                for hint,expected in [('small',1536),('normal',4096),('large',5120)]:
                     job=dict(self.job,sizeHint=hint)
                     self.assertEqual(plan.predict(job),expected)
                     self.assertEqual(self.w.permits(record,job),expected)
@@ -2833,6 +2897,29 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(self.poll(free=cost,projects=data,sizeHints=True)['sizeHint'],'small')
             plan.history(self.job).write_text('[[4100,false]]')
             self.assertGreater(plan.predict(self.job),4900)
+
+    def test_paused_database_runtime_remains_discoverable(self):
+        self.data['projects']['demo']['deferred']=['run-db_file']
+        self.job['suite']='run-db_'+'1'*24
+        self.assertIsNone(self.poll())
+        self.assertIn('run-db_file',self.w.runtimes(self.base,'demo'))
+        self.data['projects']['demo']['deferred']=['run-bad profile']
+        self.assertRaises(ValueError,self.poll)
+
+    def test_smaller_hints_negotiated_per_coordinator_and_never_for_builds(self):
+        import peer
+        plan=runner.MemoryPlan()
+        cfg={'demo':dict(slug='examples/project',profile='npm',jobMiB=4096,workerHosts=['dev','old'])}
+        with patch.object(runner,'projects',cfg),patch.object(runner,'state',self.base), \
+                patch.object(runner,'get',return_value='{"ticket":null,"offers":[],"focusedHints":true}') as rpc:
+            for host,expected in [('dev',3072),('dev',1536),('old',3072)]:
+                peer.poll(runner,host,'linux','busy',1,2,3000,{},plan=plan)
+                wire=json.loads(rpc.call_args.kwargs['input'])
+                ad=self.w.validate(wire,cfg)
+                self.assertEqual(ad['sizes']['demo']['test'][0],expected)
+                self.assertEqual(ad['sizes']['demo']['build'][0],3072)
+            wire['projects']['demo']['sizes']['build'][0]=1536
+            self.assertRaises(ValueError,self.w.validate,wire,cfg)
 
     def test_large_worker_negotiates_each_coordinator_separately(self):
         import peer

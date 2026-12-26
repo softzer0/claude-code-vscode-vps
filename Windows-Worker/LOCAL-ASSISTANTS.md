@@ -23,7 +23,12 @@ Read LOCAL-ASSISTANTS.md in that folder and follow its examples.
    while waiting. Do independent work in the meantime. Don't start a second
    copy, bypass the queue, change worker settings or restart shared services
    to get a slot. If blocked, report the job ID if known and the reason.
-5. Check the actual result before proceeding. Report what ran, the worktree
+5. During a backlog keep at most two waiting checks across this session and
+   its agents. If a request says "Not queued", wait for a completion and
+   inspect Queue before submitting missing work. Do not retry in a loop.
+   Mark hidden PostgreSQL resets with # queue-postgres: shared above the
+   command. Do not repeat a pending database cleanup.
+6. Check the actual result before proceeding. Report what ran, the worktree
    or commit, job ID if available, outcome and a short actionable error.
    Queued, timed out, interrupted, skipped and no-tests are not passes.
    Keep credentials and raw logs private.

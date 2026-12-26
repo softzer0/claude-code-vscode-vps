@@ -211,6 +211,7 @@ def serve():
                             admission.started(time.monotonic())
                             if cost>baseline:r.log('Admitted managed check borrowedMiB='+str(cost-baseline))
                             plan.admitted()
+                            if peer.postgres(r.projects[j['project']],j['suite']):plan.postgres_busy=True
                             free=max(0,remaining-cost)
                         except Exception as ex:
                             plan.offers.pop(host,None)

@@ -10,6 +10,7 @@ def check(cfg):
             and type(cfg['argv']) is list and 1<=len(cfg['argv'])<=64
             and all(isinstance(t,str) and 0<len(t)<=512 and t.isprintable() for t in cfg['argv'])
             and cfg['argv'][0]!='{file}' and cfg['argv'].count('{file}')<=1
+            and type(cfg.get('postgres',False)) is bool
             and type(cfg.get('fixtures',False)) is bool):
         raise ValueError('Invalid worker runtime profile')
     return cfg
@@ -73,6 +74,7 @@ def execute(job,archive,r):
 
 def main():
     p=argparse.ArgumentParser(description='Register a local image once. No build or pull is performed.')
+    p.add_argument('--postgres',action='store_true',help='Serialize this PostgreSQL-heavy runtime with other database resets')
     p.add_argument('--fixtures',action='store_true',help='Require a Windows Docker fixture through the limited CLI bridge')
     p.add_argument('project')
     p.add_argument('name')
@@ -94,6 +96,7 @@ def main():
     if not ident.startswith('sha256:'):ident='sha256:'+ident
     if raw.get('Os',raw.get('OsName','linux'))!='linux':p.error('Expected Linux image')
     cfg=check(dict(argv=a.command,image=ident,fixtures=a.fixtures))
+    if a.postgres:cfg['postgres']=True
     probe='for x in sh tar mkdir sleep chmod'+(' node' if a.fixtures else '')+'; do command -v "$x" >/dev/null || exit 1; done'
     subprocess.run(engine+['run','--rm','--pull=never','--network=none','--cpus=1','--memory=128m',
         '--pids-limit=24','--user=1000:1000','--cap-drop=ALL','--security-opt=no-new-privileges',

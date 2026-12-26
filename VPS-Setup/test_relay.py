@@ -368,6 +368,12 @@ with patch.object(r.time,'monotonic') as clock,patch.object(w,'capacity',return_
             config['second']['profile']='fullstack'
             (library/'projects.json').write_text(json.dumps(config))
             self.assertIn('local-check js',call('run'))
+            first=call('lint',session='focus').split()[0]
+            for suite in ('check','test','build'):call(suite,session='focus')
+            self.assertEqual(first,call('lint',session='focus').split()[0])
+            call('typecheck',session='focus',ok=False)
+            self.assertIn('queued',call('typecheck',session='another'))
+            self.assertIn(first,call('queue'))
 
 
 if __name__=='__main__':unittest.main()

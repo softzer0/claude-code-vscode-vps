@@ -444,7 +444,11 @@ def _forecast(info,history):
     hint=info.get("sizeHint")
     if hint=="large" and successes<2:default=default*5//4
     if not rows:
-        if hint=="small" and PROFILE.fullmatch(info.get("profile","")):default=default*3//4
+        if hint=="small" and PROFILE.fullmatch(info.get("profile","")):
+            # No observation yet. A focused check gets the two-success floor.
+            # Keep compound builds/unknown VM scopes at their old reservation.
+            if info.get('dockerScope') or info.get('postgres'):default=default*3//4
+            else:default=max(1024,default*3//8)
         # The exact profile always wins. Related runs give a bounded
         # starting point only when this workload has never been measured.
         family=info.get('family')
@@ -454,7 +458,7 @@ def _forecast(info,history):
             if peers:
                 peak=max(value for value,_ in peers)
                 safe=peak+max(512,(peak+2)//3)
-                floor=default
+                floor=COSTS[info['size']] if not good and hint=='small' else default
                 if good>=2:floor=max(1024,(default+1)//2)
                 elif good==len(peers)==1:floor=max(1024,(default*3+3)//4)
                 return max(floor,((safe+127)//128)*128),0
@@ -909,13 +913,65 @@ class ShellHistory:
         return cost
 
 
+def uses_postgres(command):
+    # A lane for shared test databases, never a query parser or an SQL rewrite.
+    # Leave reads such as pg_isready and psql -c SELECT outside this queue.
+    text=re.sub(r"(?ms)<<-?\s*(['\x22])(\w+)\1\s*\n.*?^\2[ \t]*$",'',command)
+    text='\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#')
+                   and not (READER.match(line.lstrip()) and not re.search(r'[;&|]|\$\(|\x60',line)))
+    return (bool(re.search(r'(?im)^\s*#\s*queue-postgres:\s*shared\s*$',command))
+            or bool(re.search(r'(?i)(?:^|[\s;/&|])(?:dropdb|createdb|pg_restore)(?:\.exe)?\s',text))
+            or bool(re.search(r'(?i)\bpsql\b',text) and re.search(
+                r'(?i)\b(?:drop|create)\s+database\b|\b(?:drop|create)db\b',text))
+            or bool(re.search(r'(?i)\b(?:phpunit|pest|artisan\s+(?:test|migrate)|pytest|vitest|jest|test)\b',text)
+                    and re.search(r'(?i)\b(?:DB_HOST|PGHOST|DB_CONNECTION\s*=\s*pgsql|postgres|pgsql\b)',text))
+            or bool(re.search(r'(?i)\b(?:phpunit|pest|artisan\s+(?:test|migrate))\b',text)
+                    and re.search(r'(?i)--(?:network|net)(?:=|\s+)(?!none\b)\S+',text)))
+
+
+def pressure(state,source):
+    # Attribute subagents to the parent session. This is a bound on waiting
+    # shells only. Running checks and every accepted ticket stay untouched.
+    root=state/'slots'
+    if os.name!='nt' or not root.is_dir() or root.resolve()!=root:return
+    width=max(1,sum(1 for _ in root.glob('*.live')))
+    session_limit=min(8,max(4,2*width))
+    total_limit=min(32,max(12,4*width))
+    total=own=0
+    for path in root.glob('*.wait'):
+        try:
+            if not TICKET.fullmatch(path.stem) or path.is_symlink() or path.stat().st_size>512:continue
+            info=json.loads(path.read_bytes())
+            if (birth(info['pid'])!=info['birth'] or birth(info['waiter'])!=info['started']):continue
+            total+=1
+            if info.get('sourceSession')==source:own+=1
+        except (OSError,KeyError,ValueError,TypeError,AttributeError,OverflowError):continue
+    if total>=total_limit or own>=session_limit:
+        return (f'Not queued. Waiting checks: {own} from this source, {total} total. '
+                'Keep existing jobs. Wait for a completion and check Worker.ps1 Queue '
+                'before submitting more. Do not retry in a loop or bypass the worker.')
+
+
+def publish_ticket(tmp,path,source):
+    # The hook is a cheap preflight. Serialize the final check to handle
+    # simultaneous calls and explicit slot users, including non-Claude shells.
+    with (STATE/'submit.lock').open('a+b') as lock:
+        for _ in range(100):
+            if _try_lock(lock):break
+            time.sleep(.02)
+        else:raise SystemExit('Submission busy. Nothing queued. Wait for a completion.')
+        reason=pressure(STATE,source)
+        if reason:raise SystemExit(reason)
+        tmp.rename(path)
+
+
 def ticket_options(event,command):
     # Optional first-line directive, identical in Bash and PowerShell. Never
     # copy a command, working directory or raw session identifier to the queue.
     rank=label=hint=None
     for line in command.splitlines():
         line=line.strip()
-        if re.fullmatch(r'#\s*queue-docker:\s*(disposable|keep)',line):continue
+        if re.fullmatch(r'#\s*queue-(?:docker:\s*(?:disposable|keep)|postgres:\s*shared)',line):continue
         if not re.match(r'#\s*queue-(?:priority|size):',line):break
         match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',line,re.ASCII)
         size=re.fullmatch(r'#\s*queue-size:\s*(small|normal|large)',line)
@@ -934,6 +990,8 @@ def hook(event):
     inputs=event.get('tool_input') or {}
     command=inputs.get('command','')
     size=classify(command)
+    pg=uses_postgres(command)
+    if pg and not size:size='light'
     import check_storage,shell_cleanup
     if not size and shell_cleanup.policy(command)=='disposable':size='regular'
     if not size:return
@@ -942,6 +1000,8 @@ def hook(event):
     args=[Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'wait-width',size]
     try:
         options=ticket_options(event,command)
+        reason=pressure(STATE,options[2])
+        if reason:raise ValueError(reason)
         adjusted=check_storage.docker_command(command,BUILD_ENV,state=STATE)
         adjusted,lease=shell_cleanup.mark(adjusted)
     except ValueError as exc:
@@ -953,6 +1013,7 @@ def hook(event):
     if opaque:args.extend(['-',kind])
     elif run and run[1]<=65536:args.extend([family,str(run[1])])
     elif family!='-':args.append(family)
+    if pg:args.insert(6,'--postgres')
     if lease:
         # A separate flag leaves the positional protocol for pre-upgrade waiters intact.
         args.insert(6,'--cleanup='+lease)
@@ -1226,7 +1287,7 @@ def ensure_listener():
         raise ListenerUnavailable('Could not verify or start the Windows worker. Check Worker.ps1 Status.') from exc
 
 
-def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-',lease=None):
+def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint='normal',container='-',family='-',docker_limit='-',lease=None,postgres=False):
     root=STATE/'slots'
     if size not in COSTS or root.resolve()!=root:raise SystemExit('Invalid worker slot')
     root.mkdir(parents=True,exist_ok=True)
@@ -1245,6 +1306,7 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
           'profile':profile,'sizeHint':hint,
           'pid':pid,'birth':opened,'baseline':baseline,
           'waiter':os.getpid(),'started':birth(os.getpid())}
+    if postgres:data['postgres']=True
     if PROFILE.fullmatch(container):data['container']=container
     elif PROFILE.fullmatch(family) and PROFILE.fullmatch(profile):data['family']=family
     if docker_limit in ('build','compound'):
@@ -1255,8 +1317,10 @@ def wait(size,shell_pid=None,rank='50',label='shell',source='-',profile='-',hint
     if not data['birth'] or not data['started']:raise SystemExit('Cannot identify the calling shell.')
     path=root/(secrets.token_hex(16)+'.wait')
     tmp=path.with_suffix('.new')
-    tmp.write_text(json.dumps(data,separators=(',',':')))
-    tmp.rename(path)
+    try:
+        tmp.write_text(json.dumps(data,separators=(',',':')))
+        publish_ticket(tmp,path,source)
+    finally:tmp.unlink(missing_ok=True)
     try:
         await_grant(path,STATE/'status.json',restore=ensure_listener)
         if lease:
@@ -1294,7 +1358,13 @@ def await_grant(path,heartbeat,*,restore=None):
     verified=False
     last_good=time.monotonic()
     next_check=0
+    # Only trim the idle Python waiter itself, never the user's shell or tests.
+    trim_at=time.monotonic()+12
     while not live.is_file():
+        if os.name=='nt' and time.monotonic()>=trim_at:
+            trim_at=float('inf')
+            try:api.SetProcessWorkingSetSize(ctypes.c_void_p(-1),ctypes.c_size_t(-1),ctypes.c_size_t(-1))
+            except (OSError,AttributeError):pass
         if restore and time.monotonic()>=next_check:
             try:
                 if restore():
@@ -1343,6 +1413,9 @@ def queue_guidance(folder,enable):
           "or `# queue-size: large` for a heavy build. Omit when uncertain. In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
           "Replace Queue with `Priority -JobId ID -Priority 80` to reorder a waiting job across sessions. "
           "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work. "
+          "Keep at most two checks waiting per session across agents when the queue is busy. If not queued, wait for "
+          "a completion before submitting again. Never count a deferred command as run. Use '# queue-postgres: shared' "
+          "for hidden PostgreSQL migrations or fixture resets. Avoid parallel resets and repeated cleanup attempts. "
           "For a self-contained disposable Node test bundle prefer `python \""+
           (ROOT/'check_storage.py').as_posix()+"\" node FILE.mjs` (no host mounts, dependencies or network). "
           "Use the native runner for Windows, network, sibling file or installed dependency requirements. "
@@ -1398,7 +1471,9 @@ if __name__=='__main__':
     sys.path.insert(0,str(ROOT))
     if mode in ('wait','wait-width'):
         lease=sys.argv.pop(2)[10:] if len(sys.argv)>2 and sys.argv[2].startswith('--cleanup=') else None
-        if len(sys.argv) in (7,9,10,11,12):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1],lease=lease)
+        pg=len(sys.argv)>2 and sys.argv[2]=='--postgres'
+        if pg:sys.argv.pop(2)
+        if len(sys.argv) in (7,9,10,11,12):width=wait(sys.argv[2],sys.argv[-1],*sys.argv[3:-1],lease=lease,postgres=pg)
         elif lease:sys.exit('Invalid Docker cleanup ticket')
         else:width=wait(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else None)
         if mode=='wait-width':print(width)
