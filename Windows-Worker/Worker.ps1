@@ -12,9 +12,11 @@ param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias,
   [ValidatePattern('^(?:100|[1-9]?[0-9])$')][string]$Priority='50',
-  [ValidatePattern('^(?:[0-9a-f]{16}|[0-9a-f]{32})$')][string]$JobId
+  [ValidatePattern('^(?:[0-9a-f]{16}|[0-9a-f]{32})$')][string]$JobId,
+  [string]$Target
 )
 $ErrorActionPreference='Stop'
+if($PSBoundParameters.ContainsKey('Target') -and ($Action -ne 'Submit' -or !$Target)){throw 'Use -Target with Submit and a repository-relative file.'}
 if($OnDemand -and ($Action -ne 'Start' -or !$ListenerOnly)){throw 'On-demand recovery requires Start -ListenerOnly.'}
 $scriptPath=Join-Path $PSScriptRoot 'runner.py'
 $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -107,6 +109,7 @@ if($Action -eq 'Mode'){
 }elseif($Action -eq 'Submit'){
   if(!$Project){throw 'Use -Project with a name from List.'}
   $flags=@()
+  if($Target){$flags+=@('--target',$Target)}
   if($FailFast){$flags+='--fail-fast'}
   & $python -B $scriptPath submit $Project $Suite @flags --priority $Priority --size $Size.ToLowerInvariant()
 }else{

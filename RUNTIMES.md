@@ -48,10 +48,10 @@ Commit a lockfile when separate VPS queues or CI must agree. Custom overrides, p
 
 ## Cache behavior
 
-`local-check status JOBID` includes the runtime and cache result. A new dependency image shows `cache=created`, a repeat shows `cache=hit` and a project needing only the base image shows `cache=base`. A failure during setup cannot count as a pass.
+`local-check status JOBID` includes the runtime and cache result. A new automatic image shows `cache=created` and a repeat shows `cache=hit`. A failure during setup cannot count as a pass.
 
 - The cache key includes the project, SSH alias, base image ID, preparation recipe and dependency inputs. A source-only edit reuses the image. Changing the lockfile or relevant manifests prepares another image. Concurrent jobs for the same project wait for the first preparation.
-- Automatic Node images include `busybox sh` alongside the existing shells. Windows and Linux workers use the same digest-pinned official BusyBox image. On first use the worker upgrades older caches without reinstalling dependencies or changing lockfiles. Later runs reuse the updated image.
+- All automatic images include `busybox sh`, including dependency-free Python jobs. Windows and Linux workers use the same digest-pinned official BusyBox image. On first use the worker upgrades older caches without reinstalling dependencies or changing lockfiles. Later runs reuse the updated image. Operator-supplied images remain unchanged.
 - The worker retains up to three recent dependency tags per project and host. Each worker maintains its own local cache. Pull an updated base image on that worker to refresh the base. Cache images contain private dependency metadata and packages. Keep them local.
 - Existing specialized Node registrations keep their original suite commands and can reuse dependency images for supported inputs. `cache=legacy` identifies a fallback to their existing installer. Full-stack services, Docker fixture tests and browser layout jobs retain separate setup. Explicitly registered `run` commands always use their pinned images.
 
@@ -73,6 +73,17 @@ python .\Windows-Worker\runtime_jobs.py sample one my-rust-tests:1 /opt/tools/ch
 On Linux use the installed `~/.local/share/claude-worker/runtime_jobs.py` with the same arguments. The helper checks the local image and records its immutable ID and an argument list in the worker's private project configuration. The profile name starts with a lowercase letter. Use at most 24 letters, digits and hyphens. Register a profile once for a family of tests, independent of branch, commit or file. Use the same profile names and matching tools on workers serving the same repository.
 
 A standalone `{file}` argument accepts one committed repository-relative file. The worker resolves the file against the job archive. The client selects a registered profile and a file. Only the worker operator can set the executable, options and image. Avoid putting secrets in commands or images.
+
+### Submit from a registered Windows checkout
+
+For a project with a local checkout path, select a registered runtime by name. The first command below runs the entire approved command. The second selects a committed regular file for a profile with a `{file}` argument. Submit only the one you need.
+
+```powershell
+.\Windows-Worker\Worker.ps1 Submit -Project sample -Suite run-rust
+.\Windows-Worker\Worker.ps1 Submit -Project sample -Suite run-one -Target crates/example/tests/basic.rs
+```
+
+The worker takes the registered checkout's HEAD. A file ticket stores a hash of its path and the worker checks the exact file in that commit's archive. Fixture profiles still require their registered SSH host. A trusted Linux image with a fixed command is also the route for stacks without automatic dependency preparation, such as Rails, Spring, .NET or Flutter. Each runtime has its own memory history.
 
 ### Submit from the VPS
 

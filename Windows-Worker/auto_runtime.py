@@ -34,7 +34,7 @@ ENV = ['CI=1', 'HOME=/tmp/runner', 'GIT_TERMINAL_PROMPT=0',
        'npm_config_update_notifier=false', 'PYTHONNOUSERSITE=1', 'PIP_DISABLE_PIP_VERSION_CHECK=1']
 NODE_PATH = 'PATH=/tmp/tools/bin:/usr/local/bin:/usr/bin:/bin'
 # Official BusyBox 1.37.0-musl multi-platform index. The default glibc
-# variant needs a newer libc than the Debian Bookworm Node images provide.
+# variant needs a newer libc than some of the Debian worker images provide.
 BUSYBOX_IMAGE = 'docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d'
 BUSYBOX_LABEL = 'dev.claude.busybox'
 
@@ -489,7 +489,7 @@ def install_busybox(r, name):
     r.dc('exec','-i',name,'sh','-ec',
          'mkdir -p /tmp/tools/bin; cd /tmp/tools/bin; '
          'file=$(mktemp); cat > "$file"; chmod 755 "$file"; mv -T "$file" busybox; '
-         'test "$(command -v busybox)" = /tmp/tools/bin/busybox; busybox sh -c true',
+         'export PATH="/tmp/tools/bin:$PATH"; test "$(command -v busybox)" = /tmp/tools/bin/busybox; busybox sh -c true',
          input=binary,timeout=30)
 
 
@@ -497,9 +497,8 @@ def dependency_image(job,r,plan,base,key):
     tag='localhost/claude-check-deps:'+key
     labels={}
     cached=inspect(r,tag,key,labels)
-    node=plan.language=='node'
     job.cache='hit' if cached else 'preparing'
-    if not cached or (node and labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE):
+    if not cached or labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE:
         # Under the project lock, upgrade an owned cache in place from its
         # immutable image ID. Existing containers keep running the old image.
         install=not cached and bool(plan.install)
@@ -508,12 +507,10 @@ def dependency_image(job,r,plan,base,key):
             if install:
                 upload_inputs(job,r,name,plan)
                 job.cmd(name,'dependencies',plan.install,timeout=1500)
-            changes=[]
-            if node:
-                job.stage='dependencies'
-                job.progress(0,0)
-                install_busybox(r,name)
-                changes=['--change','LABEL '+BUSYBOX_LABEL+'='+BUSYBOX_IMAGE]
+            job.stage='dependencies'
+            job.progress(0,0)
+            install_busybox(r,name)
+            changes=['--change','LABEL '+BUSYBOX_LABEL+'='+BUSYBOX_IMAGE]
             job.stage='save-image'
             job.progress(0,0)
             r.dc('commit',*changes,name,tag,timeout=210)
@@ -521,7 +518,7 @@ def dependency_image(job,r,plan,base,key):
             r.dc('rm','-f','-v',name,timeout=45)
         labels.clear()
         cached=inspect(r,tag,key,labels)
-        if not cached or (node and labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE):
+        if not cached or labels.get(BUSYBOX_LABEL)!=BUSYBOX_IMAGE:
             raise Unsupported('Could not verify the prepared image.')
         job.cache='created'
     return cached
@@ -545,9 +542,6 @@ def prepare(job,r,plan):
             base=inspect(r,ref)
             if not base:
                 raise Unsupported('Base image unavailable. Check the worker registry connection.')
-        if not plan.install and plan.language!='node':
-            job.cache='base'
-            return start(job,r,plan,base,False,cache_key(plan,base,project))
         prepared=plan
         if plan.resolve:
             raw,path,identity,limit,publish=resolve_node_lock(job,r,plan,base,project,scope)
@@ -719,4 +713,5 @@ def execute(job, archive, r):
     elif plan.language=='node':
         job.node(archive,ready=(n,plan.manager),requested=suite)
     else:
-        job.cmd(n,suite,plan.command)
+        # Preserve the image's language-specific PATH, including Go and Rust.
+        job.cmd(n,suite,'export PATH="/tmp/tools/bin:$PATH"; '+plan.command)

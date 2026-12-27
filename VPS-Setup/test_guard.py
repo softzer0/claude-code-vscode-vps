@@ -54,6 +54,23 @@ sed -i '/^- \[local-check logs\]/a - [local-format imports](local-format-imports
  ('allow',"git diff -- packages/cli/tests/test.ts"),
 ])
 class ResourceGuard(unittest.TestCase):
+ def test_additional_toolchains_in_source_and_standalone_guard(self):
+    source=(base/'guard.py').read_text(encoding='utf8')
+    rules=(base.parent/'Windows-Worker'/'workloads.py').read_text(encoding='utf8')
+    embedded={'__name__':'standalone'}
+    exec(compile(source.replace('# INSERT_WORKLOADS',rules),'standalone','exec'),embedded)
+    for check in (blocked,embedded['blocked']):
+        for command in ('./gradlew :lib:test','./mvnw verify','dotnet test','bundle exec rspec spec/auth_spec.rb',
+                        'php vendor/bin/phpstan analyse','uv run ruff check src','python manage.py test',
+                        'flutter test','mix test','cmake --build out','swift test','go vet ./...','cargo clippy',
+                        'cd app && env CI=1 dart analyze','ctest --test-dir build','deno check main.ts'):
+            with self.subTest(command=command):
+                self.assertTrue(check(command))
+        for command in ('git log --grep="bundle exec rspec"','rg "dotnet test" src','cat notes.md',
+                        'local-check run phpstan','dotnet --info','go version','ruby -e "puts 1"'):
+            with self.subTest(command=command):
+                self.assertFalse(check(command))
+
  def test_existing_examples(self):
     for expected,command in cases:
         with self.subTest(command=command):

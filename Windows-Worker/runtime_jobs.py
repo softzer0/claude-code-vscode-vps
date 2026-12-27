@@ -35,8 +35,11 @@ def execute(job,archive,r):
     job.stage='runtime-profile'
     j=job.j
     profile=r.projects[j['project']]
-    if j['host'] not in profile.get('workerHosts',profile.get('dockerDiscovery',{})):raise ValueError('Unregistered host')
+    if j['host']=='local':
+        if not profile.get('path'):raise ValueError('Missing registered checkout')
+    elif j['host'] not in profile.get('workerHosts',profile.get('dockerDiscovery',{})):raise ValueError('Unregistered host')
     cfg,command=resolve(archive,j['suite'],profile)
+    if j['host']=='local' and cfg.get('fixtures'):raise ValueError('Fixtures need a registered SSH host')
     image=cfg['image']
     try:r.dc('image','inspect',image,'--format','{{.Id}}')
     except r.sp.CalledProcessError:

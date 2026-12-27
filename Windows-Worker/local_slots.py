@@ -85,13 +85,22 @@ def classify(command):
     # Quoted examples and simple read-only commands do not need a slot.
     if not command or ('local_slots.py' in command.splitlines()[0] and 'wait' in command.splitlines()[0]):return None
     command=re.sub(r"(?ms)<<-?\s*(['\x22])(\w+)\1\s*\n.*?^\2[ \t]*$",'',command)
+    import workloads
     sizes=[]
+    # Explicit admission for an unknown tool. It cannot lower a known class.
+    for line in command.splitlines():
+        if not line.strip().startswith('#'):break
+        match=re.fullmatch(r'#\s*queue-class:\s*(light|regular|large)',line.strip())
+        if match:sizes.append(match[1])
     for part in re.split(r'[;&|\n]',command):
         part=part.strip()
         if not part or part.startswith('#'):continue
         if READER.match(part) and '$(' not in part and chr(96) not in part:continue
         value=part.replace('\\','/').replace('"','').replace("'","")
-        if not HEAVY.search(value) and not re.search(r'(?i)\bcheck_storage\.py\s+node\s+',value):continue
+        if not HEAVY.search(value) and not re.search(r'(?i)\bcheck_storage\.py\s+node\s+',value):
+            size=workloads.workload_text(part)
+            if size:sizes.append(size)
+            continue
         if re.search(r'\b(?:lint|eslint)\b',value,re.I):sizes.append('light')
         elif re.search(r'\b(?:phpunit|pytest|pest|artisan|typecheck|tsc|install)\b',value,re.I):sizes.append('regular')
         elif bounded_vitest(value):sizes.append('regular')
@@ -339,7 +348,8 @@ def command_shape(cwd,command):
     if 'vitest' in args and args.count('--maxWorkers')==1:
         pos=args.index('--maxWorkers')
         if pos+1<len(args) and args[pos+1].isdigit():args[pos:pos+2]=['--maxWorkers='+args[pos+1]]
-    if not re.fullmatch(r'(?:[.]/node_modules/.bin/)?(?:pnpm|npm|npx|yarn|bun|vitest|jest|node|tsc|tsgo|eslint|pytest|python3?|cargo|go|dotnet|turbo)(?:\.cmd)?',args[0]):return None
+    import workloads
+    if not workloads.workload_size(args) and not re.fullmatch(r'(?:[.]/node_modules/.bin/)?(?:pnpm|npm|npx|yarn|bun|vitest|jest|node|tsc|tsgo|eslint|pytest|python3?|cargo|go|dotnet|turbo)(?:\.cmd)?',args[0]):return None
     shape=[]
     for arg in args:
         if arg in ('--reporter=dot','--reporter=default','--reporter=verbose'):continue
@@ -347,6 +357,9 @@ def command_shape(cwd,command):
             arg=Path(arg).parent.as_posix()+'/*.'+arg.rsplit('.',2)[-2]+'.'+arg.rsplit('.',1)[-1]
         elif not arg.startswith('-') and re.fullmatch(r'[\w./-]*\btest_\w+\.py',arg):
             arg=Path(arg).parent.as_posix()+'/test_*.py'
+        elif not arg.startswith('-') and re.fullmatch(r'[\w./-]+',arg):
+            testfile=re.fullmatch(r'\w+?(_(?:spec|test)\.(?:rb|py|go|dart|exs)|(?:Tests?|Spec)\.(?:php|java|kt|cs|scala|swift))',Path(arg).name)
+            if testfile:arg=Path(arg).parent.as_posix()+'/*'+testfile[1]
         shape.append(arg)
     return ['workload-v2',common,relative,shape]
 
@@ -354,7 +367,7 @@ def command_shape(cwd,command):
 def fingerprint(event,command):
     # Labels and priority are routing metadata, not part of the workload.
     lines=command.splitlines()
-    while lines and re.match(r'#\s*queue-(?:priority|size):',lines[0].strip()):lines=lines[1:]
+    while lines and re.match(r'#\s*queue-(?:priority|size|class):',lines[0].strip()):lines=lines[1:]
     if not event.get('cwd'):return '-'
     body='\n'.join(lines).strip()
     if EXTERNAL.search(re.sub(r'(?i)\.docker\.(?=(?:test|spec)\.)','.',body)):
@@ -377,7 +390,7 @@ def fingerprint(event,command):
 def family_key(event,command):
     """Pool similar targeted tests inside one repository, package and runner."""
     if not event.get('cwd'):return '-'
-    body=re.sub(r'\A(?:\s*#\s*queue-(?:priority|size):[^\n]*\n)*','',command)
+    body=re.sub(r'\A(?:\s*#\s*queue-(?:priority|size|class):[^\n]*\n)*','',command)
     shape=command_shape(event['cwd'],body)
     if not shape:return '-'
     _,common,relative,args=shape
@@ -397,10 +410,10 @@ def family_key(event,command):
         elif arg.startswith(('--testNamePattern=','--test-name-pattern=')):
             arg=arg.partition('=')[0]+'=<match>'
             targeted=True
-        elif ('*.' in arg or 'test_*.' in arg) and '..' not in arg.split('/'):
+        elif ('*.' in arg or 'test_*.' in arg or '/*' in arg) and '..' not in arg.split('/'):
             # Retain the package prefix, collapsing only subdirectories of
             # conventional source/test roots. Never fold an unknown path.
-            match=re.fullmatch(r'((?:[^/]+/)*?(?:src|tests?|__tests__)/)(?:[^/]+/)*([^/]+)',arg)
+            match=re.fullmatch(r'((?:[^/]+/)*?(?:src|tests?|spec|__tests__)/)(?:[^/]+/)*([^/]+)',arg)
             if match:
                 arg=match[1]+match[2]
                 targeted=True
@@ -919,6 +932,9 @@ def uses_postgres(command):
     text=re.sub(r"(?ms)<<-?\s*(['\x22])(\w+)\1\s*\n.*?^\2[ \t]*$",'',command)
     text='\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#')
                    and not (READER.match(line.lstrip()) and not re.search(r'[;&|]|\$\(|\x60',line)))
+    if re.search(r'(?i)\b(?:PGHOST|PGDATABASE|DB_CONNECTION\s*=\s*pgsql)\b|postgres(?:ql)?://',text):
+        import workloads
+        if any(workloads.workload_text(seg) for seg in re.split(r'[;&|\n]',text)):return True
     return (bool(re.search(r'(?im)^\s*#\s*queue-postgres:\s*shared\s*$',command))
             or bool(re.search(r'(?i)(?:^|[\s;/&|])(?:dropdb|createdb|pg_restore)(?:\.exe)?\s',text))
             or bool(re.search(r'(?i)\bpsql\b',text) and re.search(
@@ -971,7 +987,7 @@ def ticket_options(event,command):
     rank=label=hint=None
     for line in command.splitlines():
         line=line.strip()
-        if re.fullmatch(r'#\s*queue-(?:docker:\s*(?:disposable|keep)|postgres:\s*shared)',line):continue
+        if re.fullmatch(r'#\s*queue-(?:docker:\s*(?:disposable|keep)|postgres:\s*shared|class:\s*(?:light|regular|large))',line):continue
         if not re.match(r'#\s*queue-(?:priority|size):',line):break
         match=re.fullmatch(r'#\s*queue-priority:\s*(100|[1-9]?[0-9])(?:\s+([\w.-]{1,48}))?',line,re.ASCII)
         size=re.fullmatch(r'#\s*queue-size:\s*(small|normal|large)',line)
@@ -989,6 +1005,12 @@ def hook(event):
     if tool not in ('Bash','PowerShell'):return
     inputs=event.get('tool_input') or {}
     command=inputs.get('command','')
+    for line in command.splitlines():
+        line=line.strip()
+        if not line.startswith('#'):break
+        if re.match(r'#\s*queue-class:',line) and not re.fullmatch(r'#\s*queue-class:\s*(light|regular|large)',line):
+            return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny',
+                    'permissionDecisionReason':'Use # queue-class: light, regular or large for an unfamiliar tool.'}}
     size=classify(command)
     pg=uses_postgres(command)
     if pg and not size:size='light'
@@ -1020,7 +1042,8 @@ def hook(event):
     # Only the validated digit crosses back to the shell. Capture the parent
     # before command substitution so the ticket belongs to the actual shell.
     keys=('TURBO_CONCURRENCY','npm_config_workspace_concurrency','GOMAXPROCS',
-          'RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL')
+          'RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL',
+          'DOTNET_PROCESSOR_COUNT','CTEST_PARALLEL_LEVEL','PYTEST_XDIST_AUTO_NUM_WORKERS')
     if tool=='Bash':
         prefix='__cw_pid=$(< /proc/$BASHPID/winpid); __cw_tasks=$('+shlex.join(args)+' "$__cw_pid") || exit $?\n'
         prefix+='case "$__cw_tasks" in 1|2) ;; *) exit 1 ;; esac\n'
@@ -1415,6 +1438,7 @@ def queue_guidance(folder,enable):
           "or `# queue-size: large` for a heavy build. Omit when uncertain. In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
           "Replace Queue with `Priority -JobId ID -Priority 80` to reorder a waiting job across sessions. "
           "Append `-SshAlias ALIAS` for a registered VPS queue. Never resubmit to reorder or interrupt running work. "
+          "For an unfamiliar runner include a leading '# queue-class: regular' line (large for a full suite, light for lint). "
           "Keep at most two checks waiting per session across agents when the queue is busy. If not queued, wait for "
           "a completion before submitting again. Never count a deferred command as run. Use '# queue-postgres: shared' "
           "for hidden PostgreSQL migrations or fixture resets. Avoid parallel resets and repeated cleanup attempts. "

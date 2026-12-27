@@ -376,13 +376,13 @@ def estimate(profile,suite,history=()):
  passed=sum(ok is True for _,ok in samples)
  completed=passed+sum(ok=='tests-failed' for _,ok in samples)
  floor=max(384,initial//2) if completed>=2 else initial
- # The coordinator collapses per-file arguments to one key per runtime.
- # Let the first clean targeted measurement inform the next related file.
- targeted=suite.startswith('run-') and '_' in suite and not cfg.get('fixtures')
+ # One history per registered command or per file-taking runtime. Avoid
+ # discounting database resets and unobserved fixture processes.
+ runtime=suite.startswith('run-') and not cfg.get('fixtures') and not peer.postgres(profile,suite)
  # Preserve a measured typecheck's first reduction across partial runs.
  # A partial run may still raise the padded peak, never lower it.
- first=passed==1 and (len(samples)==1 or suite=='typecheck')
- if first and (suite in ('test','check','typecheck','build') or targeted) and kind!='fullstack':
+ first=passed==1 and (len(samples)==1 or suite=='typecheck' or runtime)
+ if first and (suite in ('test','check','typecheck','build') or runtime) and kind!='fullstack':
   floor=max(384,(initial*3+3)//4)
  # Fixture runs can miss short-lived containers. Never discount on idle samples.
  if suite.startswith('docker-') or (suite.startswith('run-') and cfg.get('fixtures')):
@@ -1557,7 +1557,8 @@ class Job:
    # A stage reads the latest worker decision. Never rewrite user commands.
    width=str(1 if '--workspace-concurrency=' in line or '--concurrency=' in line else self.parallelism)
    env=[arg for key in ('TURBO_CONCURRENCY','npm_config_workspace_concurrency',
-        'GOMAXPROCS','RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL')
+        'GOMAXPROCS','RAYON_NUM_THREADS','CARGO_BUILD_JOBS','CMAKE_BUILD_PARALLEL_LEVEL',
+        'DOTNET_PROCESSOR_COUNT','CTEST_PARALLEL_LEVEL','PYTEST_XDIST_AUTO_NUM_WORKERS')
         for arg in ('-e',key+'='+width)]
    env+=container_temp(projects.get(self.j.get('project'),{}))
    proc=sp.Popen(docker+['exec',*env,'-w','/tmp/project',name,'sh','-ec',line],stdout=f,stderr=sp.STDOUT,creationflags=getattr(sp,'CREATE_NO_WINDOW',0))
@@ -1808,8 +1809,18 @@ class Job:
    else:log(j['id']+' saved for automatic result delivery')
   return result
 
-def local_job(name,suite):
- if name not in projects or suite not in ('test','check','lint','typecheck','build','js','php','incident','layout'):raise ValueError()
+def local_job(name,suite,target=None):
+ if name not in projects:raise ValueError('Unknown project')
+ cfg=projects[name]
+ if suite.startswith('run-'):
+  import runtime_jobs
+  if not re.fullmatch(runtime_jobs.NAME,suite[4:]) or suite[4:] not in cfg.get('runtimes',{}):
+   raise ValueError('Choose a runtime registered on this worker')
+  runtime=runtime_jobs.check(cfg['runtimes'][suite[4:]])
+  if runtime.get('fixtures'):raise ValueError('Submit fixture profiles from their registered SSH host')
+  if ('{file}' in runtime['argv'])!=(target is not None):raise ValueError('Check the registered runtime file argument')
+ elif target is not None or suite not in ('test','check','lint','typecheck','build','js','php','incident','layout') or cfg.get('profile')=='runtime':
+  raise ValueError('Use a supported suite or run-NAME for a registered runtime')
  if suite=='layout' and layout_settings(projects[name]) is None:raise ValueError('Layout not enabled')
  profile=projects[name].get('profile','npm')
  if suite in ('js','php') and profile!='fullstack' or suite=='incident' and profile!='monorepo' or suite=='typecheck' and profile in ['editor','static-site']:raise ValueError('Unsupported suite')
@@ -1817,6 +1828,15 @@ def local_job(name,suite):
  if not src:raise ValueError('Supply a verified local checkout path or submit from SSH.')
  sha=get(['git','-C',src,'rev-parse','HEAD'])
  if not re.fullmatch('[a-f0-9]{40}',sha):raise ValueError()
+ if target is not None:
+  target=target.replace('\\','/').removeprefix('./')
+  if (not re.fullmatch(r'[a-zA-Z0-9_@.][a-zA-Z0-9_@. /+-]{0,239}',target)
+      or any(part in ('','.','..','.git') for part in target.split('/'))):
+   raise ValueError('Use a repository-relative file')
+  entry=get(['git','-C',src,'--literal-pathspecs','ls-tree',sha,'--',target])
+  if not entry.startswith(('100644 blob ','100755 blob ')) or entry.partition('\t')[2]!=target:
+   raise ValueError('Expected a committed regular file')
+  suite+='_'+hashlib.sha256(target.encode()).hexdigest()[:24]
  return {'project':name,'host':'local','suite':suite,'id':secrets.token_hex(8),'commit':sha,'lease':'0'*32}
 class EngineHealth:
  # Keep at most one probe in flight. A slow CLI or a wedged pipe can deny
@@ -2267,7 +2287,10 @@ if __name__=='__main__':
    rank=parse_priority(args[-1]);args=args[:-2]
   fast=args[-1:]==['--fail-fast']
   if fast:args=args[:-1]
-  j=local_job(*args)
+  if len(args) not in (2,4) or len(args)==4 and args[2]!='--target':
+   sys.exit('Use submit PROJECT SUITE [--target FILE]')
+  try:j=local_job(*args[:2],target=args[3] if len(args)==4 else None)
+  except ValueError as exc:sys.exit(str(exc))
   j['priority']=rank;j['sizeHint']=hint
   if fast:
    if j['suite'] not in ('test','check'):sys.exit('Use --fail-fast with test or check')

@@ -8,6 +8,13 @@ import re
 import shlex
 import sys
 
+# INSERT_WORKLOADS
+if 'workload_size' not in globals():
+    # Use the same rules from a checkout and in the self-contained installed hook.
+    from pathlib import Path
+    import runpy
+    workload_size=runpy.run_path(str(Path(__file__).resolve().parents[1]/'Windows-Worker'/'workloads.py'))['workload_size']
+
 TOOLS = r'(?:turbo|vitest|jest|playwright|phpunit|pest|pytest|tsc|tsgo|vue-tsc|tsup|vite|nest|biome|prettier|eslint|webpack|esbuild|rollup|next|astro|cargo|mvn|gradle|make|gmake|buildx|npx|bunx)'
 PKG = r'(?:pnpm|npm|yarn|bun|composer|corepack)\b[^;&|\n]*?\b(?:i|ci|install|add|update|rebuild|run|build|check|lint|format|test|typecheck|layout|exec|dlx|recursive|prepare|dev|start)\b'
 OTHER = r'(?:node\s+--test|php\s+artisan\s+test|docker(?:\s+compose)?\s+(?:build|run|up)|go\s+(?:test|build)|python[0-9.]*\s+-m\s+(?:pytest|unittest)|pip[0-9.]*\s+install)'
@@ -206,6 +213,7 @@ def reason_for(command):
     if reason:return reason+BULK_HINT
     if build_command(text):
         return ('Use local-format for one file or local-check test, build, lint, check or typecheck. '
+                'For other toolchains list approved targets with local-check run. Preserve the requested scope. '
                 'For browser layout run local-check layout separately in the opted-in checkout. '
                 'Check local-check status JOBID. Do not retry directly.')
     return None
@@ -517,7 +525,7 @@ def build_command(text):
            or tool=='git' and args[:1] in (['grep'],['log'],['show'],['status'],['diff']) and not any(a.startswith(('--exec','--ext-diff','--open-files-in-pager','-O')) for a in args)
            or tool=='gh' and args[:2] in (['issue','view'],['pr','view']))
         if reader and not active:continue
-        if heavy(seg) or heavy(' '.join(words)):return True
+        if workload_size(words) or heavy(seg) or heavy(' '.join(words)):return True
         if tool in ('yarn','pnpm') and not args:return True
     return False
 

@@ -66,6 +66,9 @@ foreach ($name in $selected) {
     }
     $scriptText=$scriptText.Replace('INSERT_WATCHER_INSTALLER',$installer).Replace('INSERT_WATCHER_BASE64',$watcherData)
     $hook=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guard.py')).Replace("`r","")
+    $rules=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Windows-Worker\workloads.py')).Replace([string][char]13,'')
+    if (!$hook.Contains('# INSERT_WORKLOADS')) {throw 'Guard template is missing its workload rules marker.'}
+    $hook=$hook.Replace('# INSERT_WORKLOADS',$rules)
     $scriptText=$scriptText.Replace('INSERT_GUARD_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook)))
     $usage=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'claude-usage.py')).Replace([string][char]13,'')
     $scriptText=$scriptText.Replace('INSERT_USAGE_BASE64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($usage)))

@@ -59,7 +59,15 @@ Use a recognized Bash or PowerShell command in its own tool call, from the corre
 pnpm exec vitest run src/search.test.ts
 ~~~
 
-The hook adds the slot wait. These comments alone do nothing in a terminal or a harness without the hook. If an unfamiliar command bypasses detection, use an explicit route for the next run. Never submit the same work twice to verify admission.
+The hook adds the slot wait. These comments alone do nothing in a terminal or a harness without the hook. For an unfamiliar runner or a custom wrapper, request a slot explicitly on the first run.
+
+~~~sh
+# queue-class: regular
+# queue-priority: 65 focused-check
+./tools/project-check tests/example
+~~~
+
+Use `light` for a small scan, `regular` for a focused check and `large` for full suites or builds. A class requests admission even when the tool is unknown and cannot lower an automatically detected class. A size hint adjusts the RAM estimate. Never submit the same work twice to verify admission.
 
 For disposable Docker tests prefer foreground `docker run --rm`. Keep temporary fixtures and their test together in one call with `# queue-docker: disposable`. See [ownership and cleanup](README.md#disposable-resources-in-local-claude-commands) before using this with a database or image.
 
@@ -101,7 +109,7 @@ if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "Registered HEAD diff
 & "$w\Worker.ps1" Submit -Project $name -Suite check -Size normal -Priority 50
 ~~~
 
-Select a supported suite such as `test`, `lint`, `typecheck`, `build` or `check`. Save the returned 16-character job ID and full commit. Confirm that commit matches the intended revision. Submission is asynchronous. Check the local receipt later, using the ID returned by this submission.
+Select a supported suite such as `test`, `lint`, `typecheck`, `build` or `check`. For an operator-registered offline runtime use `-Suite run-NAME`. Supply `-Target tests/example.rb` only when the registration requires a file. Save the returned 16-character job ID and full commit. Confirm that commit matches the intended revision. Submission is asynchronous. Check the local receipt later, using the ID returned by this submission.
 
 ~~~powershell
 $id = '<JOB_ID>'

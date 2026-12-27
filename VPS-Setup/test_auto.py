@@ -187,9 +187,9 @@ class Detection(unittest.TestCase):
         self.assertRaises(auto.Unsupported,self.detect,{**data,'.npmrc':'registry=https://example.invalid'},native_target=target)
         self.assertRaises(auto.Unsupported,self.detect,{**data,'yarn.lock':''},native_target=target)
 
-    def test_busybox_upgrades_existing_node_cache_once_offline(self):
-        for engine in ('docker','podman'):
-            with self.subTest(engine=engine):
+    def test_busybox_upgrades_each_automatic_cache_once_offline(self):
+        for engine,language in ((e,l) for e in ('docker','podman') for l in auto.LANGUAGES):
+            with self.subTest(engine=engine,language=language):
                 key='a'*64
                 label={'dev.claude.dependencies':key}
                 calls=[]
@@ -212,7 +212,7 @@ class Detection(unittest.TestCase):
                 r=SimpleNamespace(docker=[engine],run=run,dc=dc)
                 job=SimpleNamespace(name='demo',containers=[],managed=engine=='docker',
                                     cost=1024,label='label',progress=lambda *args:None)
-                plan=auto.Plan('node','node:24-bookworm',{},'must not reinstall','',[auto.NODE_PATH])
+                plan=auto.Plan(language,'sample:1',{},'must not reinstall','',[auto.NODE_PATH] if language=='node' else [])
                 auto.dependency_image(job,r,plan,'base',key)
                 self.assertEqual(job.cache,'created')
                 self.assertIn('--network=none',calls[1])

@@ -2220,6 +2220,80 @@ wait('done')"""
         self.assertEqual(runner.estimate({},'run-auto-go',[[900,True],[1000,True]]),1536)
         self.assertEqual(runner.estimate({},'docker-smoke',[[1800,True],[2000,True]]),3072)
 
+    def test_shell_admission_beyond_node_and_explicit_unknown_tool(self):
+        import local_slots as slots
+        for cmd in ('./mvnw verify','gradlew.bat :lib:test','dotnet.exe publish app','cargo check',
+                    'go vet ./...','swift test','mix test','cmake --build out','ctest --test-dir out',
+                    'bundle exec rspec spec/a_spec.rb','flutter test','php vendor/bin/phpstan analyse',
+                    'uv run ruff check .','python manage.py test','deno check mod.ts','zig build',
+                    'poetry run python -m mypy src','npx ng test','pnpm exec nx affected -t build'):
+            with self.subTest(cmd=cmd):
+                self.assertIn(slots.classify(cmd),slots.COSTS)
+                self.assertIsNone(slots.classify("rg '"+cmd+"' notes"))
+        for cmd in ('dotnet --info','uv --version','custom-runner test','go version','cat README.md'):
+            self.assertIsNone(slots.classify(cmd))
+        event=dict(cwd=str(self.root),tool_name='Bash')
+        cmd='# queue-class: regular\n# queue-size: large\n# queue-priority: 62 example\ncustom-runner test'
+        self.assertEqual(slots.classify(cmd),'regular')
+        opts=slots.ticket_options(event,cmd)
+        self.assertEqual((opts[0],opts[1],opts[4]),('62','example','large'))
+        self.assertEqual(opts[3],slots.fingerprint(event,'custom-runner test'))
+        self.assertEqual(slots.classify('# queue-class: light\n./gradlew check'),'large')
+        self.assertTrue(slots.uses_postgres('PGHOST=db bundle exec rspec'))
+        self.assertTrue(slots.uses_postgres('PGDATABASE=app ./gradlew test'))
+        self.assertFalse(slots.uses_postgres('echo "PGHOST=db bundle exec rspec"'))
+        bad=slots.hook(dict(tool_name='Bash',tool_input=dict(command='# queue-class: typo\nunknown')))
+        self.assertEqual(bad['hookSpecificOutput']['permissionDecision'],'deny')
+        for tool in ('Bash','PowerShell'):
+            data=dict(tool_name=tool,cwd=str(self.root),tool_input={'command':cmd})
+            with patch.object(slots,'pressure',return_value=None):
+                out=slots.hook(data)['hookSpecificOutput']['updatedInput']['command']
+            self.assertIn('wait-width',out)
+            self.assertTrue(out.endswith(cmd))
+            self.assertIsNone(slots.classify(out))
+
+    def test_native_related_test_profiles_preserve_runner_and_scope(self):
+        import local_slots as slots
+        (self.root/'.git').mkdir(exist_ok=True)
+        event=dict(cwd=str(self.root),tool_name='Bash')
+        for command in ('bundle exec rspec spec/user_spec.rb','phpunit tests/UserTest.php',
+                        'flutter test test/user_test.dart','mix test test/user_test.exs',
+                        'go test tests/user_test.go','pytest tests/user_test.py'):
+            key=slots.family_key(event,command)
+            with self.subTest(cmd=command):
+                self.assertNotEqual(key,'-')
+                self.assertEqual(key,slots.family_key(event,command.replace('User','Auth').replace('user','auth')))
+                self.assertNotEqual(key,slots.family_key(event,command+' --coverage'))
+                self.assertNotEqual(key,slots.family_key(event,command.rsplit(' ',1)[0]))
+
+    def test_local_registered_runtime_and_exact_file(self):
+        import runtime_jobs
+        profile=dict(profile='runtime',path=str(self.root),runtimes={
+            'ruby':dict(argv=['bundle','exec','rspec'],image='sha256:'+'d'*64),
+            'one':dict(argv=['driver','{file}'],image='sha256:'+'d'*64),
+            'fixture':dict(argv=['driver'],image='sha256:'+'d'*64,fixtures=True)})
+        sha='1'*40
+        target='tests/My Test.cs'
+        calls=[]
+        def git(argv):
+            calls.append(argv)
+            if argv[-1]=='HEAD':return sha
+            return '100644 blob '+'b'*40+'\t'+target
+        with patch.dict(runner.projects,example=profile),patch.object(runner,'get',side_effect=git):
+            whole=runner.local_job('example','run-ruby')
+            self.assertTrue(runner.valid(whole))
+            single=runner.local_job('example','run-one',target.replace('/','\\'))
+            self.assertTrue(runner.valid(single))
+            self.assertEqual(calls[-1][-5:],['--literal-pathspecs','ls-tree',sha,'--',target])
+            self.assertEqual(single['suite'],'run-one_'+runtime_jobs.hashlib.sha256(target.encode()).hexdigest()[:24])
+            self.assertNotIn(target,str(single))
+            for suite,file in [('run-nope',None),('test',None),('run-one',None),('run-fixture',None),
+                               ('run-one','../file'),('run-one','C:/file'),('run-one','tests/link'),
+                               ('run-ruby',target),('run-one_abcdef',None)]:
+                self.assertRaises(ValueError,runner.local_job,'example',suite,file)
+            self.assertEqual(runner.estimate(profile,'run-ruby',[(500,True),(10,False)]),2304)
+            self.assertEqual(runner.estimate(profile,'run-fixture',[(500,True)]),4096)
+
     def test_bounded_vitest_cost(self):
         import local_slots as slots
         base='pnpm exec vitest run src/a.test.ts src/b.spec.js --maxWorkers=2'
