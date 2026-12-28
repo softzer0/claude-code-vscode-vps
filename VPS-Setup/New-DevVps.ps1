@@ -4,6 +4,7 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$AdminAlias,
   [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$SshAlias,
   [switch]$SkipClaudeWake,
+  [switch]$AllowWorkerCommands,
   [switch]$SkipClaudeCode
 )
 $ErrorActionPreference='Stop'
@@ -31,6 +32,7 @@ if((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath "$key.pub")){throw 
 $plan="Create claudedev, create a new key for $SshAlias and install the base tools and queue"
 if(!$SkipClaudeCode){$plan+=', install Claude Code on first Remote SSH connection'}
 if(!$SkipClaudeWake){$plan+=', enable ClaudeWake after recorded usage resets'}
+if($AllowWorkerCommands){$plan+=', allow Claude to run the installed queue commands'}
 if(!$PSCmdlet.ShouldProcess($AdminAlias,$plan)){return}
 & ssh-keygen -t ed25519 -f $key -C $SshAlias
 if($LASTEXITCODE){throw 'Key generation failed.'}
@@ -39,7 +41,7 @@ if(($IsWindows -and (Get-Service ssh-agent -ErrorAction SilentlyContinue).Status
   & ssh-add $key
   if($LASTEXITCODE){throw 'Load the key in your SSH agent and continue with Base.'}
 }
-& "$PSScriptRoot\Setup-Vps.ps1" -SshAlias $SshAlias -Step Base -SkipClaudeWake:$SkipClaudeWake -SkipClaudeCode:$SkipClaudeCode
+& "$PSScriptRoot\Setup-Vps.ps1" -SshAlias $SshAlias -Step Base -SkipClaudeWake:$SkipClaudeWake -SkipClaudeCode:$SkipClaudeCode -AllowWorkerCommands:$AllowWorkerCommands
 if($IsWindows){
   & "$PSScriptRoot\..\Windows-Worker\Worker.ps1" Register -SshAlias $SshAlias
 }else{

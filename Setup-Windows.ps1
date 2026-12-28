@@ -1,10 +1,13 @@
 [CmdletBinding()]
-param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue,
+param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue,[switch]$AllowWorkerCommands,
       [ValidateSet('auto','off')][string]$DockerMemoryReclaim,
       [ValidateSet('off','keep')][string]$ScoutBackgroundIndexing='off',
       [string]$StorageRoot,[switch]$DeveloperCaches,[string[]]$TestTempVariable=@())
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
+if($AllowWorkerCommands -and (!$Start -or $SkipLocalQueue -or !(Test-Path -LiteralPath "$HOME\.claude" -PathType Container))){
+  throw '-AllowWorkerCommands requires -Start and an existing local Claude installation with queue integration enabled.'
+}
 $missing=@()
 foreach($program in 'ssh.exe','ssh-keygen.exe','ssh-add.exe','git.exe','pwsh.exe','python.exe','docker.exe'){
   if(!(Get-Command $program -ErrorAction SilentlyContinue)){$missing+=$program}
@@ -54,7 +57,9 @@ if(!$SkipClaudeWake){
 if($Start){
   & "$folder\Worker.ps1" Start
   if(!$SkipLocalQueue -and (Test-Path -LiteralPath "$HOME\.claude" -PathType Container)){
-    & $python -I -B -S "$folder\local_slots.py" enable
+    $hookOptions=@()
+    if($AllowWorkerCommands){$hookOptions+='--allow-worker'}
+    & $python -I -B -S "$folder\local_slots.py" enable @hookOptions
     if($LASTEXITCODE){throw 'Worker started, but Claude queue setup failed.'}
   }
 }

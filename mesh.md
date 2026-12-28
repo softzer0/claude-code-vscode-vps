@@ -24,6 +24,14 @@ ssh example-dev '~/.local/bin/local-check workers'
 
 The prerequisite check leaves the installation alone. The second command registers the project on the queue host, installs the worker under `~/.local/share/claude-worker` and starts a per-user service. Omit `--register` to join a project registered on the VPS already. Supply its existing profile and budget, for example `sh Setup-Unix.sh example-dev sample owner/repository npm --mib 2048`. The defaults are auto and 3072 MiB. Linux sets its slot ceiling from CPU affinity and cgroup quotas. macOS retains one slot. The Windows worker handles Docker fixture tests, browser layout checks, previews and full-stack database tests.
 
+### Claude Code queue permissions
+
+To let Claude manage a trusted worker across projects, add `--allow-worker-commands` to the Unix install command. The choice persists across upgrades. On an installed worker, run `python3 -I -B -S ~/.local/share/claude-worker/queue_permissions.py enable` or replace `enable` with `disable`. Prerequisite checks never enable permissions.
+
+Use one standalone Bash invocation per tool call. The hook covers the installed `runner.py` queue, priority, scheduling, list, status and submission commands, `worker.py` check, queue and serve, and Linux start, stop, restart and inspection of `claude-check-worker.service` under `systemctl --user`. For example, use `python3 ~/.local/share/claude-worker/runner.py queue --host local`. Actual suite support still depends on the worker. Submit project checks from the [VPS relay](VPS-Setup/README.md#claude-code-queue-permissions).
+
+The opt-in applies in default, accept-edits and auto modes. The hook pins commands to installed paths. Pipelines, chained commands, shell substitutions, other services and unrelated programs keep their usual permission checks. Reopen an existing Claude session if it has cached its hooks.
+
 ### macOS
 
 This worker is experimental. The installer verifies Docker Desktop, primes the Node image used for memory readings, runs an offline smoke check and registers a user LaunchAgent. It runs during the logged-in desktop session. Docker Desktop must be running. Inspect the service with `launchctl print "gui/$(id -u)/dev.claude.check-worker"`. After upgrading, wait for work to finish before restarting the agent. To retire it, run `launchctl bootout "gui/$(id -u)/dev.claude.check-worker"` and remove its own `~/Library/LaunchAgents/dev.claude.check-worker.plist` from the login items.

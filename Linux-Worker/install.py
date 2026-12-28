@@ -17,7 +17,7 @@ def install(src,dest,host,name,slug,profile,cost):
     if [reg[k] for k in ('slug','profile','jobMiB')]!=[slug,profile,cost]:raise SystemExit('Conflicting project registration')
     if host not in reg['workerHosts']:reg['workerHosts'].append(host)
     for directory,names in [('Windows-Worker',['runner.py','failure_report.py','peer.py','runtime_jobs.py','auto_runtime.py']),
-            ('VPS-Setup',['vps-worker.py','scheduler.py']),('Linux-Worker',['worker.py','desktop.py'])]:
+            ('VPS-Setup',['vps-worker.py','scheduler.py']),('Linux-Worker',['worker.py','desktop.py','queue_permissions.py'])]:
         for k in names:
             body=(src/directory/k).read_bytes()
             compile(body,k,'exec')
@@ -46,10 +46,12 @@ def main():
     parser.add_argument('--skip-claudewake','--skip-claude-wake',action='store_true',
                         help='Skip the local ClaudeWake reset watcher. Enabled by default and may use credits.')
     parser.add_argument('--register',action='store_true',help='Also register the project on the SSH queue host.')
+    parser.add_argument('--allow-worker-commands',action='store_true',
+                        help='Allow local Claude Bash calls to the installed worker and its Linux user service.')
     parser.add_argument('--check-only',action='store_true',help='Check local prerequisites without SSH or installation.')
     mac=sys.platform=='darwin'
     if sys.platform not in ('linux','darwin'):parser.error('Use Setup-Windows.ps1 on Windows.')
-    if '--check-only' in sys.argv[1:] and set(sys.argv[1:]) <= {'--check-only','--skip-claudewake','--skip-claude-wake'}:
+    if '--check-only' in sys.argv[1:] and set(sys.argv[1:]) <= {'--check-only','--skip-claudewake','--skip-claude-wake','--allow-worker-commands'}:
         preflight(mac)
         print('Prerequisites available. No worker installed.')
         return
@@ -88,6 +90,8 @@ def main():
         desktop.launch(dest,put)
     else:
         enable_linux(parser)
+    if a.allow_worker_commands:
+        subprocess.run([sys.executable,'-I','-B','-S',str(dest/'queue_permissions.py'),'enable'],check=True)
     if not a.skip_claudewake:
         wake_setup.install(src,mac)
     print('Worker installed. Verify with local-check workers on the submitting host.')

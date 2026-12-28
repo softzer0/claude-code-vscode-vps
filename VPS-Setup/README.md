@@ -48,6 +48,12 @@ Choose a passphrase for the new key and load it when prompted. Only the public k
 
 If setup stops after account creation, keep the administrator session open. Check `ssh example-dev id` and ensure only claudedev appears. Load the new key with `ssh-add "$HOME\.ssh\example-dev-ed25519"` if needed. After resolving the error, resume with `.\Setup-Vps.ps1 -SshAlias $target -Step Base` and `..\Windows-Worker\Worker.ps1 Register -SshAlias $target`. Never grant sudo or Docker access to resolve a guard failure.
 
+### Claude Code queue permissions
+
+For a trusted development account, add `-AllowWorkerCommands` to `New-DevVps.ps1` or to `Setup-Vps.ps1` with the Relay, Base or All step. This lets Claude use the installed `local-check`, `local-stage` and `local-format` across projects. This includes submitting and cancelling jobs, changing priorities, registering projects, starting and stopping previews and writing formatted files. Internal worker messages stay private. The [Unix worker opt-in](../mesh.md#claude-code-queue-permissions) is separate.
+
+Use standalone commands such as `local-check queue` or `local-check check --priority 80 --size large`. Shell chains and unrelated commands retain their normal checks. On a provisioned account run `python3 -I -B -S ~/.local/share/claude-checks/queue_permissions.py enable` or substitute `disable` to withdraw the permission. An upgrade preserves your choice.
+
 ### CPU allocation while you work
 
 Guard enables `claude-cpu.service` under the SSH login. Every four seconds it samples spare CPU, available memory, CPU use by other processes in the account, and Linux pressure counters for CPU, memory and I/O. Three consecutive healthy samples allow Claude to use up to 90% of the account CPU budget. Moderate load returns it to 65%. Under pressure it drops to three quarters of that baseline on the next sample. The outer account limit, memory limits and task count stay fixed.

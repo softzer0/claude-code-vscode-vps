@@ -16,7 +16,7 @@ def put(p,src,mode):
   os.fchmod(f.fileno(),mode)
  os.replace(f.name,p)
 files={n:base64.b64decode(data,validate=True) for n,data in json.loads('INSERT_FILES').items()}
-if set(files)!={'queue.py','runner.py','scheduler.py','vps-worker.py','check-notices.py','local-stage','failure_report.py','docker_scan.py','worker_pool.py','peer.py','auto_runtime.py'}:raise SystemExit('Unexpected payload')
+if set(files)!={'queue.py','runner.py','scheduler.py','vps-worker.py','check-notices.py','local-stage','failure_report.py','docker_scan.py','worker_pool.py','peer.py','auto_runtime.py','queue_permissions.py'}:raise SystemExit('Unexpected payload')
 for n,src in files.items():compile(src,n,'exec')
 command=home/'.local/bin/local-check'
 stage=home/'.local/bin/local-stage'
@@ -62,4 +62,7 @@ else:
  text=text.rstrip()+'\n\n'+section+'\n'
 put(policy,text.encode(),0o600)
 PY
+if [[ 'INSERT_ALLOW_QUEUE' == yes ]]; then
+  python3 -I -B -S "$HOME/.local/share/claude-checks/queue_permissions.py" enable
+fi
 "$HOME/.local/bin/local-check" capacity

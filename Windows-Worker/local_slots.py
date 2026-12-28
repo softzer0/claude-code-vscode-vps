@@ -1000,11 +1000,102 @@ def ticket_options(event,command):
     return [rank or '50',label,source,fingerprint(event,command),hint or 'normal']
 
 
-def hook(event):
+# Only the installed worker can be approved. Treat other shell syntax as an
+# ordinary Claude request, including any extra statements or output redirects.
+WORKER_OPTIONS={
+    'status':(), 'list':(), 'stop':(), 'reload':('listeneronly',),
+    'start':('listeneronly','ondemand'), 'register':('sshalias',),
+    'mode':('schedulingmode',), 'queue':('sshalias',),
+    'priority':('jobid','priority','sshalias'),
+    'submit':('project','suite','target','size','priority','failfast'),
+}
+WORKER_VALUES={
+    'project':r'[a-z0-9][a-z0-9_.-]{0,62}',
+    'suite':r'[a-z][a-z0-9_-]{0,63}',
+    'sshalias':r'[a-z0-9][a-z0-9_.-]*',
+    'jobid':r'(?:[a-f0-9]{16}|[a-f0-9]{32})',
+    'priority':r'(?:100|[1-9]?[0-9])',
+    'target':r'[a-z0-9_@.][a-z0-9_@. /\\+-]{0,239}',
+    'size':r'(?:small|normal|large)',
+    'schedulingmode':r'(?:throughput|balanced|conservative)',
+}
+
+
+def worker_action(tool,command):
+    """Accept one literal invocation. Never infer trust from a basename."""
+    if tool not in ('PowerShell','Bash') or not isinstance(command,str) or len(command)>4096:return None
+    if '\n' in command or '\r' in command:return None
+    script=ROOT/'Worker.ps1'
+    path=script.as_posix()
+    if not re.fullmatch(r'[a-zA-Z0-9_:. /()+-]+',path) or path.startswith('//'):return None
+    text=command.strip(' \t')
+    ps=tool=='PowerShell'
+    preview=False
+    if ps:
+        text,n=re.subn(r'[ \t]*\|[ \t]*Select-Object[ \t]+-(?:First|Last)[ \t]+[1-9][0-9]{0,3}$',
+                      '',text,flags=re.I|re.ASCII)
+        preview=bool(n)
+        # Older sessions surrounded Queue with this fixed line-count preview.
+        # Never grant a general assignment, expression or second statement.
+        if preview and text.startswith('$q = ') and text.endswith('; "waiting: $(@($q).Count)"; $q'):
+            text=text[5:].removesuffix('; "waiting: $(@($q).Count)"; $q')
+            if not text.endswith(' Queue'):return None
+    # Recognize literal arguments only. Avoid interpreting shell operators,
+    # escapes, variable references, expressions, splats or wildcard paths.
+    tokens=re.findall(r"""'[^']*'|"[^"]*"|[^ \t'"]+""",text)
+    if not tokens or re.sub(r'[ \t]+',' ',text)!=re.sub(r'[ \t]+',' ',' '.join(tokens)):return None
+    launcher=tokens.pop(0)
+    if re.fullmatch(r'pwsh(?:\.exe)?',launcher,re.I|re.ASCII):
+        for flag in ('-noprofile','-noninteractive'):
+            if tokens and tokens[0].lower()==flag:tokens.pop(0)
+        if not tokens or tokens.pop(0).lower()!='-file':return None
+    elif not ps:return None
+    elif launcher!='&':
+        if launcher.startswith(("'",'"')):return None
+        tokens.insert(0,launcher)
+    if not tokens:return None
+    literal=tokens.pop(0)
+    if literal.startswith(("'",'"')):literal=literal[1:-1]
+    elif any(ch in literal for ch in '()'):return None
+    if ps:literal=literal.replace('\\','/')
+    if literal!=path or not script.is_file() or script.resolve()!=script:return None
+    if not tokens:return 'status'
+    if tokens[0].lower()=='-action':tokens.pop(0)
+    if not tokens:return None
+    action=tokens.pop(0).lower()
+    if action not in WORKER_OPTIONS:return None
+    if preview and action not in ('queue','status','list'):return None
+    seen=set()
+    while tokens:
+        option=tokens.pop(0).lower()
+        if not option.startswith('-'):return None
+        key=option[1:]
+        if key not in WORKER_OPTIONS[action] or key in seen:return None
+        seen.add(key)
+        if key not in WORKER_VALUES:continue
+        if not tokens:return None
+        value=tokens.pop(0)
+        if value.startswith(("'",'"')):value=value[1:-1]
+        elif value.startswith('@') or '\\' in value and not ps:return None
+        if not re.fullmatch(WORKER_VALUES[key],value,re.I|re.ASCII):return None
+        if key=='target' and '..' in value.replace('\\','/').split('/'):return None
+    if action=='submit' and 'project' not in seen:return None
+    if action=='priority' and not {'jobid','priority'}<=seen:return None
+    if action=='register' and 'sshalias' not in seen:return None
+    if 'ondemand' in seen and 'listeneronly' not in seen:return None
+    return action
+
+
+def hook(event,allow_worker=False):
     tool=event.get('tool_name')
     if tool not in ('Bash','PowerShell'):return
     inputs=event.get('tool_input') or {}
     command=inputs.get('command','')
+    if allow_worker and event.get('permission_mode','default') in ('default','acceptEdits','auto'):
+        action=worker_action(tool,command)
+        if action:
+            return {'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'allow',
+                    'permissionDecisionReason':'Approved installed Worker.ps1 action: '+action}}
     for line in command.splitlines():
         line=line.strip()
         if not line.startswith('#'):break
@@ -1432,7 +1523,10 @@ def queue_guidance(folder,enable):
     start=b'<!-- worker-queue-priority -->'
     end=b'<!-- /worker-queue-priority -->'
     wrapper=(ROOT/'Worker.ps1').as_posix().replace("'","''")
-    text=("Use priority when the user or orchestrator specifies an order. Default 50, range 0 to 100, higher first. "
+    text=("Use the installed Worker.ps1 in a standalone PowerShell action. Use its literal absolute path and literal arguments, "
+          "without variables, extra statements or shell wrappers. Read running= and waiting= from the Queue header. "
+          "Never count output lines as jobs. A partial report can omit jobs. "
+          "Use priority when the user or orchestrator specifies an order. Default 50, range 0 to 100, higher first. "
           "For a queued Bash or PowerShell test put `# queue-priority: 90 PR-123` on its own first line "
           "(optional short label). Add a separate leading `# queue-size: small` line for a focused, low-memory check "
           "or `# queue-size: large` for a heavy build. Omit when uncertain. In PowerShell use `& '"+wrapper+"' Queue` to see waiting jobs. "
@@ -1469,7 +1563,7 @@ def queue_guidance(folder,enable):
     finally:tmp.unlink(missing_ok=True)
 
 
-def configure(home,enable):
+def configure(home,enable,allow_worker=None):
     folder=home/'.claude'
     path=folder/'settings.json'
     if not folder.exists() and not enable:return
@@ -1479,9 +1573,12 @@ def configure(home,enable):
     data=json.loads(before)
     hooklist=data.setdefault('hooks',{}).setdefault('PreToolUse',[])
     command=shlex.join([Path(sys.executable).as_posix(),'-I','-B','-S',Path(__file__).resolve().as_posix(),'hook'])
-    managed={'matcher':'Bash|PowerShell','hooks':[{'type':'command','command':command,'timeout':15}]}
-    hooklist[:]=[entry for entry in hooklist if entry!=managed]
-    if enable:hooklist.append(managed)
+    def managed(approved):
+        cmd=command+(' --allow-worker' if approved else '')
+        return {'matcher':'Bash|PowerShell','hooks':[{'type':'command','command':cmd,'timeout':15}]}
+    if allow_worker is None:allow_worker=managed(True) in hooklist
+    hooklist[:]=[entry for entry in hooklist if entry not in (managed(False),managed(True))]
+    if enable:hooklist.append(managed(allow_worker))
     queue_guidance(folder,enable)
     if data==json.loads(before):return
     tmp=folder/('settings-'+secrets.token_hex(8)+'.tmp')
@@ -1511,7 +1608,9 @@ if __name__=='__main__':
             else:raise SystemExit(str(exc)) from None
     elif mode=='hook':
         # Isolated Python excludes even the directory of this trusted script.
-        result=hook(json.load(sys.stdin.buffer))
+        result=hook(json.load(sys.stdin.buffer),allow_worker=sys.argv[2:]==['--allow-worker'])
         if result:print(json.dumps(result))
-    elif mode in ('enable','disable'):configure(Path.home(),mode=='enable')
+    elif mode=='enable' and sys.argv[2:] in ([],['--allow-worker'],['--ask-worker']):
+        configure(Path.home(),True,None if len(sys.argv)==2 else sys.argv[2]=='--allow-worker')
+    elif mode=='disable' and len(sys.argv)==2:configure(Path.home(),False)
     else:sys.exit('Use enable or disable')

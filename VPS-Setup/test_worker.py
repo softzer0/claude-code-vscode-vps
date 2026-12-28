@@ -2774,6 +2774,60 @@ wait('done')"""
                 child.communicate(b'x',timeout=15)
         self.assertLessEqual(measured(),baseline+1)
 
+    def test_approved_worker_actions_are_literal_and_complete(self):
+        import local_slots as slots
+        script=slots.ROOT/'Worker.ps1'
+        actions={
+            'Status':'', 'List':'', 'Stop':'', 'Reload':' -ListenerOnly',
+            'Start':' -ListenerOnly -OnDemand', 'Mode':' -SchedulingMode balanced',
+            'Register':' -SshAlias dev-1', 'Queue':' -SshAlias local',
+            'Submit':" -Project app -Suite run-one -Target 'tests/One Test.py' -Priority 8 -Size normal",
+            'Priority':' -JobId '+'a'*16+' -Priority 89 -SshAlias dev-1',
+        }
+        declared=script.read_text(encoding='utf8').split('[ValidateSet(',1)[1].split(')',1)[0]
+        self.assertEqual(set(actions),{a.strip("' ") for a in declared.split(',')})
+        original=script.as_posix()
+        for tool,prefix in [('PowerShell',"& '"+original+"' "),('Bash',"pwsh.exe -NoProfile -File '"+original+"' ")]:
+            for action,options in actions.items():
+                with self.subTest(tool=tool,action=action):
+                    cmd=prefix+action+options
+                    event=dict(tool_name=tool,permission_mode='acceptEdits',tool_input={'command':cmd})
+                    self.assertIsNone(slots.hook(event))
+                    answer=slots.hook(event,True)['hookSpecificOutput']
+                    self.assertEqual(answer['permissionDecision'],'allow')
+                    self.assertNotIn('updatedInput',answer)
+                    self.assertIsNone(slots.hook(dict(event,permission_mode='plan'),True))
+        prefix="& '"+original+"' "
+        sample='$q = '+prefix+'Queue; "waiting: $(@($q).Count)"; $q | Select-Object -First 4'
+        self.assertEqual(slots.worker_action('PowerShell',sample),'queue')
+        self.assertEqual(slots.worker_action('PowerShell',prefix+'Queue | Select-Object -First 1'),'queue')
+        self.assertEqual(slots.worker_action('PowerShell',prefix+'-Action Submit -Project example -Suite test -FailFast'),'submit')
+        self.assertEqual(slots.worker_action('PowerShell',prefix+'Priority -JobId '+'d'*32+' -Priority 0'),'priority')
+        folder=self.root/'Worker Files (dev)';folder.mkdir()
+        (folder/'Worker.ps1').write_text('throw "never executed"')
+        with patch.object(slots,'ROOT',folder):
+            path=(folder/'Worker.ps1').as_posix().replace('/','\\')
+            self.assertEqual(slots.worker_action('PowerShell','& "'+path+'" Status'),'status')
+            self.assertIsNone(slots.worker_action('PowerShell',prefix+'Queue'))
+
+    def test_worker_grant_cannot_approve_other_shell_commands(self):
+        import local_slots as slots
+        prefix="& '"+(slots.ROOT/'Worker.ps1').as_posix()+"' "
+        for suffix in ['Queue; echo extra','Queue | iex','Queue | Select-Object -First 1; echo extra',
+                       'Queue && echo extra','Queue > file','Queue\nGet-Process','Queue -SshAlias $(whoami)',
+                       'Queue -SshAlias "$env:HOST"','Queue -SshAlias -oProxyCommand=bad',
+                       'Queue -OutFile output','Submit -Project x -Target @params','Submit -Project x -Target ../test',
+                       'Submit -Project x -Target "a$(whoami)"','Priority -JobId abc -Priority 500','Register',
+                       'Mode -SchedulingMode unknown','Unknown','Queue -SshAlias dev -SshAlias more']:
+            self.assertIsNone(slots.worker_action('PowerShell',prefix+suffix),suffix)
+        for tool,command in [('PowerShell','& $w Queue'),('PowerShell',"& './Worker.ps1' Queue"),
+                             ('PowerShell','pwsh -Command '+prefix+'Queue'),('Bash',prefix+'Queue'),
+                             ('Bash','pwsh -File ./Worker.ps1 Queue'),('PowerShell','npm test')]:
+            self.assertIsNone(slots.worker_action(tool,command))
+        event=dict(tool_name='PowerShell',tool_input={'command':'npm test'})
+        with patch.object(slots,'pressure',return_value=None):
+            self.assertNotIn('permissionDecision',slots.hook(event,True)['hookSpecificOutput'])
+
     def test_local_claude_install_merge_and_remove(self):
         import local_slots as slots
         root=self.root/'.claude';root.mkdir()
@@ -2787,6 +2841,15 @@ wait('done')"""
         self.assertEqual(guide.read_bytes().count(b'# queue-priority:'),1)
         current=json.loads(path.read_text())
         self.assertEqual(len(current['hooks']['PreToolUse']),2)
+        self.assertNotIn('--allow-worker',path.read_text())
+        self.assertIn('Never count output lines as jobs',guide.read_text())
+        slots.configure(self.root,True,True)
+        slots.configure(self.root,True)
+        self.assertEqual(path.read_text().count('--allow-worker'),1)
+        self.assertEqual(len(json.loads(path.read_text())['hooks']['PreToolUse']),2)
+        slots.configure(self.root,True,False)
+        self.assertEqual(json.loads(path.read_text()),current)
+        slots.configure(self.root,True,True)
         slots.configure(self.root,False)
         self.assertEqual(guide.read_bytes(),b'Keep this.\r\n')
         self.assertEqual(json.loads(path.read_text()),original)

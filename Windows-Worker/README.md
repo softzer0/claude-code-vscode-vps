@@ -209,7 +209,22 @@ python.exe -I -B -S .\Windows-Worker\local_slots.py enable
 python.exe -I -B -S .\Windows-Worker\local_slots.py disable
 ~~~
 
-The PreToolUse hook recognizes common test, build, typecheck and lint commands in Bash and PowerShell, including Docker test runs. It adds a wait before the original shell command and leaves permission decisions to Claude Code. Use a background tool call for a long wait. A missed hook, an unfamiliar wrapper, or a command run directly in a terminal can bypass this cooperative limit.
+The PreToolUse hook recognizes common test, build, typecheck and lint commands in Bash and PowerShell, including Docker test runs. It adds a wait before the original shell command. Use a background tool call for a long wait. A missed hook, an unfamiliar wrapper, or a command run directly in a terminal can bypass this cooperative limit.
+
+### Approve worker commands in Claude Code
+
+For a trusted installation, run `.\Setup-Windows.ps1 -Start -AllowWorkerCommands` during setup. This opts your local Claude user into automatic approval of all ten actions of the installed `Worker.ps1` across projects. That includes starting or stopping the worker, reloading, changing scheduling mode, registering an SSH host, submitting work, changing priority, and reading Queue, Status or List. Keep this checkout under your control. Only enable this if you trust local Claude sessions with those operations.
+
+Change the preference later from the installation root without restarting the worker. Choose one command.
+
+~~~powershell
+python.exe -I -B -S .\Windows-Worker\local_slots.py enable --allow-worker
+python.exe -I -B -S .\Windows-Worker\local_slots.py enable --ask-worker
+~~~
+
+Plain `enable` preserves this choice. It defaults to normal Claude permissions on a fresh installation. Disabling the hook removes its approvals. If an open session still has the previous hook configuration, resume it in a fresh session.
+
+Use a standalone PowerShell call with the literal absolute path printed in the managed Claude instructions. Bash can use `pwsh -NoProfile -File` with the same path. Use literal parameters. Dynamic paths, appended commands and general pipelines still go through normal permission checks. The hook also accepts a simple `Select-Object -First N` or `-Last N` preview for Queue, List or Status. Claude's explicit ask and deny rules still apply. Queue approval does not grant permission to arbitrary shell commands or the test commands wrapped by the queue hook.
 
 Local commands still run in the original shell with its permissions and unsaved-to-Git worktree changes. Tickets contain scheduling metadata, a short label, a session hash when available, process IDs, timestamps and the shell's starting private RAM usage. The same admission rules apply to local commands and queued container jobs. Targeted Vitest runs with up to five explicit test files and one or two workers start at 3,072 MiB. Full runs start at 4,096 MiB. Enabling the hook also installs a small managed priority guide in the user's Claude instructions. A slot lasts for the calling shell process. Detached containers and child processes that outlive that shell are outside the limit. Avoid starting parallel suites inside one shell call.
 

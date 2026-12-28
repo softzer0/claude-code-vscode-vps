@@ -36,6 +36,8 @@ Read LOCAL-ASSISTANTS.md in that folder and follow its examples.
 
 ## Check the worker
 
+Claude sessions with [worker command approval](README.md#approve-worker-commands-in-claude-code) should issue each operation as a separate PowerShell call. Use the literal absolute path in the managed instructions rather than the interactive shell variable below. Read the `running=` and `waiting=` values in the first line of Queue output. Counting lines includes worker summaries and running jobs.
+
 Run these from PowerShell. Replace the placeholder with the installed folder. Set it again in each new shell if the harness does not preserve variables.
 
 ~~~powershell

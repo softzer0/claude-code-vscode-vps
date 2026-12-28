@@ -8,9 +8,13 @@ param(
   [ValidateSet('Guard','Watcher','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','Plugins','Verify','Base','All')]
   [string]$Step,
   [switch]$SkipClaudeWake,
+  [switch]$AllowWorkerCommands,
   [switch]$SkipClaudeCode
 )
 $ErrorActionPreference = 'Stop'
+if ($AllowWorkerCommands -and $Step -notin 'Relay','Base','All') {
+  throw '-AllowWorkerCommands requires the Relay, Base or All step.'
+}
 $steps = [ordered]@{ Guard='protect-vps.sh'; Tools='toolchain.sh'; Formatter='install-formatter.sh'; GitHub='github.sh'; Relay='install-relay.sh'; ClaudeCode='install-claude-code.sh'; ClaudeWake='ClaudeWake/Install-Linux.ps1'; Plugins='install-plugins.sh'; Verify='verify.sh' }
 $selected = switch ($Step) {
   'All' { $steps.Keys }
@@ -95,6 +99,9 @@ foreach ($name in $selected) {
     $bundle['failure_report.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($reports))
     $scanner=Join-Path $PSScriptRoot '..\Windows-Worker\docker_scan.py'
     $bundle['docker_scan.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($scanner))
+    $permissions=Join-Path $PSScriptRoot '..\Linux-Worker\queue_permissions.py'
+    $bundle['queue_permissions.py']=[Convert]::ToBase64String([IO.File]::ReadAllBytes($permissions))
+    $scriptText=$scriptText.Replace('INSERT_ALLOW_QUEUE',$(if ($AllowWorkerCommands) {'yes'} else {'no'}))
     $stageClient=Join-Path $PSScriptRoot '..\Windows-Worker\project-previews\local-stage'
     $bundle['local-stage']=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($stageClient).Replace([string][char]13,'')))
     $scriptText=$scriptText.Replace('INSERT_FILES',($bundle|ConvertTo-Json -Compress))
