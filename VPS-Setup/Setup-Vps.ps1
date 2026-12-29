@@ -5,7 +5,7 @@ param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
   [string]$SshAlias,
   [Parameter(Mandatory)]
-  [ValidateSet('Guard','Watcher','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','Plugins','Verify','Base','All')]
+  [ValidateSet('Guard','Watcher','Formatter','Tools','GitHub','GitHubLogin','Relay','ClaudeCode','ClaudeWake','AntigravityWake','Plugins','Verify','Base','All')]
   [string]$Step,
   [switch]$SkipClaudeWake,
   [switch]$AllowWorkerCommands,
@@ -37,6 +37,21 @@ if ($Step -eq 'Watcher') {
 $check='test "$(id -un)" = claudedev && test "$(id -Gn)" = claudedev && ! test -w /var/run/docker.sock && ! sudo -n true >/dev/null 2>&1'
 & ssh -T @options $check
 if($LASTEXITCODE){throw 'Use the dedicated claudedev login created by New-DevVps.ps1. Check SSH access, account groups, sudo and Docker permissions.'}
+if($Step -eq 'AntigravityWake'){
+  $helper=Join-Path $PSScriptRoot '..\AntigravityWake\wake.py'
+  $copy=[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper))
+  $launch=@"
+import base64,sys,subprocess,tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as folder:
+    path=Path(folder)/'wake.py'
+    path.write_bytes(base64.b64decode('$copy',validate=True))
+    subprocess.run([sys.executable,'-I','-B','-S',str(path),'install'],check=True)
+"@
+  $launch | ssh -T @options 'python3 -I -B -S -'
+  if($LASTEXITCODE){throw 'Install Antigravity on the extension host first.'}
+  return
+}
 if($Step -eq 'GitHubLogin'){
   $login='set -e; umask 077; export PATH="$HOME/.local/bin:$PATH"; if ! gh auth status --hostname github.com >/dev/null 2>&1; then gh auth login --hostname github.com --git-protocol https --web; fi; conf="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"; if test -f "$conf"; then chmod 600 "$conf"; fi; gh auth setup-git --hostname github.com; gh api user --jq .login'
   & ssh -tt @options $login

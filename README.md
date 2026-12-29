@@ -14,6 +14,8 @@ Queued checks continue after you close VS Code. Closing the window can interrupt
 
 ## Guides
 
+[AntigravityWake](AntigravityWake/README.md) optionally adds quota pacing and targeted recovery to Google Antigravity in VS Code on Windows and Linux.
+
 | Task | Documentation |
 | --- | --- |
 | Prepare a VPS | [Provisioning and resource limits](VPS-Setup/README.md) · [GitHub watchers](VPS-Setup/README.md#github-watcher-limits) |

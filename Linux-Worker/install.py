@@ -46,12 +46,14 @@ def main():
     parser.add_argument('--skip-claudewake','--skip-claude-wake',action='store_true',
                         help='Skip the local ClaudeWake reset watcher. Enabled by default and may use credits.')
     parser.add_argument('--register',action='store_true',help='Also register the project on the SSH queue host.')
+    parser.add_argument('--antigravity-wake',action='store_true',
+                        help='Enable usage pacing and quota recovery for Antigravity in VS Code on Linux.')
     parser.add_argument('--allow-worker-commands',action='store_true',
                         help='Allow local Claude Bash calls to the installed worker and its Linux user service.')
     parser.add_argument('--check-only',action='store_true',help='Check local prerequisites without SSH or installation.')
     mac=sys.platform=='darwin'
     if sys.platform not in ('linux','darwin'):parser.error('Use Setup-Windows.ps1 on Windows.')
-    if '--check-only' in sys.argv[1:] and set(sys.argv[1:]) <= {'--check-only','--skip-claudewake','--skip-claude-wake','--allow-worker-commands'}:
+    if '--check-only' in sys.argv[1:] and set(sys.argv[1:]) <= {'--check-only','--skip-claudewake','--skip-claude-wake','--allow-worker-commands','--antigravity-wake'}:
         preflight(mac)
         print('Prerequisites available. No worker installed.')
         return
@@ -61,6 +63,7 @@ def main():
     parser.add_argument('profile',nargs='?',default='auto',choices=['auto','runtime','npm','pnpm','editor','monorepo','module','scripts','templates','modular','backend','static-site'])
     parser.add_argument('--mib',type=int,default=3072,choices=[1024,2048,3072,4096,5120])
     a=parser.parse_args()
+    if a.antigravity_wake and mac:parser.error('AntigravityWake requires Linux or Windows.')
     if not (re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,80}',a.host) and a.host!='local' and
             re.fullmatch('[a-z0-9][a-z0-9_-]{0,62}',a.project) and re.fullmatch('[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',a.repository)):
         parser.error('Expected an SSH alias, project name and owner/repository')
@@ -94,6 +97,8 @@ def main():
         subprocess.run([sys.executable,'-I','-B','-S',str(dest/'queue_permissions.py'),'enable'],check=True)
     if not a.skip_claudewake:
         wake_setup.install(src,mac)
+    if a.antigravity_wake:
+        subprocess.run([sys.executable,'-I','-B','-S',str(src/'AntigravityWake/wake.py'),'install'],check=True)
     print('Worker installed. Verify with local-check workers on the submitting host.')
 
 def enable_linux(parser):

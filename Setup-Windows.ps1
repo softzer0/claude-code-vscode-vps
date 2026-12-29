@@ -2,7 +2,7 @@
 param([switch]$Start,[switch]$CheckOnly,[switch]$SkipClaudeWake,[switch]$SkipLocalQueue,[switch]$AllowWorkerCommands,
       [ValidateSet('auto','off')][string]$DockerMemoryReclaim,
       [ValidateSet('off','keep')][string]$ScoutBackgroundIndexing='off',
-      [string]$StorageRoot,[switch]$DeveloperCaches,[string[]]$TestTempVariable=@())
+      [string]$StorageRoot,[switch]$DeveloperCaches,[string[]]$TestTempVariable=@(),[switch]$AntigravityWake)
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT'){throw 'Use Windows for this script.'}
 if($AllowWorkerCommands -and (!$Start -or $SkipLocalQueue -or !(Test-Path -LiteralPath "$HOME\.claude" -PathType Container))){
@@ -53,6 +53,10 @@ if(!$image){& docker.exe --context desktop-linux pull node:24-bookworm; if($LAST
 if($LASTEXITCODE){throw 'Offline container check failed.'}
 if(!$SkipClaudeWake){
   & (Join-Path $PSScriptRoot 'VPS-Setup\ClaudeWake\wake.ps1') install
+}
+if($AntigravityWake){
+  & $python -I -B -S (Join-Path $PSScriptRoot 'AntigravityWake\wake.py') install
+  if($LASTEXITCODE){throw 'AntigravityWake installation failed.'}
 }
 if($Start){
   & "$folder\Worker.ps1" Start
